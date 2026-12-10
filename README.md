@@ -1,6 +1,15 @@
 # ModelNet
 ## A Permissionless, ETH-Native Peer-to-Peer Model Distribution Protocol
 
+> ## ⚠️ December 25th. Not before.
+>
+> **Anything called ModelNet trading before Christmas Day is fake.**
+> There is no token, no presale, no contract. When there is, the address
+> will be in this repo — in [CANONICAL.md](CANONICAL.md) — and nowhere
+> else first.
+>
+> If is a big conditional. Don't get farmed by it.
+
 **Founding thesis and mission statement**  
 **December 10, 2026**  
 **Status:** Research thesis / proposed protocol architecture
