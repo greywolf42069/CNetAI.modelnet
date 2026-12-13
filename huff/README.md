@@ -167,46 +167,62 @@ fuzz sponsor/sequence (1000 runs verified). Full huff suite 139/139.
 Known intentional divergence: revert data (reference strings, Huff
 empty).
 
-## BountyReserve — fifth Huff contract, 2026-12-12
+## BountyReserve — fifth Huff contract, 2026-12-12; SR-1..4 hardening 2026-12-13
 
-ETH bounty reserve with successor mechanism (spec §3.7, locked
-constants): receive() ledger, surplus sweep to FeeRouter, successor
-election — propose snapshots totalStaked (election cannot be
-overwritten until 14d vote + 14d finalize windows expire), vote
-weight = staked at vote (one vote per election), finalize in
-[voteStart+14d, +28d) with effectiveTally = sum of
-min(cast, staked-at-finalize) >= ceil(20% of snapshot), 90-day
-timelock, then successor release capped at 2% of window-start
-balance per rolling 30d window. High-level staking calls replicate
-Solidity semantics: extcodesize==0 reverts, callee revert data
-bubbled verbatim, short/dirty uint128 returns revert, extra
-returndata ignored (bounded one-word copy except the bubble path).
-Storage §3.7 slots 0x00-0x07 as specified. Immutables
-(seatStaking/feeRouter) are a 64-byte bytecode trailer. Authored by
-omp (Devin SWE-2.1) on Google Cloud Shell, single lane; py-evm
-smoke harness 88/88 on gshell. Lane report in REPORT.md.
-Local recompile verified byte-identical 2026-12-12.
+ETH bounty reserve with successor mechanism (spec §3.7/§6.3):
+receive() ledger, surplus sweep to FeeRouter, successor election.
+HARDENED 2026-12-13 (SECURITY_REVIEW_DEC13 SR-1..4, reference
+5877b5f): proposeSuccessor is payable with an escalating bond
+(>= currentBond(): base 0.222 ETH doubling per consecutive
+sub-quorum failure, cap 16x, excess refundable via pull claimBond,
+trunc128 excess cast replicated) and auto-settles an expired prior
+election in-call (sub-quorum dies at vote-window end, bond slashed
+to reserve; quorum-met unfinalized bond refundable);
+settleExpiredElection() crank; quorum = max(ceil(20% of snapshot),
+53.55e18 floor); voteSuccessor writes voteLock packed
+amount|unlock (max-merge, unlock = voteStart+28d, enforced by
+SeatStaking via lockedWeight) — NO voters array, tally exact,
+effectiveTally/finalize make no staking calls; finalize in
+[voteStart+14d, +28d), bond refundable, failedElections reset;
+sweepSurplus excludes bond + pending-refund obligations; 90-day
+timelock, successor release capped at 2% of window-start balance
+per rolling 30d window. Events incl. BondSlashed/BondRefundable/
+BondClaimed. High-level staking calls (propose totalStaked, vote
+staked) replicate Solidity semantics: extcodesize==0 reverts,
+callee revert data bubbled verbatim, short/dirty uint128 returns
+revert, extra returndata ignored. Storage §3.7 slots 0x00-0x08,
+voted base 0x05, bondRefunds base 0x09, voteLock base 0x0A.
+Immutables (seatStaking/feeRouter) are a 64-byte bytecode trailer.
+Hardening authored by omp (Devin SWE-2.1) on Google Cloud Shell,
+single lane; py-evm smoke harness 73/73 on gshell. Lane report in
+REPORT.md. Local recompile verified byte-identical 2026-12-13.
 
 - Source: `BountyReserve.huff`
-  sha256 `6f8788394aca18cb69022fd28c5589f832438ce6f318e608a659331aa9bde310`
-- Creation bytecode: `BountyReserve.creation.bin`, 3075 bytes
-  sha256 `19fb4ca4d97be2cb1a477d2d4de16252a764d1a8a38daf10b4ef5b891382a05c`
-  keccak256 `0x8eeab782abeffff483f50fadab8731240355baf23d2cad76ff7bd34e65efcf83`
-- Runtime template: `BountyReserve.runtime.bin`, 2988 bytes
-  (MAIN only; deployed = template ++ 64-byte trailer = 3052 bytes)
-  sha256 `e88b595cb08f4d79be808c1f890f2e875ce43f8cab6cca2889e770fce2b9cc59`
-  keccak256 `0xd1b4411309c30d526a3dd705de6a328149852c3dbcddedbbc153f7d076ac2b76`
+  sha256 `8ba721d4398affb2e97be54ab08ca89be3faeeb8cdd79ce0069c7df12a02cb6b`
+- Creation bytecode: `BountyReserve.creation.bin`, 4731 bytes
+  sha256 `5bf36c6cf4594afc49610d99edaa5ee297a4bd5478a2c27a80ae61ae4f9875f1`
+  keccak256 `0x28c1beecd9b5c56ae3233155ad2c8f5eccac17e39660f81af34e70c16221fc3e`
+- Runtime template: `BountyReserve.runtime.bin`, 4644 bytes
+  (MAIN only; deployed = template ++ 64-byte trailer = 4708 bytes)
+  sha256 `40fc0369fbb391bb1e409a0f042d0ef98afd954d80529cc7fdfccd7b64fbcba8`
+  keccak256 `0xec6d6c4cba310b3615dd35a406e0014d570922f93fb5437458b2b5767293b007`
 - Constructor args appended to creation code:
   `abi.encode(seatStaking, feeRouter)` (clean + nonzero).
 
 Differential tests vs `../ref/reference/BountyReserve.sol`:
-`forge test --match-contract BountyReserveDiffTest` — 55/55 pass
-(2026-12-12), incl. election happy path, quorum exact/-1wei,
-ghost/partial-unstake/restake tally semantics, snapshot denominator,
-replacement election, window boundary + mid-window inflow, hostile
-staking matrix (bubble data compared), reentrant release bounded by
-cap, raw slot 0-7 packing assertions, fuzz election/sequence
-(1000 runs verified). Full huff suite 194/194. Known intentional
+`forge test --match-contract BountyReserveDiffTest` — 77/77 pass
+(2026-12-13), incl. pct/floor quorum exact and -1wei, dust-snapshot
+rescue, bond gates/excess/trunc128 cast, escalation ladder to 16x
+cap + finalize reset, auto-settle displacement (slash + in-call
+doubled bond; quorum-met refundable at 28d), settle guards,
+claimBond reverting/reentrant proposer, vote-lock max-merge +
+expiry reset + unstake-lock simulation via mock staking
+(lockedWeight-enforcing unstake), exact tally under post-vote
+stake moves, sweep obligations exact-to-the-wei, hostile staking
+matrix (bubble data compared; finalize/effectiveTally now succeed
+under hostile modes — no staking calls), voters selector removed,
+raw slot 0x00-0x08 + mapping-slot packing assertions, fuzz
+election/sequence (1000 runs verified). Known intentional
 divergence: revert data (reference reason strings, Huff empty),
 except bubbled staking-callee returndata, which matches verbatim.
 
@@ -256,3 +272,51 @@ fuzz op-sequence + single-release (1000 runs verified). Full huff
 suite 238/238. Known intentional divergence: revert data (reference
 reason strings/panics, Huff empty), except bubbled token-callee
 returndata, which matches verbatim.
+
+## SeatStaking — hardening lane, 2026-12-13
+
+Synthetix reward-per-token accumulator with a 30-day ETH drip (§3.6/§9.7),
+hardened 2026-12-13: vote-lock unstake (SR-1) via BountyReserve
+`lockedWeight`, drip pause while empty (SR-5), slot 0x06
+`totalNotified | totalClaimed<<128` sweep ledger + `sweepSurplus()` to
+feeRouter. Immutables (seatToken/feeRouter/minStakeWad/bountyReserve) are a
+128-byte bytecode trailer: constructor validates all four words (addresses
+clean-160 nonzero, minStakeWad == 0.1e18 exact, callvalue reverts), writes
+no storage, returns MAIN ++ args128; circular sibling address resolved at
+deploy by CREATE nonce-map prediction. Authored by omp (Devin SWE-2.1);
+lane report in REPORT-omp.md.
+
+- Source: `SeatStaking.huff`
+  sha256 `6332dcfa79b98cd5fe51589858df77ccb95a412b9b092b541ab5f63fbca0524e`
+- Creation bytecode: `SeatStaking.creation.bin`, 6287 bytes
+  sha256 `93eb01ddf293eb6ee6202c4d98705ee092bfe530b5c9962aae5afcdd42a2571c`
+  keccak256 `0x22ecb8895cd8b513c8d39e9381b0fdc7e65cb926b71c400e2a1c10fd267d9614`
+  (sha256 of the hex text file; keccak256 of the decoded binary bytes)
+- Runtime bytecode: `SeatStaking.runtime.bin`, 6153 bytes — MAIN template
+  (deployed runtime is template ++ 128-byte args trailer; `hnc -r` cannot
+  emit it since the constructor returns its own bytecode, so this file is
+  the template compiled from a ctor-stripped copy — it is embedded verbatim
+  in the creation code at byte offset 134)
+  sha256 `61d097b5ce3719adf8dd965a6f75e87cfaecc413fc04b9c84ed89088a8ade796`
+  keccak256 `0xc6d0be3c540776a6cf8acd380f05544a23c3019548a3a92329a9fd3bcf29c45e`
+- Constructor args appended to creation code:
+  `abi.encode(seatToken, feeRouter, minStakeWad, bountyReserve)` — 128
+  bytes, minStake LOCKED 0.1e18 (Wolf 2026-12-12): constructor reverts
+  (empty data) unless exactly equal, exactly like the reference.
+
+Differential tests vs `../ref/reference/SeatStaking.sol`:
+`forge test` — orchestrator-run locally 2026-12-13: **66/66 pass**,
+both fuzz suites (op-sequence + single-cycle-exact) at 1000 runs.
+Coverage includes the 4-arg constructor matrix, vote-lock (locked /
+exact-boundary / excess / unlock timing / check-before-settle, hostile
+reserve bubble/short/extra/EOA), drip-pause periodFinish shift and
+roll-forward, sweep ledger + sweepSurplus (reverting + reentrant
+feeRouter), and the Huff+Huff circular nonce-map integration with
+BountyReserve (propose/vote/finalize, lock to voteStart+28d). Local hnc
+recompile of creation bytecode verified byte-identical 2026-12-13;
+runtime template embedded verbatim in creation at byte offset 134
+(6287 = 134 + 6153). py-evm smoke harness 81/81. Same inputs => same
+success/failure, returndata, logs, balances. Known intentional
+divergence: revert data (reference has reason strings/panics, Huff
+reverts empty), EXCEPT bubbled callee revert data which matches
+verbatim.

@@ -60,7 +60,7 @@ contract SuccessorTest is Test {
     }
 
     function elect(address who, address voter) internal {
-        reserve.proposeSuccessor(who);
+        reserve.proposeSuccessor{value: reserve.currentBond()}(who);
         vm.prank(voter);
         reserve.voteSuccessor(who);
         vm.warp(block.timestamp + 14 days);
@@ -76,45 +76,56 @@ contract SuccessorTest is Test {
         buyFor(honest, 80e18);
         stakeFor(honest, 80e18);
         address attacker = address(0xA77ACC);
-        buyFor(attacker, 20e18); // exactly 20% of 100 snapshot if held
-        stakeFor(attacker, 20e18);
-        reserve.proposeSuccessor(attacker);
+        buyFor(attacker, 60e18);
+        stakeFor(attacker, 60e18);
+        reserve.proposeSuccessor{value: reserve.currentBond()}(attacker);
         vm.prank(attacker);
         reserve.voteSuccessor(attacker);
         vm.expectRevert(bytes("vote still open"));
         reserve.finalizeSuccessor();
+        // vote-lock: flash exit reverts (SR-1 hardening)
         vm.prank(attacker);
-        staking.unstake(20e18); // flash exit
+        vm.expectRevert(bytes("vote locked"));
+        staking.unstake(60e18);
         vm.warp(block.timestamp + 14 days);
-        assertEq(reserve.effectiveTally(), 0);
-        vm.expectRevert(bytes("no quorum"));
+        assertEq(reserve.effectiveTally(), 60e18);
         reserve.finalizeSuccessor();
-        assertEq(reserve.successor(), address(0));
+        assertEq(reserve.successor(), attacker);
+        // still locked until finalize window ends (+14d more)
+        vm.prank(attacker);
+        vm.expectRevert(bytes("vote locked"));
+        staking.unstake(1e18);
+        vm.warp(block.timestamp + 14 days);
+        vm.prank(attacker);
+        staking.unstake(60e18);
     }
 
-    // Partial unstake cuts effective weight to what remains staked;
-    // restaking before finalize restores it (stake present at finalize).
+    // Vote-lock is amount-scoped: excess above locked weight unstakes.
     function test_partialUnstakeAndRestake() public {
         address voter = address(0x1102);
         buyFor(voter, 100e18);
-        stakeFor(voter, 100e18);
-        reserve.proposeSuccessor(voter); // snapshot 100, quorum 20
+        stakeFor(voter, 60e18); // vote with 60, keep 40 liquid
+        reserve.proposeSuccessor{value: reserve.currentBond()}(voter);
         vm.prank(voter);
         reserve.voteSuccessor(voter);
+        stakeFor(voter, 40e18); // stake more after voting
         vm.prank(voter);
-        staking.unstake(85e18);
-        assertEq(reserve.effectiveTally(), 15e18, "min(cast, stakedNow)");
+        staking.unstake(40e18); // excess above lock exits fine
+        vm.prank(voter);
+        vm.expectRevert(bytes("vote locked"));
+        staking.unstake(1e18);
+        assertEq(reserve.effectiveTally(), 60e18);
         vm.warp(block.timestamp + 14 days);
-        vm.expectRevert(bytes("no quorum"));
-        reserve.finalizeSuccessor();
-        stakeFor(voter, 85e18); // restake inside finalize window
-        assertEq(reserve.effectiveTally(), 100e18);
         reserve.finalizeSuccessor();
         assertEq(reserve.successor(), voter);
+        // bond refundable to proposer (this contract)
+        uint256 before = address(this).balance;
+        reserve.claimBond();
+        assertEq(address(this).balance, before + 0.222 ether);
     }
 
     // Whale bleed bound: even a fully captured successor drains at most
-    // 2% of window-start balance per 30 days (PROPOSED cap). Quantified
+    // 2% of window-start balance per 30 days (locked cap). Quantified
     // over 12 windows with zero inflows: >=78% of reserve remains.
     function test_whaleBleedBound() public {
         address whale = address(0xBEEF);
@@ -189,7 +200,7 @@ contract SuccessorTest is Test {
         reserve.finalizeSuccessor(); // second finalize = replay
         // New election for someone else: old vote does not carry over.
         address other = address(0x1106);
-        reserve.proposeSuccessor(other);
+        reserve.proposeSuccessor{value: reserve.currentBond()}(other);
         assertEq(reserve.tally(), 0);
         assertEq(reserve.effectiveTally(), 0);
         vm.warp(block.timestamp + 14 days);
@@ -211,13 +222,13 @@ contract SuccessorTest is Test {
         address attacker = address(0x1108);
         buyFor(attacker, 10e18);
         stakeFor(attacker, 10e18);
-        reserve.proposeSuccessor(attacker); // snapshot 100, quorum 20
+        reserve.proposeSuccessor{value: reserve.currentBond()}(attacker); // snapshot 100, quorum floor 53.55
         vm.prank(attacker);
         reserve.voteSuccessor(attacker); // 10 < 20
         vm.prank(honest);
         staking.unstake(90e18); // denominator would be 10 live; snapshot holds
         vm.warp(block.timestamp + 14 days);
-        assertEq(reserve.quorumRequired(), 20e18);
+        assertEq(reserve.quorumRequired(), 53.55e18);
         vm.expectRevert(bytes("no quorum"));
         reserve.finalizeSuccessor();
     }

@@ -622,7 +622,8 @@ can build, verify, and mirror it before then.
 
 - `huff/` — Huff (Huff Neo, pinned toolchain) contract sources, creation
   and runtime bytecode, differential tests, and recorded hashes.
-  6 of 7 Huff contracts present; SeatStaking is the last one landing.
+  All 7 Huff contracts present (SeatStaking landed 2026-12-13;
+  successor hardening included: quorum floor, vote-lock, proposal bond).
   LiquiditySeeder is Solidity by design (Uniswap V2 pair creation).
 - `ref/` — Solidity reference implementation + Foundry test suite; the
   executable spec the Huff contracts are differential-tested against.

@@ -200,7 +200,8 @@ contract Attacks2SeederTest is Test {
         staking = new SeatStaking(address(token), address(router), 0.1e18, address(reserve));
         vesting = new FounderVesting(founder, address(token), LAUNCH, 78_883_200);
         seeder = new LiquiditySeeder(
-            address(token), preAuction, address(factory), address(uniRouter), address(weth)
+            address(token), preAuction, address(factory), address(uniRouter), address(weth),
+            address(router)
         );
         auction = new SeatAuction(
             address(token), address(vesting), address(reserve), address(seeder), LAUNCH
@@ -431,10 +432,9 @@ contract Attacks2SeederTest is Test {
         seeder.seed();
         uint256 pendEth = seeder.pendingEth();
         vm.deal(address(seeder), address(seeder).balance + 5 ether); // forced
-        // forced ETH never enters pendingEth ledger, no sweep exists:
-        // trapped forever (5 ETH in this scenario). Wolf decision: add
-        // sweepSurplus into pendingEth (joins liquidity, LP burned) or
-        // accept trapped forced ETH as inert.
+        // forced ETH never enters pendingEth ledger; while seats remain it
+        // stays inert (sweepExhaustedEth, SR-10, only unlocks once the seat
+        // leg is exhausted — then it recovers forced ETH too, see below).
         assertEq(seeder.pendingEth(), pendEth);
         emit log_named_uint("seeder trapped forced ETH (wei)", 5 ether);
         emit log_named_uint("seeder balance vs pendingEth gap",
@@ -466,5 +466,69 @@ contract Attacks2SeederTest is Test {
         (ok, ) = address(seeder).call{value: 1 ether}("");
         assertTrue(ok, "receive accepts plain ETH");
         assertEq(seeder.pendingEth(), pendBefore + 1 ether);
+    }
+
+    // SR-10 sweep guards: pre-seed ETH is still seedable (not divertable);
+    // seeded with seats remaining, ETH can still pair (not sweepable).
+    function test_SR10_sweepGuards() public {
+        buySeats(111e18);
+        vm.expectRevert(bytes("not seeded"));
+        seeder.sweepExhaustedEth();
+        seeder.seed(); // ETH-limited at launch price: seats remain
+        assertGt(seeder.pendingSeat(), 0);
+        buySeats(10e18);
+        assertGt(seeder.pendingEth(), 0);
+        vm.expectRevert(bytes("seats remain"));
+        seeder.sweepExhaustedEth();
+        // A158: trailing calldata reverts
+        bytes memory trail = abi.encodePacked(bytes32(uint256(1)));
+        (bool ok, ) = address(seeder).call(abi.encodePacked(
+            bytes4(keccak256("sweepExhaustedEth()")), trail));
+        assertFalse(ok, "sweep trailing calldata reverts");
+    }
+
+    // SR-10: floor seed exhausts seats; sweep recovers ledger ETH AND
+    // forced ETH to FeeRouter; seat donation after exhaustion neither
+    // re-credits the ledger nor blocks the sweep (donated seats are the
+    // bounded inert residue).
+    function test_SR10_sweepRecoversLedgerAndForcedEth() public {
+        buySeats(111e18);
+        vm.warp(block.timestamp + 70 days); // marginal at 0.1x floor
+        seeder.seed();
+        assertEq(seeder.pendingSeat(), 0);
+        vm.deal(address(seeder), address(seeder).balance + 5 ether); // forced
+        token.transfer(address(seeder), 3e18); // donation: no ledger credit
+        assertEq(seeder.pendingSeat(), 0);
+        uint256 bal = address(seeder).balance;
+        uint256 feesBefore = router.pendingFees();
+        seeder.sweepExhaustedEth();
+        assertEq(address(seeder).balance, 0);
+        assertEq(seeder.pendingEth(), 0);
+        assertEq(router.pendingFees(), feesBefore + bal, "ledger+forced swept");
+        assertEq(token.balanceOf(address(seeder)), 3e18, "donated seats inert residue");
+        vm.expectRevert(bytes("nothing to sweep"));
+        seeder.sweepExhaustedEth();
+    }
+
+    // SR-10 partial-fill guard + allowance hygiene (review LOW): seed into
+    // an existing pool priced 4% ABOVE marginal -> router fills only
+    // ~96.15% of seatAmt, remainder re-credited to pendingSeat, standing
+    // router allowance reset to zero, sweep blocked while seats remain.
+    function test_SR10_partialFillAllowanceReset() public {
+        address pair = factory.createPair(address(token), address(weth));
+        MockPair p = MockPair(pair);
+        buySeats(111e18);
+        uint256 marginal = auction.spotPrice();
+        _setPairReserves(p, 10e18, (marginal * 104) / 10); // pool +4%
+        seeder.seed();
+        assertTrue(seeder.seeded());
+        assertEq(
+            token.allowance(address(seeder), address(uniRouter)), 0,
+            "router allowance reset after partial fill"
+        );
+        assertGt(seeder.pendingSeat(), 0, "unpulled seats re-credited");
+        buySeats(10e18);
+        vm.expectRevert(bytes("seats remain"));
+        seeder.sweepExhaustedEth();
     }
 }

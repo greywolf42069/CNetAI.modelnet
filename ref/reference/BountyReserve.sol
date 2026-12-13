@@ -310,7 +310,29 @@ contract BountyReserve {
         bondAmount = 0;
     }
 
-    /// @notice Open an election. Permissionless, exact bond required.
+    /// @notice Crank: settle + clear an expired election so the next
+    ///         bond amount is known exactly before proposing.
+    function settleExpiredElection() external {
+        require(msg.data.length == 4, "calldata length"); // A158 canonical
+        require(candidate != address(0), "no election");
+        require(
+            block.timestamp >= uint256(voteStart) + VOTE_WINDOW,
+            "election active"
+        );
+        require(
+            tally < quorumRequired()
+                || block.timestamp
+                    >= uint256(voteStart) + VOTE_WINDOW + FINALIZE_WINDOW,
+            "election active"
+        );
+        _settleBond();
+        candidate = address(0);
+        voteStart = 0;
+        tally = 0;
+        totalStakedSnapshot = 0;
+    }
+
+    /// @notice Open an election. Permissionless, bond required (>=
     ///         Active election: vote window always blocks overwrite;
     ///         finalize window blocks only if quorum is met (a
     ///         sub-quorum election is dead at vote-window end and can
@@ -331,7 +353,9 @@ contract BountyReserve {
             );
             _settleBond();
         }
-        require(msg.value == currentBond(), "bond");
+        // >= bond: caller cannot know if displacing a failed election
+        // doubles the bond inside this same call; excess is refundable.
+        require(msg.value >= currentBond(), "bond");
         uint128 snapshot = seatStaking.totalStaked();
         require(snapshot > 0, "nothing staked");
         electionId += 1;
@@ -340,7 +364,12 @@ contract BountyReserve {
         tally = 0;
         totalStakedSnapshot = snapshot;
         proposer = msg.sender;
-        bondAmount = uint128(msg.value);
+        bondAmount = uint128(currentBond());
+        if (msg.value > bondAmount) {
+            uint128 excess = uint128(msg.value - bondAmount);
+            bondRefunds[msg.sender] += excess;
+            pendingRefundTotal += excess;
+        }
         emit SuccessorProposed(who, voteStart);
     }
 

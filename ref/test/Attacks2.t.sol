@@ -1044,7 +1044,7 @@ contract Attacks2Test is Test {
     function _electSuccessor(address who) internal {
         // LOCKED mechanism: vote window, then separate finalize window
         // (staked-at-finalize). Caller must hold stake through the warp.
-        reserve.proposeSuccessor(who);
+        reserve.proposeSuccessor{value: reserve.currentBond()}(who);
         reserve.voteSuccessor(who);
         vm.warp(block.timestamp + 14 days);
         reserve.finalizeSuccessor();
@@ -1054,26 +1054,20 @@ contract Attacks2Test is Test {
         // Sole staker = 100% of snapshot, but flash capture FAILS: finalize
         // during the vote window reverts, and unstaking before finalize
         // zeroes the effective tally (staked-at-finalize, LOCKED).
-        buySeats(1e18);
-        stakeFor(address(this), 1e18);
+        buySeats(60e18);
+        stakeFor(address(this), 60e18);
         (bool ok, ) = address(reserve).call{value: 100 ether}("");
         assertTrue(ok);
-        reserve.proposeSuccessor(address(this));
+        reserve.proposeSuccessor{value: reserve.currentBond()}(address(this));
         reserve.voteSuccessor(address(this));
         vm.expectRevert(bytes("vote still open"));
         reserve.finalizeSuccessor(); // same-block flash finalize blocked
-        staking.unstake(1e18); // flash exit before finalize
+        vm.expectRevert(bytes("vote locked"));
+        staking.unstake(60e18); // flash exit blocked by vote-lock (SR-1)
         vm.warp(block.timestamp + 14 days);
-        assertEq(reserve.effectiveTally(), 0, "ghost weight counts zero");
-        vm.expectRevert(bytes("no quorum"));
+        assertEq(reserve.effectiveTally(), 60e18, "tally exact under lock");
         reserve.finalizeSuccessor();
-        assertEq(reserve.successor(), address(0), "no successor from flash");
-        // Honest path: restake, fresh election after expiry, hold through
-        // finalize -> successor set; 90d timelock still bounds release.
-        vm.warp(block.timestamp + 14 days);
-        token.approve(address(staking), 1e18);
-        staking.stake(1e18);
-        _electSuccessor(address(this));
+        assertEq(reserve.successor(), address(this));
         assertEq(reserve.successor(), address(this));
         vm.expectRevert(bytes("timelock"));
         reserve.release(1 ether);
@@ -1090,9 +1084,9 @@ contract Attacks2Test is Test {
         buyFor(honest, 100e18);
         stakeFor(honest, 100e18);
         address attacker = address(0xA148);
-        buyFor(attacker, 24e18);
-        stakeFor(attacker, 24e18);
-        reserve.proposeSuccessor(attacker); // snapshot 124, quorum ceil=25
+        buyFor(attacker, 53e18);
+        stakeFor(attacker, 53e18);
+        reserve.proposeSuccessor{value: reserve.currentBond()}(attacker); // quorum floor 53.55
         vm.prank(attacker);
         reserve.voteSuccessor(attacker);
         // top-up after voting does not raise recorded weight (cap = cast)
@@ -1102,15 +1096,14 @@ contract Attacks2Test is Test {
         vm.expectRevert(bytes("already voted"));
         reserve.voteSuccessor(attacker);
         vm.warp(block.timestamp + 14 days);
-        // effective 24 < quorum 25 (snapshot denominator cannot shrink)
+        // effective 53 < floor 53.55
         vm.expectRevert(bytes("no quorum"));
         reserve.finalizeSuccessor();
-        // ghost weight: unstake all -> effective 0, finalize still fails.
-        // (Pre-lock placeholder finalized here on ghost weight; LOCKED
-        // staked-at-finalize kills it.)
+        // vote-lock: unstaking voted weight reverts; tally exact.
         vm.prank(attacker);
-        staking.unstake(25e18);
-        assertEq(reserve.effectiveTally(), 0);
+        vm.expectRevert(bytes("vote locked"));
+        staking.unstake(53e18);
+        assertEq(reserve.effectiveTally(), 53e18);
         vm.expectRevert(bytes("no quorum"));
         reserve.finalizeSuccessor();
         assertEq(reserve.successor(), address(0));
@@ -1119,37 +1112,39 @@ contract Attacks2Test is Test {
     }
 
     function test_A148_electionOverwriteAndKeyCollision() public {
-        buySeats(10e18);
-        stakeFor(address(this), 10e18);
+        buySeats(60e18);
+        stakeFor(address(this), 60e18);
         address cand1 = address(0xCA01);
         address cand2 = address(0xCA02);
-        reserve.proposeSuccessor(cand1);
+        reserve.proposeSuccessor{value: reserve.currentBond()}(cand1);
         reserve.voteSuccessor(cand1);
-        // active election cannot be overwritten during vote OR finalize phase
+        // active election cannot be overwritten during vote OR finalize
+        // phase (quorum met)
+        uint256 bond = reserve.currentBond();
         vm.expectRevert(bytes("election active"));
-        reserve.proposeSuccessor(cand2);
+        reserve.proposeSuccessor{value: bond}(cand2);
         vm.warp(block.timestamp + 14 days);
         vm.expectRevert(bytes("election active"));
-        reserve.proposeSuccessor(cand2);
+        reserve.proposeSuccessor{value: bond}(cand2);
         reserve.finalizeSuccessor();
         assertEq(reserve.successor(), cand1);
         // double-finalize / replay reverts (election closed)
         vm.expectRevert(bytes("no election"));
         reserve.finalizeSuccessor();
         // fresh election: same voter can vote again (electionId keying)
-        reserve.proposeSuccessor(cand2);
+        reserve.proposeSuccessor{value: reserve.currentBond()}(cand2);
         reserve.voteSuccessor(cand2);
         vm.warp(block.timestamp + 14 days);
         reserve.finalizeSuccessor();
         assertEq(reserve.successor(), cand2);
         // expired election (vote+finalize windows passed) can be overwritten;
         // late finalize reverts
-        reserve.proposeSuccessor(cand1);
+        reserve.proposeSuccessor{value: reserve.currentBond()}(cand1);
         reserve.voteSuccessor(cand1);
         vm.warp(block.timestamp + 28 days);
         vm.expectRevert(bytes("finalize window closed"));
         reserve.finalizeSuccessor();
-        reserve.proposeSuccessor(cand2);
+        reserve.proposeSuccessor{value: reserve.currentBond()}(cand2);
         assertEq(reserve.candidate(), cand2);
         // vote after vote window reverts
         vm.warp(block.timestamp + 14 days);
@@ -1158,8 +1153,8 @@ contract Attacks2Test is Test {
     }
 
     function test_A149_capBasisDonationAndWindowBurst() public {
-        buySeats(10e18);
-        stakeFor(address(this), 10e18);
+        buySeats(60e18);
+        stakeFor(address(this), 60e18);
         (bool ok, ) = address(reserve).call{value: 100 ether}("");
         assertTrue(ok);
         _electSuccessor(address(this));
@@ -1214,8 +1209,8 @@ contract Attacks2Test is Test {
 
     function test_Reentrancy_reserveReleaseCallback() public {
         CallbackReceiver succ = new CallbackReceiver();
-        buySeats(10e18);
-        stakeFor(address(this), 10e18);
+        buySeats(60e18);
+        stakeFor(address(this), 60e18);
         (bool ok, ) = address(reserve).call{value: 100 ether}("");
         assertTrue(ok);
         _electSuccessor(address(succ));

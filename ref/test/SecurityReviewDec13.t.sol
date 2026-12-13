@@ -173,7 +173,8 @@ contract SecurityReviewDec13Test is Test {
         staking = new SeatStaking(address(token), address(router), 0.1e18, address(reserve));
         vesting = new FounderVesting(founder, address(token), LAUNCH, 78_883_200);
         seeder = new LiquiditySeeder(
-            address(token), preAuction, address(factory), address(uniRouter), address(weth)
+            address(token), preAuction, address(factory), address(uniRouter), address(weth),
+            address(router)
         );
         auction = new SeatAuction(
             address(token), address(vesting), address(reserve), address(seeder), LAUNCH
@@ -233,8 +234,14 @@ contract SecurityReviewDec13Test is Test {
     // -----------------------------------------------------------------------
     function _standalone() internal returns (SeatToken t, SeatStaking s, BountyReserve r) {
         t = new SeatToken(address(this), address(0xBEEF), address(0xCAFE), 222e18);
-        s = new SeatStaking(address(t), address(0xFEE), 0.1e18);
-        r = new BountyReserve(address(s), address(0xFEE));
+        uint64 n = vm.getNonce(address(this));
+        address preS = vm.computeCreateAddress(address(this), n);
+        address preR = vm.computeCreateAddress(address(this), n + 1);
+        s = new SeatStaking(address(t), address(0xFEE), 0.1e18, preR);
+        r = new BountyReserve(preS, address(0xFEE));
+        vm.deal(address(this), 1000 ether);
+        vm.deal(attacker, 1000 ether);
+        vm.deal(honest, 1000 ether);
     }
 
     function _stake(SeatToken t, SeatStaking s, address who, uint256 amt) internal {
@@ -245,108 +252,97 @@ contract SecurityReviewDec13Test is Test {
         vm.stopPrank();
     }
 
+    // SR-1 HARDENED: vote-lock blocks unstake until finalize window end.
     function test_SecRev_successorFlashTwoInstants() public {
         (SeatToken t, SeatStaking s, BountyReserve r) = _standalone();
         _stake(t, s, honest, 40e18);
-        _stake(t, s, attacker, 10e18); // "borrowed"
-        r.proposeSuccessor(attacker); // snapshot 50, quorum 10
+        _stake(t, s, attacker, 60e18); // above floor, borrowed
+        r.proposeSuccessor{value: r.currentBond()}(attacker);
         vm.prank(attacker);
         r.voteSuccessor(attacker);
-        // unstake immediately — capital at risk for one block
+        // flash exit now reverts: stake is vote-locked 28d
         vm.prank(attacker);
-        s.unstake(10e18);
-        assertEq(s.staked(attacker), 0);
+        vm.expectRevert(bytes("vote locked"));
+        s.unstake(60e18);
         vm.warp(block.timestamp + 14 days);
-        assertEq(s.staked(attacker), 0, "unstaked the whole vote window");
-        // restake in the finalize block ("second flash loan"), finalize, exit
-        vm.startPrank(attacker);
-        t.approve(address(s), 10e18);
-        s.stake(10e18);
-        vm.stopPrank();
-        r.finalizeSuccessor();
         vm.prank(attacker);
-        s.unstake(10e18);
-        assertEq(r.successor(), attacker, "captured with two-instant stake");
+        vm.expectRevert(bytes("vote locked"));
+        s.unstake(1e18);
+        r.finalizeSuccessor(); // capital stayed locked the whole window
+        assertEq(r.successor(), attacker);
+        vm.warp(block.timestamp + 14 days); // finalize window end
+        vm.prank(attacker);
+        s.unstake(60e18); // unlocks only now
         assertEq(s.staked(attacker), 0);
     }
 
-    // -----------------------------------------------------------------------
-    // SR-2 (HIGH, design): low-snapshot capture. Quorum is 20% of the
-    // propose-time snapshot with no absolute floor. Early launch / quiet
-    // period: honest totalStaked = 0.1 MNST (one min staker) => quorum
-    // 0.02 MNST; attacker stakes 0.1 AFTER propose and captures successor.
-    // -----------------------------------------------------------------------
+    // SR-2 HARDENED: quorum floor kills low-snapshot capture.
     function test_SecRev_successorLowSnapshotCapture() public {
         (SeatToken t, SeatStaking s, BountyReserve r) = _standalone();
         _stake(t, s, honest, 0.1e18);
-        r.proposeSuccessor(attacker); // snapshot 0.1, quorum 0.02
-        assertEq(r.quorumRequired(), 0.02e18);
-        _stake(t, s, attacker, 0.1e18); // staked after snapshot
+        r.proposeSuccessor{value: r.currentBond()}(attacker);
+        assertEq(r.quorumRequired(), 53.55e18, "absolute floor");
+        _stake(t, s, attacker, 0.1e18);
         vm.prank(attacker);
         r.voteSuccessor(attacker);
         vm.warp(block.timestamp + 14 days);
+        vm.expectRevert(bytes("no quorum"));
         r.finalizeSuccessor();
-        assertEq(r.successor(), attacker, "0.1 MNST captured the reserve successor");
+        assertEq(r.successor(), address(0));
     }
 
-    // -----------------------------------------------------------------------
-    // SR-3 (HIGH, design): proposal griefing blocks the replacement
-    // election that spec 6.3 relies on during the 90d timelock. propose is
-    // permissionless, one active election blocks all others for 28d, no
-    // bond. Captured successor re-proposes junk at each expiry; legitimate
-    // replacement can never open. Cost: ~13 tx/year.
-    // -----------------------------------------------------------------------
+    // SR-3 HARDENED: junk elections die at 14d, bond slashed + doubles;
+    // honest replacement opens at each 14d expiry, grief cost escalates.
     function test_SecRev_proposalGriefBlocksReplacement() public {
         (SeatToken t, SeatStaking s, BountyReserve r) = _standalone();
-        _stake(t, s, honest, 10e18);
-        _stake(t, s, attacker, 10e18);
-        // attacker wins an election (both staked, quorum 4 of snapshot 20)
-        r.proposeSuccessor(attacker);
+        _stake(t, s, honest, 60e18);
+        _stake(t, s, attacker, 60e18);
+        r.proposeSuccessor{value: r.currentBond()}(attacker);
         vm.prank(attacker);
         r.voteSuccessor(attacker);
         vm.warp(block.timestamp + 14 days);
         r.finalizeSuccessor();
         assertEq(r.successor(), attacker);
-        uint64 setTime = r.successorSetTime();
-        // junk-propose immediately; honest replacement reverts for 28d
+        uint256 reserveBefore = r.balance();
         for (uint256 cycle = 0; cycle < 3; cycle++) {
+            uint256 bond = r.currentBond();
+            assertEq(bond, 0.222 ether << (2 * cycle), "bond doubles per failure");
             vm.prank(attacker);
-            r.proposeSuccessor(address(0xDEAD)); // junk candidate, never voted
+            r.proposeSuccessor{value: bond}(address(0xDEAD)); // junk, no votes
             vm.prank(honest);
             vm.expectRevert(bytes("election active"));
-            r.proposeSuccessor(honest);
-            vm.warp(block.timestamp + 28 days);
+            r.proposeSuccessor{value: bond}(honest);
+            vm.warp(block.timestamp + 14 days); // sub-quorum: dead at 14d
+            r.settleExpiredElection(); // slash junk bond, bond now known
+            vm.prank(honest);
+            r.proposeSuccessor{value: r.currentBond()}(honest);
+            assertEq(r.candidate(), honest);
+            // honest abandons (no votes); settle to continue proof
+            vm.warp(block.timestamp + 14 days);
+            r.settleExpiredElection();
         }
-        // 84 days of the 90-day timelock consumed, replacement never opened
-        assertEq(r.successor(), attacker);
-        assertGe(block.timestamp, uint256(setTime) + 84 days);
-        emit log_named_uint("SR3 days of timelock griefed", (block.timestamp - setTime) / 1 days);
+        assertGt(r.balance(), reserveBefore, "slashed bonds accrue to reserve");
+        emit log_named_uint("SR3 failed elections", r.failedElections());
     }
 
-    // -----------------------------------------------------------------------
-    // SR-4 (MED, design): finalize voter-loop DoS with RECYCLED stake.
-    // Spec 6.3 claims sybil entries cost "stake capital each" — false: one
-    // 0.1 MNST pot stake-vote-unstake-transfer cycles through unlimited
-    // sybils; voters[] grows unboundedly; effectiveTally loops with an
-    // external staticcall per voter. Measure finalize gas at N=1200 and
-    // extrapolate to a 30M block.
-    // -----------------------------------------------------------------------
+    // SR-4 HARDENED: no voter scan; recycled-stake sybils cannot unstake
+    // (vote-lock), finalize gas is O(1) in voter count.
     function test_SecRev_voterLoopFinalizeGas() public {
         (SeatToken t, SeatStaking s, BountyReserve r) = _standalone();
-        _stake(t, s, honest, 10e18);
-        r.proposeSuccessor(honest); // snapshot 10, quorum 2
+        _stake(t, s, honest, 60e18);
+        r.proposeSuccessor{value: r.currentBond()}(honest);
         vm.prank(honest);
         r.voteSuccessor(honest);
-        uint256 n = 1200;
+        uint256 n = 200;
         for (uint256 i = 0; i < n; i++) {
             address sybil = address(uint160(0x100000 + i));
-            t.transfer(sybil, 0.1e18); // same recycled pot
+            t.transfer(sybil, 0.1e18); // each sybil needs its OWN locked pot
             vm.startPrank(sybil);
             t.approve(address(s), 0.1e18);
             s.stake(0.1e18);
             r.voteSuccessor(honest);
-            s.unstake(0.1e18);
-            t.transfer(address(this), 0.1e18);
+            vm.expectRevert(bytes("vote locked"));
+            s.unstake(0.1e18); // recycling blocked
             vm.stopPrank();
         }
         vm.warp(block.timestamp + 14 days);
@@ -354,35 +350,44 @@ contract SecurityReviewDec13Test is Test {
         r.finalizeSuccessor();
         uint256 used = g0 - gasleft();
         emit log_named_uint("SR4 voters", n + 1);
-        emit log_named_uint("SR4 finalize gas", used);
-        emit log_named_uint("SR4 gas per voter", used / (n + 1));
-        emit log_named_uint("SR4 voters to exceed 30M gas", (30_000_000 * (n + 1)) / used);
+        emit log_named_uint("SR4 finalize gas (O(1))", used);
+        assertLt(used, 200_000, "finalize independent of voter count");
         assertEq(r.successor(), honest);
     }
 
-    // -----------------------------------------------------------------------
-    // SR-5 (MED, design): staking drip stranded when totalStaked hits zero
-    // mid-period. Notify 30 ETH, sole staker unstakes immediately, nobody
-    // stakes for the 30d drip: entire 30 ETH becomes unpayable residue.
-    // SeatStaking has NO sweepSurplus (spec 9.6 says every ETH holder has
-    // one) — forced ETH strands the same way. Permanent lockup.
-    // -----------------------------------------------------------------------
+    // SR-5 HARDENED: drip pauses while empty; sweep exists for forced ETH.
     function test_SecRev_stakingDripStrandedWhenEmpty() public {
         SeatToken t = new SeatToken(address(this), address(0xBEEF), address(0xCAFE), 222e18);
-        SeatStaking s = new SeatStaking(address(t), address(this), 0.1e18);
+        SeatStaking s;
+        (t, s, ) = _standalone2(t);
         _stake(t, s, honest, 1e18);
         s.notifyReward{value: 30 ether}();
         vm.prank(honest);
-        s.unstake(1e18); // sole staker leaves at drip start
+        s.unstake(1e18);
         vm.warp(block.timestamp + 31 days);
-        _stake(t, s, honest, 1e18); // restake after period end
-        assertEq(s.earned(honest), 0, "drip accrued to nobody");
+        _stake(t, s, honest, 1e18); // drip resumes, not burned
+        vm.warp(block.timestamp + 30 days);
+        assertGt(s.earned(honest), 28.9 ether, "drip paid after pause");
         vm.prank(honest);
-        vm.expectRevert(bytes("nothing to claim"));
         s.claim();
-        assertEq(address(s).balance, 30 ether, "30 ETH stranded in staking");
-        (bool ok,) = address(s).call(abi.encodeWithSignature("sweepSurplus()"));
-        assertFalse(ok, "no sweep function exists");
+        // forced ETH sweepable
+        vm.deal(address(s), address(s).balance + 5 ether);
+        uint256 before = address(this).balance;
+        s.sweepSurplus();
+        assertGe(address(this).balance, before + 5 ether - 1 ether);
+    }
+
+    function _standalone2(SeatToken t0)
+        internal
+        returns (SeatToken t, SeatStaking s, BountyReserve r)
+    {
+        t = t0;
+        uint64 n = vm.getNonce(address(this));
+        address preS = vm.computeCreateAddress(address(this), n);
+        address preR = vm.computeCreateAddress(address(this), n + 1);
+        s = new SeatStaking(address(t), address(this), 0.1e18, preR);
+        r = new BountyReserve(preS, address(this));
+        vm.deal(address(this), 1000 ether);
     }
 
     // -----------------------------------------------------------------------
@@ -443,13 +448,17 @@ contract SecurityReviewDec13Test is Test {
     }
 
     // -----------------------------------------------------------------------
-    // SR-10 (MED, design): late seed at floor price strands seeder ETH
-    // forever. seed() is permissionless once 111 sold; if sales stall ~9
-    // weeks the marginal hits the 0.1x floor, seed becomes seat-limited
+    // SR-10 (MED, design) — FIXED: late seed at floor price stranded seeder
+    // ETH forever. seed() is permissionless once 111 sold; if sales stall
+    // ~9 weeks the marginal hits the 0.1x floor, seed becomes seat-limited
     // and deploys the ENTIRE 222 carve for ~4.9 ETH. pendingSeat = 0
-    // forever after (donations don't re-credit the ledger), addLiquidity
-    // requires both legs, seeder has no sweep: 30% of ALL future auction
-    // proceeds strand in the seeder permanently. Anyone can crank this.
+    // forever after (donations don't re-credit the ledger) and addLiquidity
+    // requires both legs, so pre-fix 30% of ALL future auction proceeds
+    // stranded in the seeder permanently (proof: 4.10 ETH at seed, 5.75
+    // ETH after +100 seats, growing per sale). Fix: permissionless
+    // sweepExhaustedEth() sends the ETH to FeeRouter once seeded with the
+    // seat leg exhausted. This test replays the exact scenario and asserts
+    // nothing remains stranded.
     // -----------------------------------------------------------------------
     function test_SecRev_lateSeedStrandsSeederEth() public {
         buySeats(111e18);
@@ -461,12 +470,32 @@ contract SecurityReviewDec13Test is Test {
         assertEq(seeder.pendingSeat(), 0, "entire carve deployed at floor");
         assertGt(seeder.pendingEth(), 4 ether, "seed ETH left over");
         // future sales keep feeding pendingEth; none of it can ever deploy
+        // into liquidity (seat leg terminal) — but it is no longer stranded
         buySeats(100e18);
         uint256 stranded = seeder.pendingEth();
-        emit log_named_uint("SR10 stranded pendingEth after +100 seats", stranded);
+        emit log_named_uint("SR10 pendingEth after +100 seats (pre-sweep)", stranded);
         vm.expectRevert(bytes("nothing pending"));
         seeder.addLiquidity();
-        assertEq(seeder.pendingEth(), stranded);
+        // permissionless sweep recovers the full balance to FeeRouter,
+        // credited to pendingFees for redistribution under locked splits
+        uint256 feesBefore = router.pendingFees();
+        uint256 balBefore = address(seeder).balance;
+        assertEq(balBefore, stranded, "no forced ETH in this scenario");
+        vm.prank(attacker); // anyone can crank; caller gets nothing
+        seeder.sweepExhaustedEth();
+        assertEq(seeder.pendingEth(), 0, "ledger cleared");
+        assertEq(address(seeder).balance, 0, "ETH no longer stranded");
+        assertEq(router.pendingFees(), feesBefore + stranded, "swept to FeeRouter");
+        // and it stays recoverable as more sales land
+        buySeats(10e18);
+        uint256 trickle = seeder.pendingEth();
+        assertGt(trickle, 0);
+        seeder.sweepExhaustedEth();
+        assertEq(address(seeder).balance, 0);
+        assertEq(router.pendingFees(), feesBefore + stranded + trickle);
+        // empty sweep reverts cleanly
+        vm.expectRevert(bytes("nothing to sweep"));
+        seeder.sweepExhaustedEth();
     }
 
     // -----------------------------------------------------------------------

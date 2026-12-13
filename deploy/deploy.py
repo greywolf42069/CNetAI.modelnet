@@ -165,14 +165,17 @@ def ctor_args(name, addr, ext):
         return b"".join([word_addr(ext["multisig"]),
                          word_addr(addr["SeatToken"]),
                          word_uint(LAUNCH_TS), word_uint(VESTING_SECONDS)])
-    if name == "LiquiditySeeder":  # (token, auction, factory, router, weth)
+    if name == "LiquiditySeeder":  # (token, auction, factory, router, weth, feeRouter)
+        # feeRouter arg added SR-10 (2026-12-13): sweepExhaustedEth sink.
+        # Predicted sibling address, nonce map unchanged.
         return b"".join([word_addr(addr["SeatToken"]),
                          word_addr(addr["SeatAuction"]),
                          word_addr(ext["factory"]), word_addr(ext["router"]),
-                         word_addr(ext["weth"])])
-    if name == "SeatStaking":    # (token, feeRouter, minStakeWad)
+                         word_addr(ext["weth"]), word_addr(addr["FeeRouter"])])
+    if name == "SeatStaking":    # (token, feeRouter, minStakeWad, reserve)
         return b"".join([word_addr(addr["SeatToken"]),
-                         word_addr(addr["FeeRouter"]), word_uint(MIN_STAKE)])
+                         word_addr(addr["FeeRouter"]), word_uint(MIN_STAKE),
+                         word_addr(addr["BountyReserve"])])
     if name == "BountyReserve":  # (seatStaking, feeRouter)
         return b"".join([word_addr(addr["SeatStaking"]),
                          word_addr(addr["FeeRouter"])])
