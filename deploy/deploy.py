@@ -77,6 +77,12 @@ DECAY_BOUNDS = [1861315200, 1955923200, 2113776000, 2587075200]  # 2028/31/36/51
 UNISWAP_FACTORY = "0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f"   # mainnet V2
 UNISWAP_ROUTER = "0x7a250d5630B4cF539739dF2C5dAcb4c659F2488D"    # mainnet V2
 WETH = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"              # mainnet WETH9
+# Sepolia Uniswap V2 profile — pinned + onchain-verified 2026-12-13
+# (lanes/SEPOLIA_REHEARSAL.md). Rehearsal only; canonical deploy is
+# mainnet-profile. --profile sepolia selects these unless overridden.
+SEPOLIA_FACTORY = "0xF62c03E08ada871A0bEb309762E260a7a6a880E6"
+SEPOLIA_ROUTER = "0xeE567Fe1712Faf6149d80dA1E6934E354124CfE3"
+SEPOLIA_WETH = "0xfFf9976782d46CC05630D1f6eBAb18b2324d6B14"
 
 ALLOWED_CHAINS = {31337: "anvil", 11155111: "sepolia"}
 ANVIL_KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
@@ -241,9 +247,12 @@ def main():
                     help="founder multisig: FeeRouter founder + vesting beneficiary")
     ap.add_argument("--mdinu-treasury", default=None,
                     help="MDINU treasury accumulator (default: the multisig)")
-    ap.add_argument("--factory", default=UNISWAP_FACTORY)
-    ap.add_argument("--router", default=UNISWAP_ROUTER)
-    ap.add_argument("--weth", default=WETH)
+    ap.add_argument("--profile", choices=["mainnet", "sepolia"],
+                    default="mainnet",
+                    help="external-address profile (factory/router/WETH)")
+    ap.add_argument("--factory", default=None)
+    ap.add_argument("--router", default=None)
+    ap.add_argument("--weth", default=None)
     ap.add_argument("--launch-ts", type=int, default=None,
                     help="REHEARSAL ONLY: override launch timestamp (auction/"
                          "vesting start). Refused unless chain is anvil/"
@@ -270,9 +279,12 @@ def main():
         "multisig": check_addr("multisig", args.multisig),
         "mdinu_treasury": check_addr("mdinu-treasury",
                                      args.mdinu_treasury or args.multisig),
-        "factory": check_addr("factory", args.factory),
-        "router": check_addr("router", args.router),
-        "weth": check_addr("weth", args.weth),
+        "factory": check_addr("factory", args.factory or (
+            SEPOLIA_FACTORY if args.profile == "sepolia" else UNISWAP_FACTORY)),
+        "router": check_addr("router", args.router or (
+            SEPOLIA_ROUTER if args.profile == "sepolia" else UNISWAP_ROUTER)),
+        "weth": check_addr("weth", args.weth or (
+            SEPOLIA_WETH if args.profile == "sepolia" else WETH)),
     }
     if len({ext["factory"], ext["router"], ext["weth"]}) != 3:
         die("factory/router/weth must be three distinct addresses")
