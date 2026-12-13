@@ -246,6 +246,14 @@
     if (sb) sb.classList.toggle("open", show);
   }
 
+  /* Shell API for desktop95 modules (ctxmenu/controlpanel/shell95) */
+  window.ModelNet95 = {
+    openWindow: openWindow, closeWindow: closeWindow,
+    minimizeWindow: minimizeWindow, restoreWindow: restoreWindow,
+    focusWindow: focusWindow, toggleMaximize: toggleMaximize,
+    toggleStartMenu: toggleStartMenu, dlg: dlg, syncTaskbar: syncTaskbar
+  };
+
   step("clock", function () {
     function tickClock() {
       var d = new Date();
@@ -473,6 +481,13 @@
             "</td><td>" + escapeHtml(r.status) + "</td>";
           tbody.appendChild(tr);
         });
+      }
+      if (!tbody.children.length) {
+        // honest empty state: live, but no vaults indexed yet.
+        var tr2 = document.createElement("tr");
+        tr2.innerHTML = "<td colspan='6' style='text-align:center;padding:10px'>" +
+          "NO VAULTS YET — THE BOARD IS EMPTY. SPONSOR THE FIRST ARTIFACT BELOW.</td>";
+        tbody.appendChild(tr2);
       }
       // post-launch: rows would be built from chain events. Never fabricated here.
     }
