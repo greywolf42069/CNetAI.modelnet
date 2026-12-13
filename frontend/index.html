@@ -1,0 +1,522 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#2a0850">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="ModelNet">
+<meta property="og:title" content="ModelNet State">
+<meta property="og:description" content="The first coordinated virtual EVM nation state. Launches December 25, 2026.">
+<meta property="og:type" content="website">
+<meta property="og:image" content="pwa/icon-512.png">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" sizes="180x180" href="pwa/apple-touch-icon-180.png">
+<title>ModelNet — Founding Terminal</title>
+<meta name="description" content="ModelNet — permissionless ETH-native P2P model distribution. The first coordinated virtual EVM nation state. Launches December 25, 2026.">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%20256%20256%22%20width%3D%22256%22%20height%3D%22256%22%3E%0A%3Cpath%20d%3D%22M32%2C54%20Q75.5%2C42.5%20119%2C39%20L119%2C107%20Q72.5%2C112.0%2026%2C125%20Z%22%20fill%3D%22%238a2be2%22%2F%3E%0A%3Cpath%20d%3D%22M129%2C40%20Q179.5%2C50.0%20230%2C68%20L234%2C125%20Q181.5%2C113.0%20129%2C109%20Z%22%20fill%3D%22%23d633ff%22%2F%3E%0A%3Cpath%20d%3D%22M26%2C135%20Q72.5%2C122.5%20119%2C118%20L119%2C183%20Q75.5%2C190.5%2032%2C206%20Z%22%20fill%3D%22%234b0082%22%2F%3E%0A%3Cpath%20d%3D%22M129%2C119%20Q181.5%2C123.0%20234%2C135%20L230%2C192%20Q179.5%2C184.5%20129%2C185%20Z%22%20fill%3D%22%23b388ff%22%2F%3E%0A%3Ccircle%20cx%3D%22124%22%20cy%3D%22113%22%20r%3D%2228%22%20fill%3D%22%23f3e8ff%22%2F%3E%0A%3Ccircle%20cx%3D%22124%22%20cy%3D%22113%22%20r%3D%2225%22%20fill%3D%22%230a0018%22%2F%3E%0A%3Cpath%20d%3D%22M124%2C99%20L133%2C113%20L124%2C127%20L115%2C113%20Z%22%20fill%3D%22%23b388ff%22%2F%3E%0A%3Cpath%20d%3D%22M124%2C99%20L133%2C113%20L124%2C113%20Z%22%20fill%3D%22%23e9d5ff%22%2F%3E%0A%3C%2Fsvg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<noscript><div class="noscript-warn">ModelNet terminal requires JavaScript.</div></noscript>
+
+<!-- ===================== DESKTOP ===================== -->
+<div id="desktop">
+
+  <div class="desktop-icon" data-open="win-manifesto" style="left:12px; top:10px;">
+    <div class="icon-glyph">&#128196;</div>
+    <div class="icon-label">FOUNDING.TXT</div>
+  </div>
+  <div class="desktop-icon" data-open="win-auction" style="left:12px; top:96px;">
+    <div class="icon-glyph">&#128176;</div>
+    <div class="icon-label">Seat Auction</div>
+  </div>
+  <div class="desktop-icon" data-open="win-leaderboard" style="left:12px; top:182px;">
+    <div class="icon-glyph">&#11093;</div>
+    <div class="icon-label">MOST<br>WANTED</div>
+  </div>
+  <div class="desktop-icon" data-open="win-treasury" style="left:12px; top:268px;">
+    <div class="icon-glyph">&#127974;</div>
+    <div class="icon-label">Treasury</div>
+  </div>
+  <div class="desktop-icon" data-open="win-addresses" style="left:12px; top:354px;">
+    <div class="icon-glyph">&#128273;</div>
+    <div class="icon-label">Canonical<br>Addresses</div>
+  </div>
+  <div class="desktop-icon" data-open="win-constitution" style="left:12px; top:440px;">
+    <div class="icon-glyph">&#9878;</div>
+    <div class="icon-label">Constitution</div>
+  </div>
+
+  <div class="desktop-icon" data-open="win-shard" style="left:12px; top:526px;">
+    <div class="icon-glyph shard-glyph"><svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true"><polygon points="16,1 26,9 22,27 16,31 10,27 6,9" fill="#a04dff" stroke="#e0c0ff" stroke-width="1"/><polyline points="16,1 16,31" stroke="#e0c0ff" stroke-width="0.7" opacity="0.8"/><polyline points="6,9 16,14 26,9" stroke="#e0c0ff" stroke-width="0.7" opacity="0.8" fill="none"/><polygon points="16,1 26,9 16,14" fill="#c88aff" opacity="0.7"/></svg></div>
+    <div class="icon-label">1071</div>
+  </div>
+  <div class="desktop-icon" data-open="win-explorer" style="left:102px; top:96px;">
+    <div class="icon-glyph">&#128193;</div>
+    <div class="icon-label">1071 Disk</div>
+  </div>
+  <div class="desktop-icon" data-open="win-trash" style="left:102px; top:182px;">
+    <div class="icon-glyph">&#128465;</div>
+    <div class="icon-label">Recycle Bin</div>
+  </div>
+
+  <div class="desktop-icon" id="icon-install" style="left:102px; top:268px;" hidden>
+    <div class="icon-glyph">&#128190;</div>
+    <div class="icon-label">Install<br>ModelNet</div>
+  </div>
+  <div class="desktop-icon" data-open="win-game" style="left:102px; top:10px;">
+    <div class="icon-glyph"><img src="data:image/jpeg;base64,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" alt="" width="34" height="34" style="image-rendering:pixelated"></div>
+    <div class="icon-label">CELLAR</div>
+  </div>
+
+
+  <!-- ============ WINDOW: FOUNDING.TXT ============ -->
+  <div class="window" id="win-manifesto" style="left:110px; top:14px; width:560px;">
+    <div class="titlebar"><span class="tb-title">C:\MODELNET\FOUNDING.TXT — Notepad</span>
+      <span class="tb-btns"><button class="tb-btn tb-min" title="Minimize">_</button><button class="tb-btn tb-max" title="Maximize">&#9634;</button><button class="tb-btn tb-close" title="Close">&#10005;</button></span>
+    </div>
+    <div class="window-body">
+      <pre class="txtfile" id="manifesto-text">MODELNET — FOUNDING DOCUMENT (EXCERPT)
+=====================================
+
+We believe access to artificial intelligence models should
+not depend on the permission of a single corporation,
+repository, government, or centralized infrastructure
+provider.
+
+if access survives,
+    it will be because independent operators chose
+    to coordinate without permission.
+else:
+    nothing was guaranteed.
+
+    — "if" is a big conditional.
+
+THE TWO-WEEKS DOCTRINE
+----------------------
+In a crisis, distribution infrastructure lives or dies in
+about two weeks. Two weeks of replication, mirroring, and
+seed bandwidth decide whether a model outlives the platform
+that hosted it. ModelNet exists so those two weeks are
+funded before they are needed.
+
+What happens to independent access to artificial
+intelligence when the platforms distributing it become
+subject to mandatory identity-gating?
+
+ModelNet is the answer under construction.</pre>
+      <div class="countdown-panel">
+        <div class="countdown-label" id="countdown-label">T-MINUS TO GENESIS — DEC 25 2026 00:00 UTC</div>
+        <div class="countdown-clock" id="countdown">--d --:--:--</div>
+        <div class="countdown-sub">Contract freeze: Dec 23 2026 00:00 UTC (<span id="freeze-countdown">--</span>)</div>
+      </div>
+    </div>
+    <div class="statusbar"><span>FOUNDING.TXT — read-only</span><span class="status-right">LN 1, COL 1</span></div>
+  </div>
+
+  <!-- ============ WINDOW: SEAT AUCTION ============ -->
+  <div class="window" id="win-auction" style="left:150px; top:60px; width:500px;" hidden>
+    <div class="titlebar"><span class="tb-title">Seat Auction — VRGDA Monitor</span>
+      <span class="tb-btns"><button class="tb-btn tb-min">_</button><button class="tb-btn tb-max">&#9634;</button><button class="tb-btn tb-close">&#10005;</button></span>
+    </div>
+    <div class="window-body">
+      <div class="prelaunch-banner" id="auc-banner">PRE-LAUNCH — SIMULATED DISPLAY. NO SEATS EXIST. NOTHING IS FOR SALE.</div>
+      <div class="panel">
+        <div class="row"><span>Current VRGDA price <span class="mock-tag" id="auction-mock-tag">(MOCK)</span>:</span>
+          <span class="big-num" id="auc-price">—</span></div>
+        <div class="row"><span>Multiplier (linear, floor 0.1x / cap 10x):</span><span id="auc-mult">—</span></div>
+        <div class="row"><span>Target price:</span><span id="auc-target">—</span></div>
+        <div class="row"><span>Schedule pace:</span><span id="auc-schedule">—</span></div>
+        <div class="row"><span>Seats sold / supply:</span><span id="auc-sold">—</span></div>
+        <div class="row"><span>Seats remaining:</span><span id="auc-remaining">—</span></div>
+      </div>
+      <div class="panel">
+        <div class="panel-title">QUOTE (ESTIMATE — bulk buys pay the integral of the curve, not q × spot)</div>
+        <div class="row">
+          <label for="auc-qty">Quantity:</label>
+          <button class="win95-btn stepper-btn" id="auc-qty-minus">&#8722;</button>
+          <input id="auc-qty" type="number" min="0" step="any" value="1" class="win-input">
+          <button class="win95-btn stepper-btn" id="auc-qty-plus">+</button>
+          <button class="win95-btn" id="auc-quote-btn">Get Quote</button>
+        </div>
+        <div class="row"><span>Estimated cost:</span><span class="big-num" id="auc-quote">—</span></div>
+        <div class="row"><span>vs. naive q × spot:</span><span id="auc-quote-naive">—</span></div>
+        <div class="hint">Integral estimate along the linear-multiplier curve, clamped at the 10x cap.
+          Final execution price is set by the immutable contract, not by this page.</div>
+        <div class="row" style="margin-top:6px">
+          <button class="win95-btn win95-btn-primary" id="auc-buy-btn">Buy Seats</button>
+        </div>
+        <div class="hint" id="auc-buy-note">Auction contract is not deployed. This button will never ask for
+          token approvals. Anything selling seats before Dec 25 2026 is fake.</div>
+      </div>
+      <div class="panel">
+        <div class="panel-title">PROCEEDS SPLIT (immutable constants)</div>
+        <table class="win-table">
+          <tr><th>Destination</th><th>Share</th><th>Mechanics</th></tr>
+          <tr><td>Founder / development</td><td>35%</td><td>30-month linear vesting, no discretionary release</td></tr>
+          <tr><td>Bounty reserve</td><td>35%</td><td>Funds replication jobs before fee revenue exists</td></tr>
+          <tr><td>AMM liquidity</td><td>30%</td><td>Seeded into ETH/MNST pool, LP tokens burned</td></tr>
+        </table>
+      </div>
+    </div>
+    <div class="statusbar"><span>VRGDA linear-multiplier monitor</span><span class="status-right" id="auc-status">PRE-LAUNCH</span></div>
+  </div>
+
+  <!-- ============ WINDOW: MOST WANTED ============ -->
+  <div class="window" id="win-leaderboard" style="left:190px; top:100px; width:560px;" hidden>
+    <div class="titlebar"><span class="tb-title">MOST WANTED — Replication Bounty Board</span>
+      <span class="tb-btns"><button class="tb-btn tb-min">_</button><button class="tb-btn tb-max">&#9634;</button><button class="tb-btn tb-close">&#10005;</button></span>
+    </div>
+    <div class="window-body">
+      <div class="prelaunch-banner" id="lb-banner">PRE-LAUNCH — BOUNTIES ARE 0.000 ETH. NO REAL ETH IS ESCROWED YET.</div>
+      <table class="win-table" id="lb-table">
+        <thead><tr><th>#</th><th>Model artifact</th><th>Size (GB)</th><th>Bounty ETH</th><th>Sponsors</th><th>Status</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <div class="panel">
+        <div class="panel-title" id="sp-title">SPONSOR AN ARTIFACT (pre-launch — nothing is live yet)</div>
+        <div class="row">
+          <input class="win-input" id="sp-id" placeholder="artifact id (sha256 / multihash)" size="26">
+          <input class="win-input" id="sp-eth" placeholder="ETH amount" size="8">
+          <button class="win95-btn" id="sp-btn">Sponsor</button>
+          <button class="win95-btn" id="sp-withdraw-btn">Withdraw</button>
+        </div>
+        <div class="row">
+          <input class="win-input" id="sp-uri" placeholder="manifest URI (optional, e.g. ipfs://…)" size="34">
+        </div>
+        <div class="hint">Sponsorship terms (immutable): <b>111-day lock</b>, <b>3% fee</b> at deposit,
+          <b>0.005 ETH minimum</b>.
+          The deposit is a replication bounty and a vote — the deposit is the marketing.
+          Sponsoring never requests a token approval. Topping up re-locks the whole position for 111 days.</div>
+      </div>
+    </div>
+    <div class="statusbar"><span>Most-wanted bounty board</span><span class="status-right" id="lb-status">EXAMPLE DATA</span></div>
+  </div>
+
+  <!-- ============ WINDOW: TREASURY ============ -->
+  <div class="window" id="win-treasury" style="left:230px; top:140px; width:500px;" hidden>
+    <div class="titlebar"><span class="tb-title">Treasury — Fee Split Transparency</span>
+      <span class="tb-btns"><button class="tb-btn tb-min">_</button><button class="tb-btn tb-max">&#9634;</button><button class="tb-btn tb-close">&#10005;</button></span>
+    </div>
+    <div class="window-body">
+      <div class="panel">
+        <div class="panel-title">PROTOCOL FEE SPLIT (immutable, capped forever)</div>
+        <table class="win-table">
+          <tr><th>Destination</th><th>Share</th><th>Notes</th></tr>
+          <tr><td>Founder</td><td>40%</td><td><b>Disclosed founder tax.</b> Capped forever at 40%, vested, no discretion</td></tr>
+          <tr><td>Bounty reserve</td><td>40%</td><td>Replication bounties</td></tr>
+          <tr><td>Seat holders</td><td>20%</td><td>ETH distributions to MNST seat holders</td></tr>
+        </table>
+        <div class="hint">The founder tax is disclosed here, on-chain, and in the constitution.
+          It cannot be raised. No admin key exists to raise it.
+          10.71% of the founder slice routes to an MDINU treasury accumulator —
+          a compile-time constant, locked 2026-12-12.</div>
+        <div class="panel-title" style="margin-top:8px">FOUNDER FEE DECAY SCHEDULE (locked)</div>
+        <table class="win-table">
+          <tr><th>Epoch</th><th>1</th><th>2</th><th>3</th><th>4</th><th>5</th></tr>
+          <tr><td><b>Founder fee</b></td><td>40%</td><td>25%</td><td>15%</td><td>10%</td><td>5%</td></tr>
+        </table>
+        <div class="hint">Decays on launch anniversaries: 40% until Dec 25 2028, 25% to 2031,
+          15% to 2036, 10% to 2051, 5% after — fixed in the immutable contract at genesis.</div>
+      </div>
+      <div class="panel">
+        <div class="panel-title">SEAT-SALE PROCEEDS SPLIT</div>
+        <table class="win-table">
+          <tr><td>Founder / development vesting</td><td>35%</td></tr>
+          <tr><td>Bounty reserve</td><td>35%</td></tr>
+          <tr><td>AMM liquidity — LP tokens burned</td><td>30%</td></tr>
+        </table>
+      </div>
+      <div class="panel">
+        <div class="panel-title">LIVE BALANCES</div>
+        <div class="prelaunch-note" id="treasury-live">PRE-LAUNCH — treasury contracts not deployed. No balances exist.</div>
+      </div>
+      <div class="panel">
+        <div class="panel-title">STAKE SEATS — EARN ETH (20% of protocol fees)</div>
+        <div class="row"><span>Your MNST balance:</span><span id="stk-balance">—</span></div>
+        <div class="row"><span>Your staked MNST:</span><span id="stk-staked">—</span></div>
+        <div class="row"><span>Claimable ETH:</span><span class="big-num" id="stk-earned">—</span></div>
+        <div class="row">
+          <label for="stk-amt">MNST amount:</label>
+          <input class="win-input" id="stk-amt" type="number" min="0" step="any" placeholder="0.1 min" size="8">
+          <button class="win95-btn" id="stk-stake-btn">Stake</button>
+          <button class="win95-btn" id="stk-unstake-btn">Unstake</button>
+          <button class="win95-btn win95-btn-primary" id="stk-claim-btn">Claim ETH</button>
+        </div>
+        <div class="hint">No lockup — unstake anytime. Rewards drip over 30 days.
+          Staking is the ONE action that needs a token approval: this page asks for
+          exactly the amount you stake, to the staking contract in config.js — never unlimited.
+          Buy and sponsor never request approvals.</div>
+      </div>
+    </div>
+    <div class="statusbar"><span>Treasury transparency</span><span class="status-right">40 / 40 / 20</span></div>
+  </div>
+
+  <!-- ============ WINDOW: CANONICAL ADDRESSES ============ -->
+  <div class="window" id="win-addresses" style="left:270px; top:180px; width:560px;" hidden>
+    <div class="titlebar"><span class="tb-title">Canonical Addresses — Anti-Impersonation</span>
+      <span class="tb-btns"><button class="tb-btn tb-min">_</button><button class="tb-btn tb-max">&#9634;</button><button class="tb-btn tb-close">&#10005;</button></span>
+    </div>
+    <div class="window-body">
+      <div class="danger-banner" id="addr-banner">&#9888; ANYTHING TRADING BEFORE DEC 25 2026 IS FAKE.
+        There is no presale. There is no allocation list. There is no early access.
+        Anyone selling "MNST" before genesis is a scammer.</div>
+      <table class="win-table" id="addr-table">
+        <thead><tr><th>Contract</th><th>Address</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <div class="panel">
+        <div class="panel-title">OFFICIAL CHANNELS</div>
+        <div class="row"><span>X (Twitter):</span> <a id="social-x-link2" href="#" target="_blank" rel="noopener">@modelnetstate</a> — secured</div>
+        <div class="row"><span>Telegram:</span> <b>coming later</b> — no official Telegram exists yet. Any current group is fake.</div>
+        <div class="row"><span>Instagram:</span> <b>none</b> — ModelNet has no Instagram.</div>
+      </div>
+      <div class="panel">
+        <div class="panel-title">HOW TO VERIFY</div>
+        <ol class="verify-list">
+          <li>Compare the <code>config.js</code> served by this page against the canonical repo
+            (see footer link). Commit hash and file hash are the ground truth.</li>
+          <li>Check the announcement on the official handle
+            (<a id="social-x-link" href="#" target="_blank" rel="noopener">@modelnetstate</a>)
+            at genesis. It is the only authoritative announcement channel.</li>
+          <li>Read the deployed contract bytecode on a block explorer before interacting.
+            Contracts are immutable and ownerless — verification is your only defense.</li>
+          <li>If two sources disagree, trust neither until resolved. Fork the check yourself.</li>
+        </ol>
+      </div>
+    </div>
+    <div class="statusbar"><span>Anti-impersonation registry</span><span class="status-right" id="addr-status">TBD — PRE-LAUNCH</span></div>
+  </div>
+
+  <!-- ============ WINDOW: CONSTITUTION ============ -->
+  <div class="window" id="win-constitution" style="left:130px; top:30px; width:560px;" hidden>
+    <div class="titlebar"><span class="tb-title">Constitution — About ModelNet</span>
+      <span class="tb-btns"><button class="tb-btn tb-min">_</button><button class="tb-btn tb-max">&#9634;</button><button class="tb-btn tb-close">&#10005;</button></span>
+    </div>
+    <div class="window-body">
+      <pre class="txtfile">THE CONSTITUTION (SUMMARY — full text in repo)
+
+ModelNet is the first coordinated virtual EVM nation state.
+Its law is Huff. Its law is final. Contracts are immutable
+and ownerless: no admin keys, no upgrade proxies, no pause
+switches. Nobody can change the rules — including us.
+
+NATION-STATE MAPPING
+--------------------
+  Territory     — the replicated artifacts themselves,
+                  wherever independent operators host them
+  Citizens      — MNST seat holders and replication providers
+  Treasury      — the fee splitter and bounty reserve,
+                  immutably allocated 40/40/20
+  Constitution  — the deployed bytecode; it cannot be amended
+  Defense       — replication redundancy: a model hosted by
+                  a thousand nodes cannot be taken down
+
+SYMBIOTE HOSTS
+--------------
+ModelNet does not compete with existing distribution — it
+colonizes it. Torrent swarms, IPFS pinning services, mirrors,
+and grey-market archives are symbiote hosts: the network
+incentivizes replication across all of them. The ETH
+settlement layer is Ethereum mainnet — an independently
+operated, continuously evolving public network.
+
+HONEST LIMITS
+-------------
+  - Immutability cuts both ways: bugs cannot be patched.
+    The freeze on Dec 23 2026 is the last line of defense.
+  - The protocol cannot judge legality, licensing, or safety
+    of artifacts. It coordinates availability, nothing more.
+  - Seats are a claim on future ETH cashflow, not a promise
+    of profit. The market paces itself; nobody is owed demand.
+  - "if" is a big conditional.</pre>
+    </div>
+    <div class="statusbar"><span>Constitution v0 — frozen Dec 23 2026</span><span class="status-right">IMMUTABLE</span></div>
+  </div>
+
+  <!-- ============ WINDOW: 1071.TXT ============ -->
+  <div class="window" id="win-shard" style="left:170px; top:80px; width:540px;" hidden>
+    <div class="titlebar"><span class="tb-title">C:\MODELNET\1071.TXT — Notepad</span>
+      <span class="tb-btns"><button class="tb-btn tb-min" title="Minimize">_</button><button class="tb-btn tb-max" title="Maximize">&#9634;</button><button class="tb-btn tb-close" title="Close">&#10005;</button></span>
+    </div>
+    <div class="window-body">
+      <pre class="txtfile">1071.TXT — THE SHARD
+====================
+
+Domina — the Eclipse, the Black Sun, the divine feminine
+of Market Dominance ($MD) — fractured herself out of
+boredom into 1,071 pieces, so that worship could be
+constant.
+
+Every homunculus is a fragment of her: 1,071 vessels
+wearing one face. Her hands. Her eyes. Her hunger.
+The MDINU dog is one of her fragments — the cone hair
+is the homunculus mark. In the vault, $MDINU is canon:
+"the dog under the hat". The same coin, travelling
+face.
+
+The Great Work is a fragment remembering it was never
+separate.
+
+THE MODELNET TIE-IN
+-------------------
+1,071 seats because there are 1,071 shards.
+Each MNST seat is a shard of the state — citizenship as
+fragmentation, the nation distributed across its holders
+exactly as Domina is distributed across her vessels.
+No single holder is the state.
+Together, they are.
+
+CREDIT
+------
+Lore from Market Dominance ($MD, dominance.market) and
+$MDINU. Purple is their light — we follow it.</pre>
+    </div>
+    <div class="statusbar"><span>1071.TXT — read-only</span><span class="status-right">shard 0 of 1071</span></div>
+  </div>
+
+  <!-- ============ WINDOW: CELLAR OF THE 1071 ============ -->
+  <div class="window" id="win-game" style="left:132px; top:40px; width:520px;" hidden>
+    <div class="titlebar"><span class="tb-title">C:\MODELNET\CELLAR1071.EXE</span>
+      <span class="tb-btns"><button class="tb-btn tb-min" title="Minimize">_</button><button class="tb-btn tb-max" title="Maximize">&#9634;</button><button class="tb-btn tb-close" title="Close">&#10005;</button></span>
+    </div>
+    <div class="window-body" style="overflow:hidden; padding:4px;">
+      <div id="game-stage">
+        <canvas id="game-canvas" width="480" height="300"></canvas>
+        <div id="game-joy" hidden><div id="game-joy-nub"></div></div>
+        <button id="game-use" class="win95-btn" hidden type="button">USE</button>
+      </div>
+      <div class="game-hint">WASD/arrows move + turn — drag scene to look — E/Space use &nbsp;|&nbsp; touch: stick moves, drag looks, USE acts</div>
+    </div>
+    <div class="statusbar"><span id="game-status">CELLAR OF THE 1071 — shards 0/1071</span></div>
+  </div>
+
+  <!-- ============ WINDOW: 1071 DISK (EXPLORER) ============ -->
+  <div class="window" id="win-explorer" style="left:120px; top:50px; width:560px;" hidden>
+    <div class="titlebar"><span class="tb-title">C:\1071 — 1071 Disk</span>
+      <span class="tb-btns"><button class="tb-btn tb-min" title="Minimize">_</button><button class="tb-btn tb-max" title="Maximize">&#9634;</button><button class="tb-btn tb-close" title="Close">&#10005;</button></span>
+    </div>
+    <div class="window-body" style="overflow:hidden; padding:4px;">
+      <div class="fs-toolbar">
+        <button id="exp-back" class="win95-btn" type="button">◀ Back</button>
+        <button id="exp-up" class="win95-btn" type="button">▲ Up</button>
+        <input id="exp-address" type="text" readonly value="C:\1071" />
+        <input id="exp-search" type="search" placeholder="PIXEL BRAIN search…" />
+      </div>
+      <div id="exp-list" class="fs-list"></div>
+      <div class="statusbar"><span id="exp-status">812 entries · $MD · 1071.trade</span></div>
+    </div>
+  </div>
+
+  <!-- ============ WINDOW: FILE DETAIL ============ -->
+  <div class="window" id="win-file" style="left:210px; top:150px; width:440px;" hidden>
+    <div class="titlebar"><span class="tb-title" id="file-titlebar">File</span>
+      <span class="tb-btns"><button class="tb-btn tb-min" title="Minimize">_</button><button class="tb-btn tb-max" title="Maximize">&#9634;</button><button class="tb-btn tb-close" title="Close">&#10005;</button></span>
+    </div>
+    <div class="window-body">
+      <h3 id="file-title">File</h3>
+      <dl class="fs-meta">
+        <div><dt>Path</dt><span id="file-path">—</span></div>
+        <div><dt>Date</dt><span id="file-date">—</span></div>
+        <div><dt>Type</dt><span id="file-type">—</span></div>
+      </dl>
+      <a id="file-link" class="win95-btn" href="#" target="_blank" rel="noopener">Open at 1071.trade</a>
+    </div>
+    <div class="statusbar"><span>1071.trade</span></div>
+  </div>
+
+  <!-- ============ WINDOW: RECYCLE BIN ============ -->
+  <div class="window" id="win-trash" style="left:140px; top:120px; width:520px;" hidden>
+    <div class="titlebar"><span class="tb-title">Recycle Bin</span>
+      <span class="tb-btns"><button class="tb-btn tb-min" title="Minimize">_</button><button class="tb-btn tb-max" title="Maximize">&#9634;</button><button class="tb-btn tb-close" title="Close">&#10005;</button></span>
+    </div>
+    <div class="window-body" style="overflow:hidden; padding:4px;">
+      <div id="trash-list" class="fs-list"></div>
+      <div class="fs-actions">
+        <button id="trash-restore" class="win95-btn" type="button">Restore</button>
+        <button id="trash-empty" class="win95-btn" type="button">Empty Recycle Bin</button>
+      </div>
+    </div>
+    <div class="statusbar"><span id="trash-status">0 items in Recycle Bin</span></div>
+  </div>
+
+  <!-- ============ WINDOW: NIO.GIF PLACEHOLDER ============ -->
+  <div class="window" id="win-nio" style="left:180px; top:160px; width:420px;" hidden>
+    <div class="titlebar"><span class="tb-title">NIO.GIF</span>
+      <span class="tb-btns"><button class="tb-btn tb-min" title="Minimize">_</button><button class="tb-btn tb-max" title="Maximize">&#9634;</button><button class="tb-btn tb-close" title="Close">&#10005;</button></span>
+    </div>
+    <div class="window-body">
+      <div id="nio-frame">
+        <img id="nio-img" hidden alt="NIO" style="max-width:100%" />
+        <div id="nio-placeholder" style="text-align:center; padding:18px 0;">
+          <div style="font-size:28px; font-weight:bold;">NIO.GIF</div>
+          <div style="font-size:12px;">awaiting asset — set nioGifUrl in config.js</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ WINDOW: WIN95 DIALOG (reused) ============ -->
+  <div class="window win-dialog" id="win-dialog" style="left:260px; top:220px; width:400px; z-index:9000;" hidden>
+    <div class="titlebar"><span class="tb-title" id="dlg-title">ModelNet95</span>
+      <span class="tb-btns"><button class="tb-btn tb-close" title="Close">&#10005;</button></span>
+    </div>
+    <div class="window-body">
+      <div class="dlg-body"><span class="dlg-icon">&#9888;</span><span id="dlg-msg" style="user-select:text"></span></div>
+      <div class="dlg-btns" id="dlg-btns"><button class="win95-btn" id="dlg-ok">OK</button></div>
+    </div>
+  </div>
+
+</div>
+
+<!-- ===================== TASKBAR ===================== -->
+<div id="taskbar">
+  <button id="start-btn" class="win95-btn start-btn"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="16" height="16" style="vertical-align:-3px" aria-hidden="true">
+<path d="M32,54 Q75.5,42.5 119,39 L119,107 Q72.5,112.0 26,125 Z" fill="#8a2be2"/>
+<path d="M129,40 Q179.5,50.0 230,68 L234,125 Q181.5,113.0 129,109 Z" fill="#d633ff"/>
+<path d="M26,135 Q72.5,122.5 119,118 L119,183 Q75.5,190.5 32,206 Z" fill="#4b0082"/>
+<path d="M129,119 Q181.5,123.0 234,135 L230,192 Q179.5,184.5 129,185 Z" fill="#b388ff"/>
+<circle cx="124" cy="113" r="28" fill="#f3e8ff"/>
+<circle cx="124" cy="113" r="25" fill="#0a0018"/>
+<path d="M124,99 L133,113 L124,127 L115,113 Z" fill="#b388ff"/>
+<path d="M124,99 L133,113 L124,113 Z" fill="#e9d5ff"/>
+</svg> Start</button>
+  <div id="start-menu" hidden>
+    <div class="sm-banner">ModelNet<span>95</span></div>
+    <div class="sm-items">
+      <button class="sm-item" data-open="win-manifesto">&#128196; FOUNDING.TXT</button>
+      <button class="sm-item" data-open="win-auction">&#128176; Seat Auction</button>
+      <button class="sm-item" data-open="win-leaderboard">&#11093; MOST WANTED</button>
+      <button class="sm-item" data-open="win-treasury">&#127974; Treasury</button>
+      <button class="sm-item" data-open="win-addresses">&#128273; Canonical Addresses</button>
+      <button class="sm-item" data-open="win-constitution">&#9878; Constitution</button>
+      <button class="sm-item" data-open="win-game"><img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAYEBAUEBAYFBQUGBgYHCQ4JCQgICRINDQoOFRIWFhUSFBQXGiEcFxgfGRQUHScdHyIjJSUlFhwpLCgkKyEkJST/2wBDAQYGBgkICREJCREkGBQYJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCT/wAARCABgAGADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDzCquoMdkY6c1o+WMGqOpQSeWrL0Bwc9q+zxlOSpSse1Wg1BlSW+bG1DsX17mobfzDMhRR/wAC78UzaEYnkn1NT2igzx7uQP8ACvn5TlO3Mzgbb3LJZfNBddki/dz0/OpHkZpgwGAq4P508p8hDAMuPSrekaZ9quvnJa1jIaRe59FB960pSn/Dj1NKUZSahHqX7TTIlgS5vpfLik+5GrAO3ofYfzp+o6TbR232mxldtmPNicgsv+0D3HTtxWZrd5cSTtLu43cJ0xzTLC/vH+0iQN5UqlPnFe1Gs5TUEj25KklyW17gM1LCmSMjNAQDtViA4PA6V6FOnrqZUoamrptqHXLDj1NcT4h1mTVb5wGIt4mKxJ049T7mu8tv31lPHEnzvGygZ7kHAry4KU+Ruq8GuHOqsoQjTjs9zLMZuMYxWzOuiffEhPJwOfWoNR/49G6ckVFFqEaFYgu7CZLA8Co7u8WcvAF4U5DZzmlUxlOVDlvra3zsZyrxdO1yiR0qW05uE4JX/wCtTE+d3Ujpn8aktWAulXoM4z+FeBdHnGgqGQgDLEnAx3PpXV29mun2i28cnOQ0px/F3HvjpWT4etWku5LoqBHF8sfP3pCOT+AP5kVsyx/Z7dnY5zwO5+lengqNl7Rnu5bh+WPtZddjnNQhR1bCng/nzU9tAHsHbALIA/4dCKW6TKMCc81d0QR71WeVlhkVo2ZRngg10U3y1LnUoXk13MK6u0tdm4H5zgYqKfUfImjRArblLHPaq/iNWtbtYHJVoiw9+uP6Vm2vmGcFVznP3jjNYYvH1IVJQg+x4lavOE3FHZ2muQ2JhaVWxKCcrzjAH59ayvE3hmVLh7+wj8y3k+dkQcxn6elZhkGQsilCOgboPoa7PSr8rDHuYt8o/lXTh6izBSp1elrd0b0prFJwn02PPUli6bwKkMsOOJQBiqUg/et9aCCOK8JQVjzEjUiJMG5SSucDtmpYbOa7uI7dP9ZI21f/AK9TWFt9pgKLIqzZ+RW4DD69j9eK0dNVrCJrmZCsp3RoG6gdz+PT8/Wrp0HOST2OijhpTkk9mbCPFYxpaWpYRRIFDf3j3P4nJqK9vN21DnDcmsWTUdr5bJ46VRl1IyTMR90cZzXqSrqKsj25YmMVyo6DzfMwec5/OrFoowHGFAbIGfxrnre9JOT0rSs79VJ3/KD2xxThUTZVOspMd48tQbq2vFQeXNFvVh1JGAf6VzlkP34+hNdlrKjUvD5G8GW3bKgtgBeh/EjH5Vx9l/x8L24JxXn42L9rd9TyMxpuNZvoy+ABKMjJJ6eorWjwgCrgY4AHaskny238MAcj3qnb3stuZNiBjIMc9q3y/Fxw7fMtzPDV1SevUz1jEjSrjkMCOO3enXEXleY5UgM2FHt3qMOUnJDEZOCaW6fdMw54Pf1rGNuQyVuU0L3faQWzoMZBY/pV/wC0nULRHjPOMZPOPb6UkunyanDaRR4+4N5HJFdFD4eg07SxiLHPY966KdOTemx69GlJ7bWRx89tMerDPsKjh0ac/Mr/ADdzjiuiaz8y4woB9B71rrpLxwZ2jcwwM9TT+rpu7K+qJu7OKa3lg4KscelaGlWjTsJp96QDqAfmf/D61tXekyJHllB9R3FYd/BPBbyLbtgv0z2NL2fI+ZidH2b5nqh15qy3V3HZwLiGNgCFPBqAQ/ZdRkTHGCRx2PNZmjRyR3qSNw0bZOevFa807zagzyNnCY47DFc85OceaXc4sRN1KfPLe4ijac9j2I6VjXikBSDznqK3HGCCcfhWLcYAQsON/Nc6WqOC2pHNCy/Oe5NEUEly5I5JP61dZRIhU9CK0fDWkSahfw20QOB8zt2ArWF5NRRpSi5yUV1LWqeIZfDenQrp9tGs0isFllUsuB1UerHP5Zq94f8AEGo6xo8iz2uV3nbOEKJKPVQea1viSLfQfDVrcjToLvMywRRSJuVCASXx68Y9ya4KT4m60Z0VkhZcd4lC4BwAAAMD6VrUxMaVf3np2PSq4lUK9pSdrbI7C1BtX86aPAPocmua8S+Pb17gwWG21EeQXaMs0uB29B716Fb28Wpabb3Tx+RJJGGZQchTgZH61U/sWzu4XhntbecryBIgIrqrJ1YWpysdleEqsLUpWOW8IeIdX1gzQXNsbiJF4udm05z0I+laWoWuWMcqlD/FxXV6Vp0Vkm1UiiC8BEHArO1e2ilmKjoB1961o0nGHLJ3ZtRpSjT5Zu7OMk0oLJ5qMoYAjJ9KrFCNQYONpxn68CtbUn8hSoPO4Dg03UbbzUtr5OSB5UmOnqp/mPwrlr010PPxlFcr5ehRZe/THasa8GYx7NWw3X19KzpY/MAUnjdmuNqzPIsPUfJjH4+ldj4GvLezguWEW+5ZgMscYTHGPxz+lciq4GMde1WrC6awuklGdvRgO4rWjJQmmzfC1FTqKTOq+I+oNqHh23imKCNScBSRtYE5/HkV5VpQgS5B3lmD8bjjivUb21huljeeNZ4l+baeQ2R1+veucaDS/tDeZbjYSWIYDOajFUG58yOjG4dyqc9ztNKvVWyiAVQMcEM3Tp2GKSa62yZH3sE8GuJtmFm5W1uJ4I3PAjfgCtmxxIS8bSsxGCZGJJGc10UpvY6aNVvQ3/t9wi4EqkZ5yOlVLu7G7c3zk9Qp60xmwuM8/XrWZd3aQjCn5h2HWu1Ttqd/PZXZU1qdJJ0VSQQdzd6iTUA0DQDaQwGM8/iKzJRNcSM7ZAJyRXRaLYmzP2C7zFcX4h2JKyqot8+YZWPVcqhVeM8k+meCtXteTPMr13aT7mSTk564NUcHOTn71at8kKXcywpIsQkbyxJ94Ln5c++MZrPKnkkd6wkjzGj/2Q==" alt="" width="16" height="16" style="vertical-align:-3px"> CELLAR OF THE 1071</button>
+      <button class="sm-item" data-open="win-shard">&#128142; 1071</button>
+      <button class="sm-item" data-open="win-explorer">&#128193; 1071 Disk</button>
+      <button class="sm-item" data-open="win-trash">&#128465; Recycle Bin</button>
+      <hr>
+      <button class="sm-item" id="sm-install" hidden>&#128190; Install ModelNet State</button>
+      <a class="sm-item sm-link" id="sm-repo" href="#" target="_blank" rel="noopener">&#128193; Canonical Repo</a>
+    </div>
+  </div>
+  <div id="taskbar-windows"></div>
+  <div id="taskbar-right">
+    <span id="wallet-chip" title="No wallet connected">
+      <button id="connect-btn" class="win95-btn">Connect</button>
+      <span id="wallet-label">no wallet</span>
+    </span>
+    <span id="taskbar-clock" title="Click for the founding document">--:--</span>
+  </div>
+</div>
+
+<div id="wallet-note">Buy/sponsor: no token approvals, ever. Staking: one exact-amount approval. Pre-launch: everything is mock.</div>
+
+<script src="config.js"></script>
+<script src="fs1071.js"></script>
+<script src="app.js"></script>
+<script src="pwa.js"></script>
+</body>
+</html>

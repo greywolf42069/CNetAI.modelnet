@@ -1,0 +1,918 @@
+// SPDX-License-Identifier: MIT
+// BountyReserve — Huff implementation.
+// Matches BountyReserve.sol reference semantics exactly (spec §6.3,
+// storage §3.7). Successor numbers LOCKED (Wolf 2026-12-12): quorum 20%
+// of snapshot, 14d vote + 14d finalize, release cap 2% of window-start
+// balance per 30d, 90d timelock.
+//
+// Stack notation in comments: [top, second, ...]. dup1 = top.
+// EVM op operand order (a = top, b = second):
+//   sub -> a-b, lt -> a<b, gt -> a>b, div -> a/b, shr -> b>>a, shl -> b<<a
+//   sstore pops [key(top), value]; mstore pops [offset(top), value]
+//   logN pops [memOffset(top), size, topic0, ...]
+//   jumpi pops [dest(top), cond], jumps iff cond != 0
+//   call pops [gas(top), addr, value, argsOff, argsSize, retOff, retSize]
+//   staticcall pops [gas(top), addr, argsOff, argsSize, retOff, retSize]
+//
+// Memory map (runtime):
+//   0x00-0x1f : scratch — immutable loads land here (LOAD_IMM clobbers it);
+//               reused for single-word event data, bounded ext-call
+//               returndata word, return words.
+//   0x20-0x5f : sha3 input scratch (voted slot computation).
+//   0x40      : effective-tally loop — eff accumulator
+//   0x60      : finalize stash — candidate
+//   0xa0      : stash — trunc64(now) (propose/finalize/release)
+//   0xc0      : stash — candidate (propose) / amount (release, sweep)
+//   0xe0      : stash — balance (release) / voteStart (finalize)
+//   0x100     : loop state — electionId
+//   0x120     : vote stash — forCandidate / release stash — trunc128(amount)
+//   0x140     : loop state — len / vote stash — len or voteStart
+//   0x160     : loop state — i / vote stash — weight
+//   0x180     : loop state — voters base slot
+//   0x1a0     : loop state — continuation
+//   0x1c0     : loop state — voter
+//   0x1e0     : loop state — cast / vote stash — voted slot / scratch
+//   0x220-0x243 : ext-call input (staked/totalStaked ABI: selector at
+//               0x220 left-aligned, address word at 0x224).
+//
+// NOTE: the shared effective-tally loop (et_setup) owns memory
+// 0x40/0x100/0x140/0x160/0x180/0x1a0/0x1c0/0x1e0 — callers must not keep
+// live values in those slots across the jump into it.
+//
+// Constructor: validates the 2-word trailer in memory, then returns
+// MAIN ++ args64 as the deployed code. Trailer word 0 = seatStaking,
+// word 1 = feeRouter, at code offset (codesize - 64 + 32*i).
+
+#define constant U128M = 0xffffffffffffffffffffffffffffffff
+#define constant U64M  = 0xffffffffffffffff
+#define constant U160M = 0xffffffffffffffffffffffffffffffffffffffff
+
+#define constant PROPOSED_TOPIC  = 0x36513f089f1656046a174346fb79c02efaee82aef40d3caa65821507da217c7b
+#define constant VOTED_TOPIC     = 0xe8f4f1dde726b2d204db1e6f5d411dd11d0c593dc3825173074fb0e9e516a868
+#define constant FINALIZED_TOPIC = 0xc10d917f8f48830be0544b20e0491f006e16d4000772619d3b0619ffbddef51c
+#define constant RELEASED_TOPIC  = 0xb21fb52d5749b80f3182f8c6992236b5e5576681880914484d7f4c9b062e619e
+#define constant SWEPT_TOPIC     = 0x130c3c7016d3de04cc3b470a5035d0a485a4529fbc747ec705b2806468d39486
+
+// ---------------------------------------------------------------------------
+// LOAD_IMM: load immutable word i from the bytecode trailer.
+// in:  [i]
+// out: [word]
+// Clobbers mem[0x00-0x1f].
+// ---------------------------------------------------------------------------
+#define macro LOAD_IMM() = takes(1) returns(1) {
+    0x05 shl               // i*32
+    0x40                   // 64
+    codesize sub           // codesize - 64
+    add                    // codeOff = cs-64+32i
+    0x20 swap1             // [codeOff, 0x20]
+    0x00                   // [0x00, codeOff, 0x20]
+    codecopy
+    0x00 mload             // [word]
+}
+
+// ---------------------------------------------------------------------------
+// STAKED_PREP: write staked(addr) calldata at mem[0x220..0x243].
+// in:  [addr]   (must be a clean, high-bits-zero address word)
+// out: []
+// ---------------------------------------------------------------------------
+#define macro STAKED_PREP() = takes(1) returns(0) {
+    // selector first (spans 0x220..0x23f); the address word at
+    // 0x224..0x243 must be written SECOND or the selector store would
+    // zero its first 16 bytes
+    0x98807d8400000000000000000000000000000000000000000000000000000000
+    0x220 mstore           // selector left-aligned at byte 0 | [addr]
+    0x224 mstore           // addr word occupies input bytes 4..35
+}
+
+// ---------------------------------------------------------------------------
+// Constructor. Args appended to CREATION CODE (last 64 bytes):
+// abi.encode(seatStaking, feeRouter). callvalue reverts. Both addresses
+// must be clean (high 12 bytes zero) and nonzero.
+// ---------------------------------------------------------------------------
+#define macro CONSTRUCTOR() = takes(0) returns(0) {
+    callvalue
+    ctor_bad jumpi
+
+    // M = codesize - 64 - len(MAIN)
+    0x40
+    codesize sub
+    __codesize(MAIN)
+    swap1 sub              // [M]
+
+    // copy args (64 bytes at code offset M+len) to mem[len..len+64)
+    dup1
+    __codesize(MAIN) add   // src = M + len
+    0x40                   // size
+    swap1                  // [src, 0x40, M]
+    __codesize(MAIN)       // memOff = len
+    codecopy               // | [M]
+
+    // copy MAIN template (len bytes at code offset M) to mem[0..len)
+    dup1                   // src = M
+    __codesize(MAIN)       // len
+    swap1                  // [M, len, M]
+    0x00                   // memOff
+    codecopy               // | [M]
+    pop
+
+    // validate seatStaking (word 0)
+    __codesize(MAIN) mload
+    dup1 0xa0 shr ctor_bad jumpi
+    dup1 iszero ctor_bad jumpi
+    pop
+    // validate feeRouter (word 1)
+    0x20 __codesize(MAIN) add mload
+    dup1 0xa0 shr ctor_bad jumpi
+    dup1 iszero ctor_bad jumpi
+    pop
+
+    // return(0, len(MAIN) + 64): deployed = MAIN ++ args64
+    0x40
+    __codesize(MAIN) add
+    0x00
+    return
+
+    ctor_bad:
+    0x00 dup1 revert
+}
+
+// ---------------------------------------------------------------------------
+#define macro MAIN() = takes(0) returns(0) {
+    // empty calldata -> receive(); 1..3 bytes revert
+    calldatasize
+    d_nonempty jumpi
+    // ---- receive(): totalReceived += trunc128(callvalue), checked u128 ----
+    // Reference casts BEFORE the add: the uint128 cast truncates callvalue,
+    // so mask first — only the truncated add is overflow-checked.
+    0x00 sload             // [slot0]
+    dup1 [U128M] and       // [recv, slot0]
+    callvalue [U128M] and  // [tv, recv, slot0]
+    add                    // [sum, slot0]
+    dup1 0x80 shr          // [high128, sum, slot0]
+    rcv_of jumpi
+    // slot0' = hi128(slot0) | sum  (bits disjoint)
+    swap1                  // [slot0, sum]
+    0x80 shr 0x80 shl      // [hi128, sum]
+    add                    // [packed]
+    0x00                   // [key0, packed]
+    sstore
+    stop
+    rcv_of:
+    0x00 dup1 revert
+
+    d_nonempty:
+    0x04 calldatasize lt
+    iszero d_len4 jumpi
+    0x00 dup1 revert       // 1..3 bytes
+    d_len4:
+    callvalue
+    iszero d_novalue jumpi
+    0x00 dup1 revert       // value to any non-receive fn
+    d_novalue:
+
+    0x00 calldataload 0xe0 shr       // selector
+
+    dup1 0x977487f4 eq fn_finalize_window jumpi
+    dup1 0x505c4bfa eq fn_quorum_pct jumpi
+    dup1 0xe6ec58cc eq fn_successor_timelock jumpi
+    dup1 0x469a78d2 eq fn_vote_window jumpi
+    dup1 0xd88d4314 eq fn_window_cap_numerator jumpi
+    dup1 0xc55fdd1f eq fn_window_duration jumpi
+    dup1 0xb69ef8a8 eq fn_balance jumpi
+    dup1 0x6c8381f8 eq fn_candidate jumpi
+    dup1 0x6ff968c3 eq fn_successor jumpi
+    dup1 0xf29ebf61 eq fn_fee_router jumpi
+    dup1 0xa927f38e eq fn_seat_staking jumpi
+    dup1 0xa56e9c5c eq fn_effective_tally jumpi
+    dup1 0x088868e8 eq fn_quorum_required jumpi
+    dup1 0x051364d4 eq fn_election_id jumpi
+    dup1 0xe031535b eq fn_vote_start jumpi
+    dup1 0x423286d9 eq fn_successor_set_time jumpi
+    dup1 0xb0c2783a eq fn_window_start jumpi
+    dup1 0x410673e5 eq fn_tally jumpi
+    dup1 0xa3c2c462 eq fn_total_received jumpi
+    dup1 0xe33b7de3 eq fn_total_released jumpi
+    dup1 0x61300136 eq fn_released_this_window jumpi
+    dup1 0xecc83635 eq fn_window_start_balance jumpi
+    dup1 0xd5151e21 eq fn_total_staked_snapshot jumpi
+    dup1 0x624b633a eq fn_voted jumpi
+    dup1 0xda58c7d9 eq fn_voters jumpi
+    dup1 0xb6f83a26 eq fn_finalize_successor jumpi
+    dup1 0xb4426fac eq fn_propose_successor jumpi
+    dup1 0x39ce8af3 eq fn_vote_successor jumpi
+    dup1 0x37bdc99b eq fn_release jumpi
+    dup1 0x855bd22d eq fn_sweep_surplus jumpi
+
+    // unknown selector
+    0x00 dup1 revert
+// ---------------------------------------------------------------------------
+// Function bodies. Each consumes the selector word first and ends in
+// return/revert/stop; none fall through.
+// ---------------------------------------------------------------------------
+
+// shared return-one-word: in [value]; never returns to caller
+ret40:
+    0x00 mstore
+    0x20 0x00 return
+
+// ---- constants ----
+fn_finalize_window:
+    pop
+    0x127500 ret40 jump
+fn_quorum_pct:
+    pop
+    0x14 ret40 jump
+fn_successor_timelock:
+    pop
+    0x76a700 ret40 jump
+fn_vote_window:
+    pop
+    0x127500 ret40 jump
+fn_window_cap_numerator:
+    pop
+    0x02 ret40 jump
+fn_window_duration:
+    pop
+    0x278d00 ret40 jump
+
+// ---- immutable getters ----
+fn_seat_staking:
+    pop
+    0x00 LOAD_IMM() ret40 jump
+fn_fee_router:
+    pop
+    0x01 LOAD_IMM() ret40 jump
+
+// ---- storage getters (masked per §3.7 packing) ----
+fn_total_received:
+    pop
+    0x00 sload [U128M] and
+    ret40 jump
+fn_total_released:
+    pop
+    0x00 sload 0x80 shr
+    ret40 jump
+fn_successor:
+    pop
+    0x01 sload [U160M] and
+    ret40 jump
+fn_successor_set_time:
+    pop
+    0x01 sload 0xa0 shr
+    ret40 jump
+fn_window_start:
+    pop
+    0x02 sload [U64M] and
+    ret40 jump
+fn_released_this_window:
+    pop
+    0x02 sload 0x40 shr [U128M] and
+    ret40 jump
+fn_candidate:
+    pop
+    0x03 sload [U160M] and
+    ret40 jump
+fn_vote_start:
+    pop
+    0x03 sload 0xa0 shr
+    ret40 jump
+fn_tally:
+    pop
+    0x04 sload [U128M] and
+    ret40 jump
+fn_election_id:
+    pop
+    0x04 sload 0x80 shr [U64M] and
+    ret40 jump
+fn_window_start_balance:
+    pop
+    0x06 sload [U128M] and
+    ret40 jump
+fn_total_staked_snapshot:
+    pop
+    0x06 sload 0x80 shr
+    ret40 jump
+
+// balance() = totalReceived - totalReleased
+// (checked in reference; invariant totalReleased <= totalReceived, §8.8)
+fn_balance:
+    pop
+    0x00 sload             // [slot0]
+    dup1 0x80 shr          // [released, slot0]
+    swap1 [U128M] and      // [received, released]
+    sub                    // received - released
+    ret40 jump
+
+// quorumRequired() = (snapshot*20 + 99)/100 — ceil division.
+// snapshot < 2^128 so snapshot*20 + 99 < 2^133: no uint256 overflow.
+fn_quorum_required:
+    pop
+    0x06 sload 0x80 shr    // [snap]
+    0x14 mul               // [snap*20]
+    0x63 add               // [snap*20+99]
+    0x64 swap1 div         // [.../100]: push 0x64, swap1 -> [x, 0x64], div a/b
+    ret40 jump
+
+// voted(uint64 electionId, address voter) -> uint128
+// view: trailing ignored, truncated reverts, dirty uint64/address revert.
+fn_voted:
+    pop
+    0x44 calldatasize lt   // len < 0x44 -> truncated
+    vd_bad jumpi
+    0x04 calldataload      // [electionId]
+    dup1 0x40 shr          // nonzero iff dirty uint64
+    vd_bad jumpi
+    0x24 calldataload      // [voter, electionId]
+    dup1 0xa0 shr          // nonzero iff dirty address
+    vd_bad jumpi
+    // inner = keccak256(electionIdWord || 0x05)
+    0x05 0x20 mstore       // mem[0x20] = 5
+    swap1                  // [electionId, voter]
+    0x00 mstore            // mem[0x00] = electionId | [voter]
+    0x40 0x00 sha3         // [inner, voter]
+    // slot = keccak256(voterWord || inner); voter verified clean above
+    swap1                  // [voter, inner]
+    0x00 mstore            // mem[0x00] = voter | [inner]
+    0x20 mstore            // mem[0x20] = inner | []
+    0x40 0x00 sha3         // [slot]
+    sload [U128M] and
+    ret40 jump
+    vd_bad:
+    0x00 dup1 revert
+
+// voters(uint256 i) -> address; i >= length reverts
+fn_voters:
+    pop
+    0x24 calldatasize lt
+    vt_bad jumpi
+    0x04 calldataload      // [i]
+    0x07 sload             // [len, i]
+    dup2                   // [i, len, i]
+    lt                     // i < len | [bool, i]
+    vt_in jumpi
+    0x00 dup1 revert       // OOB
+    vt_in:                 // [i]
+    0x07 0x00 mstore       // mem[0] = 7
+    0x20 0x00 sha3         // [base, i]
+    add                    // base + i
+    sload                  // address word (stored clean)
+    ret40 jump
+    vt_bad:
+    0x00 dup1 revert
+
+// ---------------------------------------------------------------------------
+// effectiveTally() view — shared loop; continuation et_view_done.
+// ---------------------------------------------------------------------------
+fn_effective_tally:
+    pop
+    et_view_done
+    et_setup jump
+
+et_view_done:              // [eff]
+    ret40 jump
+
+// ---------------------------------------------------------------------------
+// Shared effective-tally computation.
+// in:  [cont]   (cont = jump label continued with [eff] atop caller stack)
+// One staked() STATICCALL per voter — the external calls the reference
+// view makes. Failure semantics per sc_common.
+// ---------------------------------------------------------------------------
+et_setup:                  // [cont]
+    0x1a0 mstore           // cont
+    0x00 0x40 mstore       // eff = 0
+    0x04 sload 0x80 shr [U64M] and
+    0x100 mstore           // electionId
+    0x07 sload
+    0x140 mstore           // len
+    0x00 0x160 mstore      // i = 0
+    0x07 0x00 mstore
+    0x20 0x00 sha3
+    0x180 mstore           // base
+    // fallthrough into loop
+et_loop:
+    0x140 mload            // [len]
+    0x160 mload            // [i, len]
+    lt                     // i < len
+    et_body jumpi
+    // done
+    0x40 mload             // [eff]
+    0x1a0 mload            // [cont, eff]
+    jump
+et_body:
+    // voter = sload(base + i)
+    0x180 mload
+    0x160 mload add
+    sload                  // [voter]
+    dup1 0x1c0 mstore      // stash voter | [voter]
+    // cast = voted[electionId][voter]
+    0x05 0x20 mstore
+    0x100 mload 0x00 mstore
+    0x40 0x00 sha3         // [inner, voter]
+    0x20 mstore            // mem[0x20] = inner | [voter]
+    0x00 mstore            // mem[0x00] = voter | []
+    0x40 0x00 sha3         // [slot]
+    sload [U128M] and      // [cast]
+    0x1e0 mstore           // stash cast | []
+    // weight = staked(voter) — high-level call semantics
+    0x00 LOAD_IMM()
+    dup1 extcodesize
+    et_sc_code jumpi
+    0x00 dup1 revert       // extcodesize == 0
+    et_sc_code:            // [stakingAddr]
+    pop
+    0x1c0 mload            // voter (stored clean)
+    STAKED_PREP()
+    0x20 0x00 0x24 0x220   // retSize retOff argsSize argsOff
+    0x00 LOAD_IMM()        // addr
+    gas
+    staticcall             // [ok]
+    et_sc_cont             // [cont, ok]
+    swap1                  // [ok, cont]
+    sc_common jump
+et_sc_cont:                // [weight]
+    // eff += min(cast, weight)
+    0x1e0 mload            // [cast, weight]
+    dup2                   // [weight, cast, weight]
+    dup2                   // [cast, weight, cast, weight]
+    lt                     // cast < weight | [bool, cast, weight]
+    et_minc jumpi
+    // weight <= cast: min = weight; drop cast (top)
+    pop                    // [weight]
+    et_addm jump
+    et_minc:               // [cast, weight]
+    swap1 pop              // [cast]
+    et_addm:               // [min]
+    0x40 mload add         // eff + min — both operands < 2^128 and voter
+                           // count is gas-bounded, so the uint256 sum
+                           // cannot overflow (matches ref checked adds)
+    0x40 mstore
+    0x160 mload 0x01 add
+    0x160 mstore           // i++
+    et_loop jump
+
+// ---------------------------------------------------------------------------
+// sc_common: shared high-level STATICCALL epilogue (staked/totalStaked).
+// in: [ok, cont] with caller state underneath cont.
+//   failure             -> bubble returndata verbatim (full copy, as ref)
+//   returndatasize < 32 -> revert empty
+//   bits above 128 set  -> revert empty
+//   success             -> jump cont with [weight]
+// Bounded copy: the call itself writes at most one word (retSize 0x20);
+// only the bubble path copies full returndata like the reference (§9.12).
+// ---------------------------------------------------------------------------
+sc_common:                 // [ok, cont]
+    sc_ok jumpi
+    // failure: bubble returndata verbatim
+    returndatasize
+    0x00 0x00
+    returndatacopy
+    returndatasize
+    0x00
+    revert
+    sc_ok:                 // [cont]
+    0x20 returndatasize lt // rds < 32
+    sc_bad jumpi
+    0x00 mload             // [weight, cont]
+    dup1 0x80 shr          // dirty high128?
+    sc_bad jumpi
+    swap1                  // [cont, weight]
+    jump
+    sc_bad:
+    0x00 dup1 revert
+
+// ---------------------------------------------------------------------------
+// proposeSuccessor(address who) — exact 36 bytes
+// ---------------------------------------------------------------------------
+fn_propose_successor:
+    pop
+    0x24 calldatasize eq
+    ps_len jumpi
+    0x00 dup1 revert
+    ps_len:
+    0x04 calldataload      // [who]
+    dup1 0xa0 shr ps_bad jumpi   // dirty high bits
+    dup1 iszero ps_bad jumpi     // zero candidate
+    0xc0 mstore            // stash who | []
+    // require candidate == 0 OR now >= voteStart + 28d
+    0x03 sload             // [slot3]
+    dup1 0xa0 shr [U64M] and
+    0xe0 mstore            // stash voteStart | [slot3]
+    [U160M] and            // [cand]
+    ps_checkexp jumpi      // cand != 0 -> check expiry
+    ps_open jump           // cand == 0 -> open
+    ps_checkexp:           // []  (cand was consumed as the jumpi condition)
+    timestamp              // [now]
+    0xe0 mload             // [vs, now]
+    0x24ea00 add            // [vs+28d, now]
+    swap1                  // [now, vs28]
+    lt                     // now < vs28 -> still active
+    ps_bad jumpi
+    ps_open:
+    // snapshot = totalStaked() — high-level call
+    0x00 LOAD_IMM()
+    dup1 extcodesize
+    ps_tsc jumpi
+    0x00 dup1 revert
+    ps_tsc:                // [addr]
+    pop
+    0x817b1cd200000000000000000000000000000000000000000000000000000000
+    0x220 mstore           // totalStaked() selector
+    0x20 0x00 0x04 0x220
+    0x00 LOAD_IMM()
+    gas
+    staticcall             // [ok]
+    ps_sc_cont             // [cont, ok]
+    swap1                  // [ok, cont]
+    sc_common jump
+    ps_sc_cont:            // [snapshot]
+    dup1 ps_snapnz jumpi
+    0x00 dup1 revert       // nothing staked
+    ps_snapnz:             // [snapshot]
+    0x80 mstore            // stash snapshot | []
+    // electionId += 1 (checked uint64 — reference overflows revert)
+    0x04 sload             // [slot4]
+    dup1 0x80 shr [U64M] and   // [eid, slot4]
+    dup1 [U64M] eq ps_bad jumpi    // eid == type(uint64).max -> overflow
+    0x01 add               // [eid+1, slot4]
+    swap1 pop              // [eid+1]
+    // slot4' = (eid+1) << 128  (tally zeroed — disjoint bits)
+    0x80 shl
+    0x04                   // [key4, val]
+    sstore
+    // slot3' = who | trunc64(now)<<160
+    timestamp [U64M] and   // [t64]
+    dup1 0xa0 mstore       // stash t64 for the event | [t64]
+    0xa0 shl               // [t64<<160]
+    0xc0 mload add         // [packed3]  (who clean, bits disjoint)
+    0x03
+    sstore
+    // slot6' = windowStartBalance (preserved) | snapshot<<128
+    0x06 sload [U128M] and // [wsb]
+    0x80 mload             // [snap, wsb]
+    0x80 shl               // [snap<<128, wsb]
+    add                    // [packed6]
+    0x06
+    sstore
+    // voters length = 0 (elements left stale, like Solidity delete)
+    0x00 0x07 sstore
+    // emit SuccessorProposed(who, voteStart): data = t64 word, topic1 = who
+    0xa0 mload 0x00 mstore
+    0xc0 mload             // topic1 = who
+    [PROPOSED_TOPIC]
+    0x20 0x00 log2
+    stop
+    ps_bad:
+    0x00 dup1 revert
+
+// ---------------------------------------------------------------------------
+// voteSuccessor(address forCandidate) — exact 36 bytes
+// ---------------------------------------------------------------------------
+fn_vote_successor:
+    pop
+    0x24 calldatasize eq
+    vs_len jumpi
+    0x00 dup1 revert
+    vs_len:
+    0x04 calldataload      // [arg]
+    dup1 0xa0 shr vsc_bad jumpi  // dirty high bits
+    0x120 mstore           // stash arg | []
+    // require forCandidate == candidate  (BEFORE voteStart != 0, as ref)
+    0x03 sload             // [slot3]
+    dup1 0xa0 shr [U64M] and
+    0xe0 mstore            // stash voteStart | [slot3]
+    [U160M] and            // [cand]
+    0x120 mload            // [arg, cand]
+    eq                     // cand == arg
+    vs_ceq jumpi
+    0x00 dup1 revert       // wrong candidate
+    vs_ceq:
+    // require voteStart != 0
+    0xe0 mload
+    vs_has jumpi
+    0x00 dup1 revert       // no election
+    vs_has:
+    // require now < voteStart + 14d
+    timestamp              // [now]
+    0xe0 mload             // [vs, now]
+    0x127500 add            // [vs+14d, now]
+    swap1                  // [now, vs14]
+    lt                     // now < vs14
+    vs_open jumpi
+    0x00 dup1 revert       // window closed
+    vs_open:
+    // already-voted check BEFORE the staking call (order matters)
+    0x04 sload 0x80 shr [U64M] and   // [eid]
+    dup1 0x100 mstore      // stash eid | [eid]
+    // slot = keccak256(callerWord || keccak256(eidWord || 0x05))
+    0x05 0x20 mstore
+    0x00 mstore            // mem[0] = eid | []
+    0x40 0x00 sha3         // [inner]
+    caller                 // [caller, inner]  (clean 160-bit)
+    0x00 mstore            // | [inner]
+    0x20 mstore            // | []
+    0x40 0x00 sha3         // [slot]
+    dup1 0x1e0 mstore      // stash slot | [slot]
+    sload [U128M] and      // [curv]
+    iszero vs_notvoted jumpi
+    0x00 dup1 revert       // already voted
+    vs_notvoted:
+    // weight = staked(msg.sender) — high-level call
+    0x00 LOAD_IMM()
+    dup1 extcodesize
+    vs_scc jumpi
+    0x00 dup1 revert
+    vs_scc:                // [addr]
+    pop
+    caller                 // [callerAddr]
+    STAKED_PREP()
+    0x20 0x00 0x24 0x220
+    0x00 LOAD_IMM()
+    gas
+    staticcall             // [ok]
+    vs_sc_cont             // [cont, ok]
+    swap1                  // [ok, cont]
+    sc_common jump
+    vs_sc_cont:            // [weight]
+    dup1 vs_wnz jumpi
+    0x00 dup1 revert       // no staked weight
+    vs_wnz:                // [weight]
+    dup1 0x160 mstore      // stash weight | [weight]
+    // voted[eid][sender] = weight
+    0x1e0 mload            // [slot, weight]
+    sstore                 // key=slot(top), value=weight | []
+    // voters.push(msg.sender): length first
+    0x07 sload             // [len]
+    dup1 0x140 mstore      // stash len | [len]
+    0x01 add               // [len+1]
+    0x07                   // [key7, len+1]
+    sstore
+    // element slot base+len = caller
+    0x07 0x00 mstore
+    0x20 0x00 sha3         // [base]
+    0x140 mload add        // [elem]
+    caller                 // [caller, elem]
+    swap1                  // [elem, caller]
+    sstore                 // key=elem, value=caller | []
+    // tally += weight (checked u128)
+    0x04 sload             // [slot4]
+    dup1 [U128M] and       // [tally, slot4]
+    0x160 mload            // [weight, tally, slot4]
+    add                    // [sum, slot4]  (commutative)
+    dup1 0x80 shr vsc_bad jumpi   // u128 overflow
+    // slot4' = hi(slot4) | sum  — hi = eid<<128, bits disjoint
+    swap1                  // [slot4, sum]
+    0x80 shr 0x80 shl      // [hi, sum]
+    add                    // [packed4]
+    0x04
+    sstore
+    // emit SuccessorVoted(voter, forCandidate, weight)
+    // topics: topic1 = voter, topic2 = forCandidate; data = weight word
+    0x160 mload 0x00 mstore
+    0x120 mload            // topic2 = forCandidate
+    caller                 // topic1 = voter
+    [VOTED_TOPIC]
+    0x20 0x00 log3
+    stop
+    vsc_bad:
+    0x00 dup1 revert
+
+// ---------------------------------------------------------------------------
+// finalizeSuccessor() — exact 4 bytes
+// ---------------------------------------------------------------------------
+fn_finalize_successor:
+    pop
+    0x04 calldatasize eq
+    fs_len jumpi
+    0x00 dup1 revert
+    fs_len:
+    0x03 sload             // [slot3]
+    dup1 0xa0 shr [U64M] and   // [vs, slot3]
+    dup1 fs_have jumpi
+    0x00 dup1 revert       // no election
+    fs_have:               // [vs, slot3]
+    dup1 0xe0 mstore       // stash vs | [vs, slot3]
+    // require now >= vs + 14d
+    0x127500 add            // [vs14, slot4? no — slot3] | [vs14, slot3]
+    timestamp              // [now, vs14, slot3]
+    lt                     // now < vs14 -> vote still open
+    fs_bad jumpi
+    // require now < vs + 28d
+    timestamp              // [now, slot3]
+    0xe0 mload             // [vs, now, slot3]
+    0x24ea00 add            // [vs28, now, slot3]
+    swap1                  // [now, vs28, slot3]
+    lt                     // now < vs28 | [bool, slot3]
+    fs_within jumpi
+    0x00 dup1 revert       // finalize window closed
+    fs_within:             // [slot3]
+    [U160M] and            // [cand]
+    0x60 mstore            // stash candidate | []
+    // effectiveTally() — continuation fs_eff_done
+    fs_eff_done
+    et_setup jump
+    fs_eff_done:           // [eff]
+    // quorum = (snapshot*20 + 99)/100
+    0x06 sload 0x80 shr    // [snap, eff]
+    0x14 mul 0x63 add 0x64 swap1 div   // [quorum, eff]
+    swap1                  // [eff, quorum]
+    lt                     // eff < quorum -> fail
+    fs_bad jumpi
+    // successor = candidate; successorSetTime = trunc64(now)
+    timestamp [U64M] and   // [t64]
+    dup1 0xa0 mstore       // stash t64 | [t64]
+    0xa0 shl               // [t64<<160]
+    0x60 mload add         // [packed1]
+    0x01
+    sstore
+    // fresh successor must not inherit a half-spent window: slot2 = 0
+    0x00 0x02 sstore
+    // emit SuccessorFinalized(candidate, t64) BEFORE closing the election
+    0xa0 mload 0x00 mstore
+    0x60 mload             // topic1 = candidate
+    [FINALIZED_TOPIC]
+    0x20 0x00 log2
+    // close the election: candidate/voteStart zeroed, tally zeroed,
+    // snapshot AND windowStartBalance zeroed, voters length zeroed.
+    // electionId (slot4 high bits) NOT reset.
+    0x00 0x03 sstore
+    0x04 sload             // [slot4]
+    0x80 shr 0x80 shl      // [eid<<128]
+    0x04                   // [key4, val]
+    sstore
+    0x00 0x06 sstore
+    0x00 0x07 sstore
+    stop
+    fs_bad:
+    0x00 dup1 revert
+
+// ---------------------------------------------------------------------------
+// release(uint256 amount) — exact 36 bytes
+// ---------------------------------------------------------------------------
+fn_release:
+    pop
+    0x24 calldatasize eq
+    rl_len jumpi
+    0x00 dup1 revert
+    rl_len:
+    0x04 calldataload      // [amount]  (full uint256, no dirty check)
+    0xc0 mstore            // stash amount | []
+    // require msg.sender == successor (checked FIRST, as in reference —
+    // when successor == 0 the eq can only pass for caller 0, impossible)
+    0x01 sload             // [slot1]
+    dup1 [U160M] and       // [succ, slot1]
+    caller                 // [caller, succ, slot1]
+    eq                     // succ == caller | [bool, slot1]
+    rl_iscaller jumpi
+    0x00 dup1 revert       // not successor
+    rl_iscaller:           // [slot1]
+    // require successor != 0
+    dup1 [U160M] and       // [succ, slot1]
+    rl_nz jumpi
+    0x00 dup1 revert       // no successor
+    rl_nz:                 // [slot1]  (succ consumed as jumpi condition)
+    // timelock: now >= successorSetTime + 90d
+    0xa0 shr               // [setTime]
+    0x76a700 add            // [unlock]
+    timestamp              // [now, unlock]
+    lt                     // now < unlock -> timelock active
+    rl_bad jumpi
+    // amount > 0
+    0xc0 mload             // [amount]
+    rl_pos jumpi
+    0x00 dup1 revert       // zero amount
+    rl_pos:                // []  (amount consumed as jumpi condition)
+    // rolling window: if now >= windowStart + 30d, open a fresh window
+    timestamp              // [now]
+    dup1 [U64M] and
+    0xa0 mstore   // stash t64 | [now]
+    0x02 sload [U64M] and  // [ws, now]
+    0x278d00 add            // [ws30, now]
+    swap1                  // [now, ws30]
+    lt                     // now < ws30 -> no rollover
+    rl_no_roll jumpi
+    // rollover: windowStart = t64, releasedThisWindow = 0 -> slot2 = t64
+    0xa0 mload             // [t64]
+    0x02                   // [key2, t64]
+    sstore
+    // windowStartBalance = trunc128(balance()); snapshot bits preserved
+    0x00 sload             // [slot0]
+    dup1 0x80 shr          // [rel, slot0]
+    swap1 [U128M] and      // [recv, rel]
+    sub                    // [bal]
+    0x06 sload 0x80 shr    // [snaphi, bal]
+    0x80 shl               // [snaphi<<128, bal]
+    add                    // [packed6]
+    0x06
+    sstore
+    rl_no_roll:
+    // bal = totalReceived - totalReleased (slot0 untouched so far)
+    0x00 sload
+    dup1 0x80 shr
+    swap1 [U128M] and
+    sub                    // [bal]
+    dup1 0xe0 mstore       // stash bal | [bal]
+    // cap = windowStartBalance * 2 / 100 (floor)
+    0x06 sload [U128M] and // [wsb, bal]
+    0x02 mul 0x64 swap1 div    // [cap, bal]
+    // capRel = cap - releasedThisWindow
+    // INVARIANT releasedThisWindow <= cap: relw only ever increases by
+    // amounts passing this very check within the same window, and the
+    // window reset zeroes it — so the subtraction cannot underflow.
+    0x02 sload 0x40 shr [U128M] and   // [relw, cap, bal]
+    swap1                  // [cap, relw, bal]
+    sub                    // [capRel, bal]
+    // require releasedThisWindow + amount <= cap  <=>  amount <= capRel
+    // (equivalent form justified by the invariant above; avoids the
+    // uint256 overflow of the naive add for huge amounts)
+    0xc0 mload             // [amount, capRel, bal]
+    dup2                   // [capRel, amount, capRel, bal]
+    lt                     // capRel < amount -> exceeds cap
+    rl_bad jumpi           // [capRel, bal]  (amount was consumed by lt)
+    pop                    // drop capRel | [bal]
+    // require amount <= balance()
+    0xc0 mload             // [amount, bal]
+    gt                     // amount > bal -> exceeds reserve
+    rl_bad jumpi
+    // ---- effects (CEI) ----
+    // trunc128(amount): amount <= cap < 2^128 here so the mask is the
+    // identity — applied anyway for cast fidelity
+    0xc0 mload [U128M] and // [a128]
+    dup1 0x120 mstore      // stash a128 | [a128]
+    // releasedThisWindow += a128 (checked u128)
+    0x02 sload             // [slot2, a128]
+    dup1 [U64M] and
+    0x1e0 mstore  // stash windowStart bits | [slot2, a128]
+    0x40 shr [U128M] and   // [relw, a128]
+    add                    // [sum2]
+    dup1 0x80 shr rl_bad jumpi    // u128 overflow (unreachable given cap)
+    0x40 shl               // [sum2<<64]
+    0x1e0 mload add        // [packed2]  (disjoint bits)
+    0x02
+    sstore
+    // totalReleased += a128 (checked u128)
+    0x120 mload            // [a128]
+    0x00 sload             // [slot0, a128]
+    dup1 [U128M] and
+    0x1e0 mstore // stash recv | [slot0, a128]
+    0x80 shr               // [rel, a128]
+    add                    // [newRel]
+    dup1 0x80 shr rl_bad jumpi    // u128 overflow (guarded by amount<=bal)
+    0x80 shl               // [newRel<<128]
+    0x1e0 mload add        // [packed0]
+    0x00
+    sstore
+    // emit Released(msg.sender, amount) — data word is the FULL amount
+    0xc0 mload 0x00 mstore
+    caller                 // topic1 = successor
+    [RELEASED_TOPIC]
+    0x20 0x00 log2
+    // CALL msg.sender value=amount empty calldata; failure reverts all
+    0x00 0x00 0x00 0x00    // retSize retOff argsSize argsOff
+    0xc0 mload             // value = amount
+    caller                 // addr
+    gas
+    call                   // [ok]
+    rl_sent jumpi
+    0x00 dup1 revert
+    rl_sent:
+    stop
+    rl_bad:
+    0x00 dup1 revert
+
+// ---------------------------------------------------------------------------
+// sweepSurplus() — exact 4 bytes
+// ---------------------------------------------------------------------------
+fn_sweep_surplus:
+    pop
+    0x04 calldatasize eq
+    sw_len jumpi
+    0x00 dup1 revert
+    sw_len:
+    // ledger = totalReceived - totalReleased
+    0x00 sload
+    dup1 0x80 shr
+    swap1 [U128M] and
+    sub                    // [ledger]
+    selfbalance            // [bal, ledger]
+    dup2 dup2              // [bal, ledger, bal, ledger]
+    gt                     // bal > ledger | [bool, bal, ledger]
+    sw_yes jumpi
+    0x00 dup1 revert       // no surplus
+    sw_yes:                // [bal, ledger]
+    sub                    // [surplus]
+    0xc0 mstore            // stash surplus | []
+    // CALL feeRouter value=surplus FIRST; failure reverts
+    0x00 0x00 0x00 0x00    // retSize retOff argsSize argsOff
+    0xc0 mload             // value
+    0x01 LOAD_IMM()        // addr = feeRouter
+    gas
+    call                   // [ok]
+    sw_sent jumpi
+    0x00 dup1 revert
+    sw_sent:
+    // THEN emit SurplusSwept(surplus)
+    0xc0 mload 0x00 mstore
+    [SWEPT_TOPIC]
+    0x20 0x00 log1
+    stop
+}

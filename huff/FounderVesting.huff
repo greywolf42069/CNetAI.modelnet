@@ -1,0 +1,632 @@
+// SPDX-License-Identifier: MIT
+// FounderVesting — Huff implementation.
+// Matches FounderVesting.sol reference semantics exactly (spec §6.2,
+// storage §3.5). Linear vesting, no cliff; totals DERIVED (balance +
+// released), never stored. Vesting duration LOCKED 78,883,200 s
+// (Wolf 2026-12-12): constructor enforces the trailer duration word as
+// an exact 256-bit equality, then baked constants answer both duration
+// getters.
+//
+// Stack notation in comments: [top, second, ...]. dup1 = top.
+// EVM op operand order (a = top, b = second):
+//   sub -> a-b, lt -> a<b, gt -> a>b, div -> a/b, shr -> b>>a, shl -> b<<a
+//   sstore pops [key(top), value]; mstore pops [offset(top), value]
+//   logN pops [memOffset(top), size, topic0, ...]
+//   jumpi pops [dest(top), cond], jumps iff cond != 0
+//   call pops [gas(top), addr, value, argsOff, argsSize, retOff, retSize]
+//   staticcall pops [gas(top), addr, argsOff, argsSize, retOff, retSize]
+//   returndatacopy pops [memOff(top), rdOff, size]
+//   codecopy pops [memOff(top), codeOff, size]
+//
+// Immutables (bytecode trailer, 128 bytes): word 0 = beneficiary,
+// word 1 = seatToken, word 2 = startTime, word 3 = vestingDuration.
+// In DEPLOYED code, word i sits at code offset (codesize - 128 + 32*i).
+// Constructor validates the trailer (beneficiary/seatToken: clean
+// 160-bit nonzero; startTime: clean uint64, zero ALLOWED; duration word
+// == 78883200 exactly), stores startTime into slot 0x01, and returns
+// MAIN ++ args128 as the deployed code.
+//
+// Storage layout (spec §3.5, normative; LSB-first, spare bits zero):
+//   slot 0x00: ethReleased uint128 (LSB) | seatReleased uint128 <<128
+//   slot 0x01: startTime uint64
+//   Totals derived, never stored:
+//     totalEth  = address(this).balance + ethReleased   (checked add)
+//     totalSeat = token.balanceOf(this) + seatReleased  (checked add)
+//
+// Memory map (runtime):
+//   0x00-0x43 : external-call input window + bounded returndata word +
+//               Released event data (written before any interaction).
+//   0x60-0x7f : scratch — immutable loads land here (LOAD_IMM clobbers
+//               it), re-read balanceOf return word.
+//   0x80-0xbf : release() stashes:
+//     0x80 ethReleased (mirrors slot0 across effects updates)
+//     0xa0 seatReleased   0xc0 payEth   0xe0 paySeat
+//   0x100 balBefore   0x120 beneficiary (stashed pre-call, used as the
+//     ETH-send target because LOAD_IMM inside the seat leg is harmless
+//     but re-loading after it would be fine either way)
+//
+// External calls use Solidity high-level semantics (NOT bounded-ext):
+//   extcodesize == 0 reverts empty; callee revert data is bubbled
+//   verbatim (full returndata copied); returndatasize < 32 reverts
+//   empty on success; at most ONE word is copied into memory on the
+//   success path (extra returndata ignored — the bubble path alone
+//   copies full returndata).
+
+#define constant U128M = 0xffffffffffffffffffffffffffffffff
+#define constant U64M  = 0xffffffffffffffff
+
+#define constant DUR = 78883200   // 0x4b3a980 — LOCKED (Wolf 2026-12-12)
+
+#define constant RELEASED_TOPIC = 0xd5840651550c173a8bf246eede440a59253bc61eadb2e8887168faad2fad631d
+
+// balanceOf(address) / transfer(address,uint256) selectors, right-padded
+// to 32 bytes so one mstore seeds calldata starting at byte 0.
+#define constant BALOF_SEL = 0x70a0823100000000000000000000000000000000000000000000000000000000
+#define constant TRANS_SEL = 0xa9059cbb00000000000000000000000000000000000000000000000000000000
+
+// ---------------------------------------------------------------------------
+// LOAD_IMM: load immutable word i from the 128-byte bytecode trailer.
+// in:  [i]   out: [word]   Clobbers mem[0x60-0x7f].
+// ---------------------------------------------------------------------------
+#define macro LOAD_IMM() = takes(1) returns(1) {
+    0x05 shl               // i*32
+    0x0080                 // 128
+    codesize sub           // codesize - 128
+    add                    // codeOff = cs-128+32i
+    0x20 swap1             // [codeOff, 0x20]
+    0x60                   // memOff                    | [0x60, codeOff, 0x20]
+    codecopy
+    0x60 mload             // [word]
+}
+
+// ---------------------------------------------------------------------------
+// HL_BALOF: token.balanceOf(who) with Solidity high-level STATICCALL
+// semantics.
+//   token extcodesize == 0 -> revert empty
+//   call failure           -> bubble callee returndata verbatim (full copy)
+//   returndatasize < 32    -> revert empty
+//   success                -> one word copied (extra returndata ignored)
+// in:  [who]   out: [balance]
+// Writes mem[0x00-0x43] (input), mem[0x00-0x1f] (bounded copy), clobbers
+// mem[0x60-0x7f] via LOAD_IMM.
+// NOTE: the bounded success copy lands at mem[0x00] — callers that need
+// the input window again must rewrite it (the re-read path does).
+// ---------------------------------------------------------------------------
+#define macro HL_BALOF() = takes(1) returns(1) {
+    //                                      | [who]
+    0x01 LOAD_IMM()          // token      | [token, who]
+    dup1 extcodesize         // size       | [size, token, who]
+    hb_code jumpi            // nonzero -> ok
+    0x00 dup1 revert         // no code -> revert empty
+    hb_code:                 //            | [token, who]
+    // write input AFTER the LOAD_IMM clobber: selector first, who second
+    // (the selector word mstore zeroes bytes 4..31, so arg order matters)
+    [BALOF_SEL] 0x00 mstore  //            | [token, who]
+    swap1 0x04 mstore        // mem[0x04] = who       | [token]
+    // staticcall(gas, token, 0x00, 0x24, 0x00, 0x20)
+    0x20                     // retSize    | [rs, token]
+    0x00                     // retOff     | [ro, rs, token]
+    0x24                     // argsSize   | [as, ro, rs, token]
+    0x00                     // argsOff    | [ao, as, ro, rs, token]
+    dup5                     // addr       | [addr, ao, as, ro, rs, token]
+    gas                      //            | [gas, addr, ao, as, ro, rs, token]
+    staticcall               //            | [ok, token]
+    swap1 pop                // drop token | [ok]
+    hb_ok jumpi
+    // failure: bubble returndata verbatim (full copy, like the reference)
+    returndatasize           // size       | [sz]
+    0x00                     // rdOff      | [rdo, sz]
+    0x00                     // memOff     | [mo, rdo, sz]
+    returndatacopy
+    returndatasize           // size       | [sz]
+    0x00                     // memOff     | [mo, sz]
+    revert
+    hb_ok:
+    0x20 returndatasize lt   // rds < 32
+    hb_short jumpi
+    0x20 0x00 0x00           // size rdOff memOff  (push order: size first)
+    returndatacopy
+    0x00 mload               //            | [bal]
+    hb_done jump
+    hb_short:
+    0x00 dup1 revert
+    hb_done:
+}
+
+// ---------------------------------------------------------------------------
+// CADD: checked uint256 addition — reverts empty on overflow, exactly
+// like Solidity's + operator.
+// in:  [x, y]  (x top)   out: [sum]
+// sum < y <=> sum < x <=> overflow (mod 2^256 symmetry).
+// ---------------------------------------------------------------------------
+#define macro CADD() = takes(2) returns(1) {
+    //                                      | [x, y]
+    dup2                     //            | [y, x, y]
+    dup2                     //            | [x, y, x, y]
+    add                      //            | [sum, y, x]
+    dup1                     //            | [sum, sum, y, x]
+    dup3                     //            | [y, sum, sum, y, x]
+    gt                       // y > sum <=> overflow | [ovf, sum, y, x]
+    cadd_bad jumpi
+    swap2 pop pop            //            | [sum]
+    cadd_done jump
+    cadd_bad:
+    0x00 dup1 revert
+    cadd_done:
+}
+
+// ---------------------------------------------------------------------------
+// VESTED: exact reference _vested(total).
+//   elapsed = timestamp > startTime ? timestamp - startTime : 0
+//     (timestamp full uint256, startTime uint64 from slot 0x01 — checked
+//      sub path is safe because elapsed == 0 exits first)
+//   elapsed >= 78883200 -> total
+//   else total*elapsed / 78883200 with CHECKED mul (overflow reverts
+//   empty — the div-by-zero-free nonzero-elapsed path proves the product
+//   is exact because product / elapsed == total cannot hold after wrap)
+// in:  [total]   out: [vested]
+// ---------------------------------------------------------------------------
+#define macro VESTED() = takes(1) returns(1) {
+    //                                      | [total]
+    timestamp                // now        | [now, total]
+    0x01 sload [U64M] and    // st         | [st, now, total]
+    dup2                     //            | [now, st, now, total]
+    gt                       // now > st   | [c, now, total]
+    vested_pos jumpi
+    // timestamp <= startTime -> elapsed 0 -> vested 0
+    pop pop                  // drop now, total
+    0x00                     //            | [0]
+    vested_done jump
+    vested_pos:              //            | [now, total]
+    0x01 sload [U64M] and    // st         | [st, now, total]
+    swap1                    //            | [now, st, total]
+    sub                      // elapsed = now - st   | [elapsed, total]
+    // elapsed >= DUR ?
+    [DUR] dup2 lt            // elapsed < DUR        | [c, elapsed, total]
+    dup1 iszero vested_full jumpi // elapsed >= DUR -> return total (dup2 copy survives)
+    // partial path — drop the leftover condition copy first
+    pop                      //            | [elapsed, total]
+    // elapsed == 0 exits BEFORE the overflow check: the p/elapsed proof
+    // divides by elapsed, and 0/0 == 0 != total would wrongly revert
+    // for total != 0 where the true vested amount is 0.
+    dup1 iszero vested_ez jumpi  // elapsed == 0 -> vested 0 (elapsed survives)
+    // p = total * elapsed, checked
+    dup2                     //            | [total, elapsed, total]
+    dup2                     //            | [elapsed, total, elapsed, total]
+    mul                      //            | [p, elapsed, total]
+    // overflow iff p/elapsed != total — a wrapped-to-zero product is
+    // caught because elapsed != 0 here (0/elapsed == 0 != total for
+    // total != 0); the honest total == 0 case gives 0 == 0 exact.
+    dup1                     // p          | [p, p, elapsed, total]
+    dup3                     // elapsed    | [e, p, p, elapsed, total]
+    swap1                    //            | [p, e, p, elapsed, total]
+    div                      // p/e        | [q, p, elapsed, total]
+    dup4                     // total      | [total, q, p, elapsed, total]
+    eq vested_mok jumpi
+    0x00 dup1 revert         // mul overflow -> revert empty
+    vested_mok:              //            | [p, elapsed, total]
+    swap1 pop                // drop elapsed| [p, total]
+    swap1 pop                // drop total | [p]
+    vested_div jump
+    vested_ez:               // [elapsed, total] — elapsed == 0
+    pop pop                  //            | []
+    0x00                     //            | [0]
+    vested_done jump
+    vested_div:              //            | [p]
+    [DUR]                    //            | [DUR, p]
+    swap1                    //            | [p, DUR]
+    div                      // p/DUR      | [v]
+    vested_done jump
+    vested_full:             //            | [c, elapsed, total]
+    pop pop                  // drop c, elapsed       | [total]
+    vested_done:
+}
+// ---------------------------------------------------------------------------
+// Constructor. Args appended to CREATION CODE (last 128 bytes):
+// abi.encode(beneficiary, seatToken, startTime, vestingDurationSeconds).
+// callvalue != 0 -> revert empty. Validates, stores startTime to slot
+// 0x01, then returns MAIN ++ args128 as the deployed code.
+// Runtime offset of MAIN inside creation code: M = codesize - 128 -
+// len(MAIN).
+// ---------------------------------------------------------------------------
+#define macro CONSTRUCTOR() = takes(0) returns(0) {
+    callvalue
+    ctor_bad jumpi
+
+    // M = codesize - 128 - len(MAIN)
+    0x0080
+    codesize sub
+    __codesize(MAIN)
+    swap1 sub                //            | [M]
+
+    // copy args (128 bytes at code offset M+len == codesize-128) to
+    // mem[len..len+128)
+    dup1                     //            | [M, M]
+    __codesize(MAIN) add     // src = M+len| [src, M]
+    0x0080                   // size       | [0x80, src, M]
+    swap1                    //            | [src, 0x80, M]
+    __codesize(MAIN)         // memOff=len | [len, src, 0x80, M]
+    codecopy                 //            | [M]
+
+    // copy MAIN template (len bytes at code offset M) to mem[0..len)
+    dup1                     // src        | [M, M]
+    __codesize(MAIN)         // len        | [len, M, M]
+    swap1                    //            | [M, len, M]
+    0x00                     // memOff     | [0x00, M, len, M]
+    codecopy                 //            | [M]
+    pop                      //            | []
+
+    // ---- validation (args now at mem[len+32*i]) ----
+    // beneficiary (word 0): clean 160-bit, nonzero
+    __codesize(MAIN) mload                  // [w0]
+    dup1 0xa0 shr ctor_bad jumpi            // dirty high bits
+    dup1 iszero ctor_bad jumpi              // zero
+    pop
+    // seatToken (word 1): clean 160-bit, nonzero
+    0x20 __codesize(MAIN) add mload         // [w1]
+    dup1 0xa0 shr ctor_bad jumpi
+    dup1 iszero ctor_bad jumpi
+    pop
+    // startTime (word 2): clean uint64 (zero ALLOWED per reference)
+    0x40 __codesize(MAIN) add mload         // [w2]
+    dup1 0x40 shr ctor_bad jumpi            // dirty bits above 64
+    // store startTime to slot 0x01 (spec §3.5 normative slot)
+    0x01                                     // [key, st]
+    sstore
+    // duration (word 3): exact 256-bit equality to 78883200
+    0x60 __codesize(MAIN) add mload         // [w3]
+    [DUR] eq
+    ctor_durok jumpi
+    0x00 dup1 revert
+    ctor_durok:
+
+    // return(0, len(MAIN) + 128): deployed = MAIN ++ args128
+    0x0080
+    __codesize(MAIN) add
+    0x00
+    return
+
+    ctor_bad:
+    0x00 dup1 revert
+}
+
+// ---------------------------------------------------------------------------
+#define macro MAIN() = takes(0) returns(0) {
+    // empty calldata -> receive() (accept any value, no event, no state);
+    // 1..3 bytes revert
+    calldatasize
+    d_nonempty jumpi
+    stop                     // receive(): bare accept
+    d_nonempty:
+    0x04 calldatasize lt     // calldatasize < 4
+    iszero d_len4 jumpi
+    0x00 dup1 revert         // 1..3 bytes
+    d_len4:
+    // every surfaced function is non-payable: value > 0 reverts
+    callvalue
+    iszero d_novalue jumpi
+    0x00 dup1 revert
+    d_novalue:
+
+    0x00 calldataload 0xe0 shr       // selector
+
+    dup1 0x38af3eed eq fn_beneficiary jumpi
+    dup1 0x9a348d9b eq fn_seat_token jumpi
+    dup1 0x78e97925 eq fn_start_time jumpi
+    dup1 0x4cfc4d30 eq fn_vesting_duration_cap jumpi
+    dup1 0x1514617e eq fn_vesting_duration jumpi
+    dup1 0xc8795538 eq fn_eth_released jumpi
+    dup1 0xfde6585b eq fn_seat_released jumpi
+    dup1 0xa9a18dda eq fn_total_eth jumpi
+    dup1 0xe1a1978f eq fn_total_seat jumpi
+    dup1 0xab29f6fe eq fn_vested_eth jumpi
+    dup1 0x037d3891 eq fn_vested_seat jumpi
+    dup1 0x86d1a69f eq fn_release jumpi
+
+    // unknown selector
+    0x00 dup1 revert
+// ---------------------------------------------------------------------------
+// Function bodies. Each consumes the selector word first and ends in
+// return/revert/stop; none fall through. Views ignore trailing calldata;
+// truncated (<4B) reverted in the dispatcher above.
+// ---------------------------------------------------------------------------
+
+// shared return-one-word: in [value]; never returns to caller
+ret40:
+    0x00 mstore
+    0x20 0x00 return
+
+// ---- immutable / constant getters ----
+fn_beneficiary:
+    pop
+    0x00 LOAD_IMM()
+    ret40 jump
+
+fn_seat_token:
+    pop
+    0x01 LOAD_IMM()
+    ret40 jump
+
+fn_vesting_duration_cap:
+    pop
+    [DUR]
+    ret40 jump
+
+fn_vesting_duration:
+    pop
+    [DUR]
+    ret40 jump
+
+// ---- storage getters (masked per §3.5 packing) ----
+fn_start_time:
+    pop
+    0x01 sload [U64M] and
+    ret40 jump
+
+fn_eth_released:
+    pop
+    0x00 sload [U128M] and
+    ret40 jump
+
+fn_seat_released:
+    pop
+    0x00 sload 0x80 shr
+    ret40 jump
+
+// ---- derived totals ----
+// totalEthReceived() = balance + ethReleased, CHECKED add
+fn_total_eth:
+    pop
+    selfbalance              //            | [bal]
+    0x00 sload [U128M] and   // ethRel     | [ethRel, bal]
+    CADD()
+    ret40 jump
+
+// totalSeatReceived() = balanceOf(this) + seatReleased, CHECKED add
+fn_total_seat:
+    pop
+    address                  // who = this | [who]
+    HL_BALOF()               //            | [tbal]
+    0x00 sload 0x80 shr      // seatRel    | [seatRel, tbal]
+    CADD()
+    ret40 jump
+
+// vestedEth() = _vested(totalEthReceived()) — no external call
+fn_vested_eth:
+    pop
+    selfbalance
+    0x00 sload [U128M] and
+    CADD()
+    VESTED()
+    ret40 jump
+
+// vestedSeat() = _vested(totalSeatReceived()) — one balanceOf call
+fn_vested_seat:
+    pop
+    address
+    HL_BALOF()
+    0x00 sload 0x80 shr
+    CADD()
+    VESTED()
+    ret40 jump
+
+// ---------------------------------------------------------------------------
+// release() — calldata length EXACTLY 4. Reference order of operations
+// and external-call count (normative, BUG-9 adversary fix):
+//   1. vestedE (no call), vestedS (balanceOf #1)
+//   2. payEth/paySeat = max(0, vested - released)
+//   3. effects: truncating uint128 casts + checked u128 adds, slot0
+//   4. emit Released(payEth, paySeat) — untruncated, BEFORE interactions
+//   5. paySeat>0: balanceOf #2, transfer (bool must be exactly 1),
+//      custody: balBefore - balanceOf #3 == paySeat, checked sub
+//   6. payEth>0: beneficiary.call{value:payEth}(""), failure reverts all
+// No reentrancy guard (reference has none).
+// ---------------------------------------------------------------------------
+fn_release:
+    pop
+    0x04 calldatasize eq
+    rel_lenok jumpi
+    0x00 dup1 revert         // trailing bytes -> revert
+    rel_lenok:
+
+    // ---- load released counters into stash ----
+    0x00 sload               // slot0      | [s0]
+    dup1 [U128M] and         // ethRel     | [ethRel, s0]
+    0x80 mstore              //            | [s0]
+    0x80 shr                 // seatRel    | [seatRel]
+    dup1 0xa0 mstore         //            | [seatRel]
+    // seatRel kept on stack for now, dropped later if unused
+    pop
+
+    // ---- vestedE = vested(balance + ethReleased) — no external call ----
+    selfbalance
+    0x80 mload               // ethRel     | [ethRel, bal]
+    CADD()
+    VESTED()                 //            | [vestedE]
+
+    // ---- vestedS = vested(balanceOf(this) + seatReleased) — call #1 ----
+    address
+    HL_BALOF()               //            | [tbal, vestedE]
+    0xa0 mload               // seatRel    | [seatRel, tbal, vestedE]
+    CADD()                   //            | [totalSeat, vestedE]
+    VESTED()                 //            | [vestedS, vestedE]
+
+    // ---- paySeat = vestedS > seatRel ? vestedS - seatRel : 0 ----
+    0xa0 mload               //            | [seatRel, vestedS, vestedE]
+    dup2                     //            | [vestedS, seatRel, vestedS, vestedE]
+    dup2                     //            | [seatRel, vestedS, seatRel, vestedS, vestedE]
+    lt                       // seatRel < vestedS <=> vestedS > seatRel | [c, seatRel, vestedS, vestedE]
+    rel_pspos jumpi
+    // paySeat = 0
+    pop pop                  // drop seatRel, vestedS | [vestedE]
+    0x00                     //            | [0, vestedE]
+    rel_psdone jump
+    rel_pspos:               //            | [seatRel, vestedS, vestedE]
+    swap1                    //            | [vestedS, seatRel, vestedE]
+    sub                      // vestedS - seatRel (vested on top) | [paySeat, vestedE]
+    rel_psdone:
+    dup1 0xe0 mstore         // stash paySeat         | [paySeat, vestedE]
+    pop                      //            | [vestedE]
+
+    // ---- payEth = vestedE > ethRel ? vestedE - ethRel : 0 ----
+    0x80 mload               //            | [ethRel, vestedE]
+    dup2                     //            | [vestedE, ethRel, vestedE]
+    dup2                     //            | [ethRel, vestedE, ethRel, vestedE]
+    lt                       // ethRel < vestedE <=> vestedE > ethRel   | [c, ethRel, vestedE]
+    rel_pepos jumpi
+    pop pop                  //            | []
+    0x00                     //            | [0]
+    rel_pedone jump
+    rel_pepos:               //            | [ethRel, vestedE]
+    swap1                    //            | [vestedE, ethRel]
+    sub                      // vestedE - ethRel   | [payEth]
+    rel_pedone:
+    dup1 0xc0 mstore         // stash payEth          | [payEth]
+    pop                      //            | []
+
+    // ---- effects: truncating casts + checked uint128 adds ----
+    // ethReleased += uint128(payEth) iff payEth > 0
+    0xc0 mload               // payEth     | [pe]
+    dup1 rel_pefx jumpi
+    pop
+    rel_sefx_skip jump
+    rel_pefx:                //            | [pe]
+    [U128M] and              // pe128 (silent truncation, like Solidity
+                             // explicit uint128() cast)   | [pe128]
+    0x80 mload               // ethRel     | [ethRel, pe128]
+    add                      // sum (a-b operand order: ethRel second) |
+                             // [sum]
+    dup1 0x80 shr            // high bits  | [hi, sum]
+    rel_bad jumpi            // nonzero -> u128 overflow revert
+    dup1 0x80 mstore         // update stash — seat leg must preserve it
+    // slot0' = seatRel<<128 | sum (bits disjoint)
+    0xa0 mload               // seatRel    | [seatRel, sum]
+    0x80 shl                 //            | [hi128, sum]
+    add                      //            | [packed]
+    0x00                     //            | [key0, packed]
+    sstore                   //            | []
+    rel_sefx_skip:
+
+    // seatReleased += uint128(paySeat) iff paySeat > 0
+    0xe0 mload               // paySeat    | [ps]
+    dup1 rel_sefx jumpi
+    pop
+    rel_ev jump
+    rel_sefx:                //            | [ps]
+    [U128M] and              // ps128      | [ps128]
+    0xa0 mload               // seatRel    | [seatRel, ps128]
+    add                      //            | [sum]
+    dup1 0x80 shr
+    rel_bad jumpi            // u128 overflow
+    dup1 0xa0 mstore         // update stash
+    // slot0' = sum<<128 | ethReleased-current (from stash — already
+    // updated if the eth effect ran)
+    0x80 mload               // ethRelCur  | [ethRel, sum]
+    swap1                    //            | [sum, ethRel]
+    0x80 shl                 //            | [hi128, ethRel]
+    add                      //            | [packed]
+    0x00
+    sstore
+    rel_ev:
+
+    // ---- emit Released(payEth, paySeat) — full untruncated words ----
+    0xc0 mload 0x00 mstore   // mem[0x00] = payEth
+    0xe0 mload 0x20 mstore   // mem[0x20] = paySeat
+    [RELEASED_TOPIC]         //            | [t0]
+    0x40                     // size       | [sz, t0]
+    0x00                     // memOff     | [mo, sz, t0]
+    log1                     //            | []
+
+    // ---- seat leg (paySeat > 0) ----
+    0xe0 mload               // paySeat    | [ps]
+    dup1 rel_seat jumpi
+    pop
+    rel_eth_leg jump
+    rel_seat:                //            | [ps]
+    // balBefore = balanceOf(this) — external call #2
+    address
+    HL_BALOF()               //            | [balBefore, ps]
+    0x100 mstore             // stash      | [ps]
+    // beneficiary stashed for the ETH-send target later
+    0x00 LOAD_IMM()          // beneficiary| [ben, ps]
+    0x120 mstore             //            | [ps]
+    // transfer(beneficiary, paySeat) — write input after LOAD_IMM
+    [TRANS_SEL] 0x00 mstore  //            | [ps]
+    0x120 mload 0x04 mstore  // mem[0x04] = beneficiary
+    dup1 0x24 mstore         // mem[0x24] = paySeat   | [ps]
+    // call(gas, token, 0, 0x00, 0x44, 0x00, 0x20) — bounded ret window
+    0x20                     // retSize    | [rs, ps]
+    0x00                     // retOff     | [ro, rs, ps]
+    0x44                     // argsSize   | [as, ro, rs, ps]
+    0x00                     // argsOff    | [ao, as, ro, rs, ps]
+    0x00                     // value      | [v, ao, as, ro, rs, ps]
+    0x01 LOAD_IMM()          // token      | [addr, v, ao, as, ro, rs, ps]
+    dup1 extcodesize         //            | [size, addr, v, ao, as, ro, rs, ps]
+    rel_xcode jumpi
+    0x00 dup1 revert         // extcodesize == 0
+    rel_xcode:               //            | [addr, v, ao, as, ro, rs, ps]
+    gas                      //            | [gas, addr, v, ao, as, ro, rs, ps]
+    call                     //            | [ok, ps]
+    rel_xok jumpi
+    // transfer failed: bubble callee returndata verbatim
+    returndatasize
+    0x00
+    0x00
+    returndatacopy
+    returndatasize
+    0x00
+    revert
+    rel_xok:                 //            | [ps]
+    // returndatasize >= 32 and bool word exactly 1 required
+    0x20 returndatasize lt
+    rel_bad jumpi            // short/empty return -> revert empty
+    0x00 mload               // bool word (the call wrote it at retOff 0)
+    0x01 eq rel_xtrue jumpi
+    rel_bad jump             // false or dirty bool (>1) -> revert
+    rel_xtrue:               //            | [ps]
+    // custody re-read: balanceOf(this) — external call #3
+    // (input window clobbered by the transfer return word; HL_BALOF
+    //  rewrites it)
+    address
+    HL_BALOF()               //            | [balAfter, ps]
+    // checked sub: balBefore - balAfter (balance increase -> underflow)
+    0x100 mload              // balBefore  | [bb, ba, ps]
+    dup2                     //            | [ba, bb, ba, ps]
+    dup2                     //            | [bb, ba, bb, ba, ps]
+    lt                       // bb < ba <=> ba > bb (balance increase -> underflow) | [u, bb, ba, ps]
+    rel_bad jumpi
+    sub                      // bb - ba    | [diff, ps]
+    dup2                     //            | [ps, diff, ps]
+    eq rel_custodyok jumpi
+    rel_bad jump             // diff != paySeat -> custody revert
+    rel_custodyok:           //            | [ps]
+    pop                      //            | []
+
+    rel_eth_leg:
+    // ---- ETH leg (payEth > 0): beneficiary.call{value:payEth}("") ----
+    0xc0 mload               //            | [payEth]
+    dup1 rel_send jumpi
+    pop
+    stop                     // nothing to send — success
+    rel_send:                //            | [payEth]
+    // beneficiary: re-load from trailer. NOTE: if the seat leg ran it
+    // already stashed the same word at 0x120; trailer re-load is simpler
+    // and always correct.
+    0x00 LOAD_IMM()          //            | [ben, payEth]
+    // call(gas, ben, payEth, 0, 0, 0, 0)
+    0x00                     // retSize    | [rs, ben, pe]
+    0x00                     // retOff     | [ro, rs, ben, pe]
+    0x00                     // argsSize   | [as, ro, rs, ben, pe]
+    0x00                     // argsOff    | [ao, as, ro, rs, ben, pe]
+    dup6                     // value = payEth (deepest)| [v, ao, as, ro, rs, ben, pe]
+    dup6                     // addr = ben              | [addr, v, ao, as, ro, rs, ben, pe]
+    gas                      //            | [gas, addr, v, ao, as, ro, rs, ben, pe]
+    call                     //            | [ok, ben, pe]
+    rel_ethok jumpi
+    0x00 dup1 revert         // send failed -> everything reverts
+    rel_ethok:
+    stop
+
+    rel_bad:
+    0x00 dup1 revert
+}

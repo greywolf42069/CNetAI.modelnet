@@ -1,0 +1,619 @@
+// SPDX-License-Identifier: MIT
+// SponsorshipEscrow — Huff implementation.
+// NOTE: the reference contract is named SponsorshipVault
+// (input/SponsorshipVault.sol); the Huff deliverable is named
+// SponsorshipEscrow per lane order. ABI/semantics identical to the reference.
+//
+// Stack notation in comments: [top, second, ...]. dup1 = top.
+// Whatever is pushed LAST is the top (the `a` operand). Hence e.g.
+//   `0x04 calldatasize lt` computes calldatasize < 4.
+// EVM op operand order (a = top, b = second):
+//   sub -> a-b, lt -> a<b, gt -> a>b, div -> a/b, shr -> b>>a, shl -> b<<a
+//   sstore pops [key(top), value]; mstore pops [offset(top), value]
+//   log1 pops [memOffset(top), size, topic0]
+//   log3 pops [memOffset(top), size, topic0, topic1, topic2]
+//   return/revert pop [offset(top), size]
+//   codecopy pops [memOffset(top), codeOffset, size]
+//   calldatacopy pops [memOffset(top), cdOffset, size]
+//   keccak256 pops [memOffset(top), size]
+//   jumpi pops [dest(top), cond], jumps iff cond != 0
+//   call pops [gas(top), addr, value, argsOff, argsSize, retOff, retSize]
+//
+// Immutables (bytecode trailer, 64 bytes): word 0 = feeRouter, word 1 =
+// escrowCapWei. In DEPLOYED code, word i sits at code offset
+// (codesize - 64 + 32*i). Constructor validates the trailer
+// (feeRouter: clean 160-bit nonzero; escrowCapWei == 500 ether as an exact
+// 256-bit word, so any dirty high bit reverts) and returns MAIN ++ args64
+// as the deployed code.
+//
+// Storage layout (spec §3.3, normative; LSB-first, spare bits zero):
+//   slot 0x00: totalEscrow uint128 | totalFeesPaid uint128 <<128
+//   artifactTotal: slot keccak256(artifactId || 0x01) [64B preimage:
+//     artifactId word then slot-number word] ->
+//     amount uint128 | lastDepositTime uint64 <<128
+//   position: inner = keccak256(artifactId || 0x02);
+//     slot keccak256(sponsorWord || inner) [sponsor as clean 32B word] ->
+//     amount uint128 | unlockTime uint64 <<128
+//
+// Memory map (runtime):
+//   0x00-0x3f : scratch — mapping-slot hash preimages (2 words), immutable
+//               loads land at 0x00 (LOAD_IMM clobbers 0x00-0x1f),
+//               single-word return data, Withdrawn/SurplusSwept event word.
+//   0x40-0x5f : POS_SLOT sponsor stash during inner-hash computation.
+//   withdraw() stashes: 0x40 = amount (after POS_SLOT is done with it),
+//     0x60 = artifactId, 0x80 = artSlot.
+//   sponsor() stashes (written AFTER all hashing, never clobbered by sha3):
+//     0x100 = fee   0x120 = net   0x140 = L (string byte length)
+//     0x160 = padded (ceil32(L)*32)   0x180 = artifactId
+//     0x1a0 = posSlot  0x1c0 = artSlot  0x1e0 = timestamp64
+//   0x200..   : sponsor() Sponsored event data buffer
+//               abi.encode(net, fee, manifestURI):
+//                 0x200 net | 0x220 fee | 0x240 0x60 | 0x260 L |
+//                 0x280.. string bytes, zero-padded to ceil32.
+//               Unbounded length, so it lives above every fixed stash.
+//   sweepSurplus(): surplus carried on the stack across the call (memory
+//               0x00 is clobbered by LOAD_IMM during the call setup).
+
+#define constant U128M = 0xffffffffffffffffffffffffffffffff
+#define constant U64M  = 0xffffffffffffffff
+
+#define constant CAP        = 0x1b1ae4d6e2ef500000   // 500 ether
+#define constant MIN_DEP    = 0x11c37937e08000       // 0.005 ether
+#define constant LOCK       = 0x925680               // 9590400 s = 111 days
+#define constant MAXDIV3    = 0x5555555555555555555555555555555555555555555555555555555555555555
+
+#define constant SPONSORED_TOPIC  = 0xd47946d1378639564baf0ac416167dc261e63c8607c52f22898fc6d31e49afe3
+#define constant WITHDRAWN_TOPIC  = 0x0e004cd71c4bcffcf87df6df4ac4ed21a877a5a3050aed769d951a68fa62a5e3
+#define constant SURPLUS_TOPIC    = 0x130c3c7016d3de04cc3b470a5035d0a485a4529fbc747ec705b2806468d39486
+
+// ---------------------------------------------------------------------------
+// LOAD_IMM: load immutable word i from the 64-byte bytecode trailer.
+// in:  [i]
+// out: [word]
+// Clobbers mem[0x00-0x1f].
+// ---------------------------------------------------------------------------
+#define macro LOAD_IMM() = takes(1) returns(1) {
+    0x05 shl               // i*32                        | [i32]
+    0x40                   //                             | [64, i32]
+    codesize sub           // codesize - 64               | [cs64, i32]
+    add                    // codeOff = cs-64+32i         | [codeOff]
+    0x20 swap1             // size                        | [codeOff, 0x20]
+    0x00                   // memOff                      | [0x00, codeOff, 0x20]
+    codecopy               // mem[0x00..0x1f] = word
+    0x00 mload             //                             | [word]
+}
+
+// ---------------------------------------------------------------------------
+// ART_SLOT: artifactTotal slot = keccak256(artifactId || 0x01)
+// in:  [artifactId]
+// out: [slot]
+// Clobbers mem[0x00-0x3f].
+// ---------------------------------------------------------------------------
+#define macro ART_SLOT() = takes(1) returns(1) {
+    0x00 mstore            // mem[0x00] = artifactId      | []
+    0x01 0x20 mstore       // mem[0x20] = 1
+    0x40 0x00              // size | memOff(top)
+    keccak256              //                             | [slot]
+}
+
+// ---------------------------------------------------------------------------
+// POS_SLOT: position slot =
+//   keccak256(sponsorWord || keccak256(artifactId || 0x02))
+// in:  [sponsorWord(top), artifactId]
+// out: [slot]
+// Clobbers mem[0x00-0x5f] (sponsor parked at 0x40 during the inner hash).
+// ---------------------------------------------------------------------------
+#define macro POS_SLOT() = takes(2) returns(1) {
+    // in:                               | [sponsor, artifactId]
+    0x40 mstore            // mem[0x40] = sponsor         | [artifactId]
+    0x00 mstore            // mem[0x00] = artifactId      | []
+    0x02 0x20 mstore       // mem[0x20] = 2
+    0x40 0x00              // size | memOff(top)
+    keccak256              // inner                       | [inner]
+    0x20 mstore            // mem[0x20] = inner           | []
+    0x40 mload             // sponsor                     | [sponsor]
+    0x00 mstore            // mem[0x00] = sponsor         | []
+    0x40 0x00              // size | memOff(top)
+    keccak256              //                             | [slot]
+}
+
+// ---------------------------------------------------------------------------
+// Constructor. Args appended to CREATION CODE (last 64 bytes):
+// abi.encode(feeRouter, escrowCapWei). Validates, then RETURNS
+// MAIN ++ args64 as the deployed code.
+// Runtime offset of MAIN inside creation code: M = codesize - 64 - len(MAIN).
+// ---------------------------------------------------------------------------
+#define macro CONSTRUCTOR() = takes(0) returns(0) {
+    // revert empty if callvalue != 0
+    callvalue
+    ctor_bad jumpi
+
+    // M = codesize - 64 - len(MAIN)
+    0x40
+    codesize sub           // codesize - 64               | [cs64]
+    __codesize(MAIN)       // len                         | [len, cs64]
+    swap1 sub              // M = cs64 - len              | [M]
+
+    // copy args (64 bytes at code offset M+len == codesize-64) to
+    // mem[len..len+64)
+    dup1                   // M                           | [M, M]
+    __codesize(MAIN) add   // src = M + len               | [src, M]
+    0x40                   // size                        | [0x40, src, M]
+    swap1                  //                             | [src, 0x40, M]
+    __codesize(MAIN)       // memOff = len                | [len, src, 0x40, M]
+    codecopy               //                             | [M]
+
+    // copy MAIN template (len bytes at code offset M) to mem[0..len)
+    dup1                   // src = M                     | [M, M]
+    __codesize(MAIN)       // size = len                  | [len, M, M]
+    swap1                  //                             | [M, len, M]
+    0x00                   // memOff                      | [0x00, M, len, M]
+    codecopy               //                             | [M]
+    pop                    //                             | []
+
+    // ---- validation (args now in memory at len+32*i) ----
+    // feeRouter (i=0): high 12 bytes zero AND nonzero
+    __codesize(MAIN) mload                              // [w]
+    dup1 0xa0 shr ctor_bad jumpi     // dirty high bits -> revert
+    dup1 iszero ctor_bad jumpi       // zero -> revert
+    pop
+    // escrowCapWei (i=1): must equal 500 ether exactly as a 256-bit word
+    // (any dirty high bit makes it unequal -> revert)
+    0x20 __codesize(MAIN) add mload                     // [cap]
+    [CAP] eq               // cap == 500 ether
+    ctor_cap_ok jumpi
+    0x00 dup1 revert
+    ctor_cap_ok:
+
+    // ---- return(0, len(MAIN) + 64): deployed code = MAIN ++ args ----
+    0x40
+    __codesize(MAIN) add   // size = len + 64
+    0x00                   // offset (top)
+    return
+
+    ctor_bad:
+    0x00 dup1 revert
+}
+
+// ---------------------------------------------------------------------------
+#define macro MAIN() = takes(0) returns(0) {
+    // empty calldata reverts (no receive); 1..3 bytes revert
+    calldatasize
+    d_nonempty jumpi       // len > 0 -> continue
+    0x00 dup1 revert       // empty calldata -> revert
+    d_nonempty:
+    0x04 calldatasize lt   // calldatasize < 4
+    iszero d_len4 jumpi    // len >= 4 -> ok
+    0x00 dup1 revert       // 1..3 bytes -> revert
+    d_len4:
+
+    0x00 calldataload 0xe0 shr       // selector
+
+    // sponsor FIRST: it is the only payable function, so it jumps before
+    // the callvalue gate. Every other function falls through to the gate.
+    dup1 0x5b480bac eq fn_sponsor jumpi
+
+    // any callvalue to a nonpayable function -> revert
+    callvalue
+    iszero d_novalue jumpi
+    0x00 dup1 revert
+    d_novalue:
+
+    dup1 0xa78ed50b eq fn_escrow_cap jumpi
+    dup1 0x41cd47bf eq fn_fee_numerator jumpi
+    dup1 0x485d3834 eq fn_lock_duration jumpi
+    dup1 0xe1e158a5 eq fn_min_deposit jumpi
+    dup1 0x81b08379 eq fn_artifact_total jumpi
+    dup1 0x45fefe07 eq fn_escrowcap_immut jumpi
+    dup1 0xf29ebf61 eq fn_fee_router jumpi
+    dup1 0x8b86d878 eq fn_position_of jumpi
+    dup1 0x855bd22d eq fn_sweep_surplus jumpi
+    dup1 0xa3d89844 eq fn_total_escrow jumpi
+    dup1 0xe9fd5862 eq fn_total_fees_paid jumpi
+    dup1 0x8e19899e eq fn_withdraw jumpi
+
+    // unknown selector
+    0x00 dup1 revert
+// ---------------------------------------------------------------------------
+// Function bodies. Each consumes the selector word first and ends in
+// return/revert; none fall through.
+// ---------------------------------------------------------------------------
+
+// ---- constant / immutable getters: one word ----
+fn_escrow_cap:
+    pop
+    [CAP]
+    ret40 jump
+
+fn_fee_numerator:
+    pop
+    0x03
+    ret40 jump
+
+fn_lock_duration:
+    pop
+    [LOCK]
+    ret40 jump
+
+fn_min_deposit:
+    pop
+    [MIN_DEP]
+    ret40 jump
+
+fn_escrowcap_immut:
+    pop
+    [CAP]                  // ctor enforces trailer cap == 500 ether exactly
+    ret40 jump
+
+fn_fee_router:
+    pop
+    0x00 LOAD_IMM()
+    ret40 jump
+
+// ---- storage getters (masked per layout) ----
+fn_total_escrow:
+    pop
+    0x00 sload [U128M] and
+    ret40 jump
+
+fn_total_fees_paid:
+    pop
+    0x00 sload 0x80 shr [U128M] and
+    ret40 jump
+
+// shared return-one-word: in [value]; never returns to caller
+ret40:
+    0x00 mstore
+    0x20 0x00 return
+
+// ---- artifactTotal(bytes32) -> (uint128 amount, uint64 lastDepositTime) ----
+// truncated calldata (< 0x24) reverts; trailing bytes ignored.
+fn_artifact_total:
+    pop
+    0x24 calldatasize lt   // calldatasize < 0x24 -> revert
+    at_bad jumpi
+    0x04 calldataload      // artifactId
+    ART_SLOT()             //                             | [slot]
+    sload                  // v                           | [v]
+    dup1 [U128M] and       // amount                      | [amount, v]
+    0x00 mstore            // mem[0x00] = amount          | [v]
+    0x80 shr [U64M] and    // time                        | [time]
+    0x20 mstore            // mem[0x20] = time            | []
+    0x40 0x00 return
+    at_bad:
+    0x00 dup1 revert
+
+// ---- positionOf(address,bytes32) -> (uint128 amount, uint64 unlockTime) ----
+// truncated reverts; trailing bytes ignored; dirty high bits in the address
+// word revert (the reference decoder validates, does not mask).
+fn_position_of:
+    pop
+    0x44 calldatasize lt   // calldatasize < 0x44 -> revert
+    po_bad jumpi
+    0x04 calldataload      // sponsorWord
+    dup1 0xa0 shr          // high96 | sponsorWord
+    po_bad jumpi           // dirty high bits -> revert
+    //                                   | [sponsorWord]
+    0x24 calldataload      // artifactId  | [artifactId, sponsorWord]
+    swap1                  //             | [sponsorWord, artifactId]
+    POS_SLOT()             //             | [slot]
+    sload                  // v           | [v]
+    dup1 [U128M] and       // amount      | [amount, v]
+    0x00 mstore            //             | [v]
+    0x80 shr [U64M] and    // unlock      | [unlock]
+    0x20 mstore            //             | []
+    0x40 0x00 return
+    po_bad:
+    0x00 dup1 revert
+
+// ---------------------------------------------------------------------------
+// sponsor(bytes32 artifactId, string manifestURI) payable
+// Exact order: canonical calldata check FIRST, then min-deposit, checked
+// fee mul, cap check before any state change, effects, Sponsored event
+// BEFORE the fee push, then CALL feeRouter (failure reverts everything).
+// ---------------------------------------------------------------------------
+fn_sponsor:
+    pop
+
+    // ---- 1. canonical calldata check ----
+    // offset word at byte 36 must be 0x40
+    0x24 calldataload      // offsetWord
+    0x40 eq
+    sp_off_ok jumpi
+    0x00 dup1 revert
+    sp_off_ok:
+    // L = word at byte 68
+    0x44 calldataload      //                             | [L]
+    // huge-L guard: any bit at/above bit 64 set -> revert. The exact-length
+    // equality below could never hold for such L on any real calldata, and
+    // Solidity's decoder reverts on overflow-territory lengths; this also
+    // keeps the padded computation free of mod-2^256 wraparound.
+    dup1 0x40 shr          // high192 | L
+    iszero sp_l_clean jumpi
+    0x00 dup1 revert
+    sp_l_clean:            //                             | [L]
+    // padded = ceil32(L)*32 = (L + 31) >> 5 << 5   (exact for L < 2^64)
+    dup1                   // L | L
+    0x1f add               // L+31 | L
+    0x05 shr               // words | L
+    0x05 shl               // padded | L
+    // calldatasize == 100 + padded exactly
+    0x64 add               // need = 100 + padded | L  (add commutative)
+    calldatasize           // len | need | L
+    eq                     // len == need | L
+    sp_len_ok jumpi
+    0x00 dup1 revert
+    sp_len_ok:             //                             | [L]
+    dup1 0x140 mstore      // stash L                     | [L]
+    // padded stash
+    0x1f add 0x05 shr 0x05 shl   // padded                | [padded]
+    0x160 mstore           // stash padded                | []
+
+    // ---- 2. msg.value >= MIN_DEPOSIT ----
+    [MIN_DEP]              // min (second operand)
+    callvalue              // value (top) | min
+    lt                     // value < min
+    iszero sp_min_ok jumpi
+    0x00 dup1 revert
+    sp_min_ok:
+
+    // ---- 3. fee = value*3/100 floor, checked mul ----
+    [MAXDIV3]              // (2^256-1)/3 (second operand)
+    callvalue              // value (top) | maxdiv3
+    gt                     // value > (2^256-1)/3
+    iszero sp_mul_ok jumpi
+    0x00 dup1 revert       // Solidity overflow panic; Huff empty revert
+    sp_mul_ok:
+    callvalue 0x03 mul     // value*3
+    0x64 swap1 div         // fee = value*3/100           | [fee]
+    dup1 0x100 mstore      // stash fee                   | [fee]
+    callvalue              // value (top) | fee
+    sub                    // net = value - fee           | [net]
+    dup1 0x120 mstore      // stash net                   | [net]
+
+    // ---- 4. cap: totalEscrow + net <= 500 ether BEFORE any state change ----
+    // net > cap -> revert (also the no-overflow precondition: cap < 2^69,
+    // so net <= cap implies totalEscrow(<= cap) + net < 2^70, no wrap).
+    dup1                   // net | net
+    [CAP]                  // cap | net | net
+    swap1                  // net | cap | net
+    gt                     // net > cap | net
+    sp_capbad jumpi
+    //                                     | [net]
+    0x00 sload [U128M] and // te | net
+    add                    // sum = te + net
+    [CAP]                  // cap | sum
+    swap1                  // sum | cap
+    gt                     // sum > cap
+    iszero sp_cap_ok jumpi
+    sp_capbad:
+    0x00 dup1 revert
+    sp_cap_ok:             //                             | []
+
+    // ---- slots + timestamp stashes ----
+    0x04 calldataload      // artifactId
+    dup1 0x180 mstore      // stash artifactId            | [artifactId]
+    ART_SLOT()             // artSlot                     | [artSlot]
+    0x1c0 mstore           // stash artSlot               | []
+    0x180 mload            // artifactId                  | [artifactId]
+    caller                 // sponsor (clean 160-bit)     | [sponsor, artifactId]
+    POS_SLOT()             // posSlot                     | [posSlot]
+    0x1a0 mstore           // stash posSlot               | []
+    timestamp [U64M] and   // t64                         | [t64]
+    0x1e0 mstore           // stash t64                   | []
+
+    // ---- 5. effects ----
+    // position: amount += trunc128(net) checked uint128;
+    //           unlockTime = t64 + LOCK checked uint64 (whole-position
+    //           re-lock on top-up). Spare high bits written zero.
+    0x1a0 mload sload      // posv
+    dup1 [U128M] and       // pamt | posv
+    0x120 mload [U128M] and// net128 | pamt | posv
+    add                    // newamt | posv
+    dup1 0x80 shr sp_of jumpi     // uint128 overflow -> revert
+    //                                     | [newamt, posv]
+    0x1e0 mload            // t64 | newamt | posv
+    [LOCK] add             // unlock | newamt | posv  (add commutative)
+    dup1 0x40 shr sp_of jumpi     // uint64 overflow -> revert
+    0x80 shl               // unlock<<128 | newamt | posv
+    add                    // newpos | posv  (disjoint bit fields)
+    swap1 pop              // newpos
+    0x1a0 mload            // key(top) | newpos
+    sstore                 //                             | []
+
+    // artifact: amount += trunc128(net) checked; lastDepositTime = t64.
+    // Whole word rebuilt; spare high64 bits written zero.
+    0x1c0 mload sload      // artv
+    dup1 [U128M] and       // aamt | artv
+    0x120 mload [U128M] and// net128 | aamt | artv
+    add                    // newaamt | artv
+    dup1 0x80 shr sp_of jumpi
+    swap1 pop              // newaamt (drop old artv)
+    0x1e0 mload            // t64 | newaamt
+    0x80 shl               // t64<<128 | newaamt
+    add                    // newart  (disjoint bit fields)
+    0x1c0 mload            // key(top) | newart
+    sstore                 //                             | []
+
+    // slot0: totalEscrow += trunc128(net) checked (low limb);
+    //        totalFeesPaid += trunc128(fee) checked (high limb).
+    0x00 sload             // s0
+    dup1 [U128M] and       // te | s0
+    0x120 mload [U128M] and// net128 | te | s0
+    add                    // te' | s0
+    dup1 0x80 shr sp_of jumpi
+    swap1                  // s0 | te'
+    0x80 shr [U128M] and   // tf | te'
+    0x100 mload [U128M] and// fee128 | tf | te'
+    add                    // tf' | te'
+    dup1 0x80 shr sp_of jumpi
+    0x80 shl               // tf'<<128 | te'
+    add                    // s0'  (disjoint bit fields)
+    0x00                   // key(top) | s0'
+    sstore                 //                             | []
+
+    // ---- 6. Sponsored event BEFORE the fee push ----
+    // data = abi.encode(net, fee, manifestURI) built at mem[0x200..]:
+    0x120 mload 0x200 mstore   // mem[0x200] = net
+    0x100 mload 0x220 mstore   // mem[0x220] = fee
+    0x60 0x240 mstore          // mem[0x240] = 0x60 (string head offset)
+    0x140 mload 0x260 mstore   // mem[0x260] = L
+    // zero the FINAL padding word BEFORE copying the string bytes, so dirty
+    // calldata padding is zeroed in the emitted event. Tail word memOff =
+    // 0x280 + padded - 32 == 0x260 + padded. Skip when padded == 0 (empty
+    // string), where that offset would clobber the length word.
+    0x160 mload                // padded
+    dup1 sp_zpad jumpi         // nonzero -> zero the tail word
+    pop                        //                             | []
+    sp_copy jump
+    sp_zpad:                   //                             | [padded]
+    0x260 add                  // memOff = 0x260 + padded  (add commutative)
+    0x00 swap1 mstore          // mem[memOff] = 0             | []
+    sp_copy:
+    // calldatacopy(memOff=0x280, cdOff=100, size=L) — copies exactly the
+    // string bytes; padding bytes in memory stay zero.
+    0x140 mload                // L (size)
+    0x64                       // cdOff = 100
+    0x280                      // memOff (top)
+    calldatacopy               //                             | []
+    // log3(memOff, size, topic0, artifactId, caller), size = 128 + padded
+    caller                     // topic2 = sponsor
+    0x180 mload                // topic1 = artifactId
+    [SPONSORED_TOPIC]          // topic0
+    0x160 mload                // padded
+    0x80 add                   // size = 128 + padded  (add commutative)
+    0x200                      // memOff (top)
+    log3                       //                             | []
+
+    // ---- 7. CALL feeRouter value=fee empty calldata ----
+    0x00 0x00 0x00 0x00        // retSize retOff argsSize argsOff (deepest first)
+    0x100 mload                // value = fee
+    0x00 LOAD_IMM()            // addr = feeRouter
+    gas
+    call                       //                             | [ok]
+    sp_push_ok jumpi
+    0x00 dup1 revert           // failure -> revert whole tx, empty
+    sp_push_ok:
+    0x00 dup1 return
+
+    sp_of:
+    0x00 dup1 revert
+
+// ---------------------------------------------------------------------------
+// withdraw(bytes32 artifactId)
+// EXACTLY 36 bytes of calldata; nonpayable (gated in the dispatcher).
+// CEI: position slot zeroed entirely before the send; no partials.
+// ---------------------------------------------------------------------------
+fn_withdraw:
+    pop
+    0x24 calldatasize eq wd_len jumpi
+    0x00 dup1 revert
+    wd_len:
+    0x04 calldataload      // artifactId                    | [art]
+    dup1 0x60 mstore       // stash artifactId              | [art]
+    dup1 ART_SLOT()        // artSlot | art
+    0x80 mstore            // stash artSlot                 | [art]
+    caller                 // sponsor (top) | art
+    POS_SLOT()             // posSlot                       | [posSlot]
+    dup1 sload             // posv | posSlot
+    dup1 [U128M] and       // amount | posv | posSlot
+    // require amount > 0
+    dup1 wd_has jumpi
+    0x00 dup1 revert
+    wd_has:                //                               | [amount, posv, posSlot]
+    // require timestamp >= unlockTime (uint256 compare)
+    swap1                  // posv | amount | posSlot
+    0x80 shr [U64M] and    // unlock | amount | posSlot
+    timestamp              // ts (top) | unlock | amount | posSlot
+    lt                     // ts < unlock
+    iszero wd_unlocked jumpi
+    0x00 dup1 revert       // still locked
+    wd_unlocked:           //                               | [amount, posSlot]
+
+    // ---- effects ----
+    // position slot zeroed entirely (amount = 0 AND unlockTime = 0)
+    swap1                  // posSlot | amount
+    0x00                   // 0 | posSlot | amount
+    swap1                  // posSlot(top) | 0 | amount
+    sstore                 // posSlot = 0                   | [amount]
+    dup1 0x40 mstore       // stash amount                  | [amount]
+
+    // artifact.amount -= amount; lastDepositTime unchanged. The subtraction
+    // touches only the low limb: artifact amount >= any single position
+    // amount invariantly, so there is no borrow into the time limb.
+    0x80 mload sload       // artv (top) | amount
+    sub                    // artv' = artv - amount         | []
+    0x80 mload             // key(top) | artv'
+    sstore                 //                               | []
+
+    // totalEscrow -= amount (low limb only; totalEscrow >= amount
+    // invariantly, so no borrow into totalFeesPaid)
+    0x40 mload             // amount
+    0x00 sload             // s0 (top) | amount
+    sub                    // s0' = s0 - amount
+    0x00                   // key(top) | s0'
+    sstore                 //                               | []
+
+    // emit Withdrawn(artifactId, msg.sender, amount) — data = amount word
+    0x40 mload 0x00 mstore // mem[0x00] = amount
+    caller                 // topic2 = sponsor
+    0x60 mload             // topic1 = artifactId
+    [WITHDRAWN_TOPIC]      // topic0
+    0x20                   // size
+    0x00                   // memOff (top)
+    log3                   //                               | []
+
+    // CALL msg.sender value=amount empty calldata; failure reverts whole.
+    // No reentrancy guard: position already zeroed (CEI), reentrant
+    // withdraw reverts on amount == 0 exactly like the reference.
+    0x00 0x00 0x00 0x00    // retSize retOff argsSize argsOff
+    0x40 mload             // value = amount
+    caller                 // addr
+    gas
+    call                   //                               | [ok]
+    wd_ok jumpi
+    0x00 dup1 revert
+    wd_ok:
+    0x00 dup1 return
+
+// ---------------------------------------------------------------------------
+// sweepSurplus()
+// Any calldata length >= 4 with the selector: trailing bytes SUCCEED (the
+// reference performs NO length check — replicate the asymmetry, do not
+// "fix" it). Nonpayable (gated in the dispatcher).
+// surplus = selfbalance - totalEscrow, checked (balance < totalEscrow
+// reverts); require surplus > 0 — together: bal > te exactly.
+// CALL feeRouter value=surplus FIRST; failure reverts; THEN emit
+// SurplusSwept(surplus) — event AFTER the call, opposite order from sponsor.
+// ---------------------------------------------------------------------------
+fn_sweep_surplus:
+    pop
+    0x00 sload [U128M] and // te                            | [te]
+    selfbalance            // bal | te
+    dup2                   // te | bal | te
+    dup2                   // bal | te | bal | te
+    gt                     // bal > te | bal | te
+    sw_yes jumpi
+    0x00 dup1 revert       // no surplus / balance < escrow
+    sw_yes:                //                               | [bal, te]
+    sub                    // surplus = bal - te            | [surplus]
+    // keep one copy on the stack beneath the call args (mem[0x00] is
+    // clobbered by LOAD_IMM during call setup, so memory is not safe here)
+    dup1                   // surplus | surplus
+    // CALL feeRouter value=surplus empty calldata, FIRST
+    0x00 0x00 0x00 0x00    // retSize retOff argsSize argsOff | s | s
+    dup5                   // value = surplus copy (5th word deep)
+    0x00 LOAD_IMM()        // addr = feeRouter
+    gas
+    call                   //                               | [ok, surplus]
+    sw_ok jumpi
+    0x00 dup1 revert
+    sw_ok:                 //                               | [surplus]
+    // THEN emit SurplusSwept(surplus) — data = amount word, no indexed topics
+    0x00 mstore            // mem[0x00] = surplus           | []
+    [SURPLUS_TOPIC]        // topic0
+    0x20                   // size
+    0x00                   // memOff (top)
+    log1
+    0x00 dup1 return
+}

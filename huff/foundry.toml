@@ -1,0 +1,11 @@
+[profile.default]
+src = "test"
+test = "test"
+out = "out"
+libs = ["../ref/lib"]
+solc = "0.8.26"
+optimizer = true
+optimizer_runs = 200
+# Differential tests read the compiled Huff creation bytecode artifact.
+fs_permissions = [{ access = "read", path = "./" }]
+remappings = ["ref/=../ref/"]

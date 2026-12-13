@@ -1,0 +1,643 @@
+// SPDX-License-Identifier: MIT
+// FeeRouter — Huff implementation.
+// Matches FeeRouter.sol reference semantics exactly.
+//
+// Stack notation in comments: [top, second, ...]. dup1 = top.
+// Whatever is pushed LAST is the top (the `a` operand). Hence e.g.
+//   `0x04 calldatasize lt` computes calldatasize < 4.
+// EVM op operand order (a = top, b = second):
+//   sub -> a-b, lt -> a<b, gt -> a>b, div -> a/b, shr -> b>>a, shl -> b<<a
+//   sstore pops [key(top), value]; mstore pops [offset(top), value]
+//   log1 pops [memOffset(top), size, topic0]
+//   return/revert pop [offset(top), size]
+//   codecopy pops [memOffset(top), codeOffset, size]
+//   returndatacopy pops [memOffset(top), retOffset, size]
+//   jumpi pops [dest(top), cond], jumps iff cond != 0
+//   call pops [gas(top), addr, value, argsOff, argsSize, retOff, retSize]
+//   staticcall pops [gas(top), addr, argsOff, argsSize, retOff, retSize]
+//
+// Memory map (runtime):
+//   0x00-0x1f : scratch — immutable loads land here (LOAD_IMM clobbers it);
+//               reused for single-word event data, ext-call returndata and
+//               return words.
+//   0x40-0x9f : distribute() Distributed event data (3 words). The third
+//               word at 0x80 overwrites the bal stash — bal is dead by then.
+//   distribute() stashes:
+//     0x80=bal 0xa0=accrued 0xc0=x 0xe0=founderGross 0x100=mdinuShare
+//     0x120=founderShare 0x140=reserveShare 0x160=stakingShare
+//     0x180=stakingOut 0x1a0=deliverStaking flag 0x1c0=staking address
+//   0x220-0x23f : distribute() ext-call input word (totalStaked/notifyReward
+//               selector, left-aligned). Kept far from 0x00 because LOAD_IMM
+//               clobbers 0x00-0x1f.
+//   claimFounder/claimMdinu: 0x40 = amount stash.
+// Constructor: validates immutables read out of the copied trailer in
+// memory, then returns MAIN ++ args256 as the deployed code.
+//
+// Immutables (bytecode trailer): in DEPLOYED code, word i
+// (0=founder 1=reserve 2=staking 3=mdinuTreasury 4..7=decayBound0..3)
+// sits at code offset (codesize - 256 + 32*i). LOAD_IMM loads it.
+
+#define constant U128M = 0xffffffffffffffffffffffffffffffff
+#define constant U64M  = 0xffffffffffffffff
+
+#define constant DISTRIBUTED_TOPIC    = 0xc5d35a65af09b3042394b742529d10f7fbf9a37294d6b13e4d63d06f9909a15b
+#define constant FOUNDERCLAIMED_TOPIC = 0x7061adfe3e7310a2e83f735513bbc6809bdfcb310baf4329502734915b372227
+#define constant MDINUACCRUED_TOPIC   = 0x602b2cf93b9800873d5a30014912bbe208a84fbe0f064ed519f92e09a430b95e
+#define constant MDINUCLAIMED_TOPIC   = 0x613166baf0f9d3f63fca7ddb0ad740815c6405cb4929911d838102c8a3273188
+#define constant SURPLUSWEPT_TOPIC    = 0x130c3c7016d3de04cc3b470a5035d0a485a4529fbc747ec705b2806468d39486
+
+// ---------------------------------------------------------------------------
+// LOAD_IMM: load immutable word i from the bytecode trailer.
+// in:  [i]
+// out: [word]
+// Clobbers mem[0x00-0x1f].
+// ---------------------------------------------------------------------------
+#define macro LOAD_IMM() = takes(1) returns(1) {
+    0x05 shl               // i*32                        | [i32]
+    0x0100                 //                             | [256, i32]
+    codesize sub           // codesize - 256              | [cs256, i32]
+    add                    // codeOff = cs-256+32i        | [codeOff]
+    0x20 swap1             // size                        | [codeOff, 0x20]
+    0x00                   // memOff                      | [0x00, codeOff, 0x20]
+    codecopy               // mem[0x00..0x1f] = word
+    0x00 mload             //                             | [word]
+}
+
+// ---------------------------------------------------------------------------
+// PCT_OF: founder share percentage at time t.
+// x = 40 - 15*[t>=b0] - 10*[t>=b1] - 5*[t>=b2] - 5*[t>=b3]
+// Bounds strictly ascending (constructor-enforced), so this equals the
+// reference nested-if exactly (t<b0:40, <b1:25, <b2:15, <b3:10, else 5).
+// in:  [t]
+// out: [x]
+// Clobbers mem[0x00-0x1f].
+// ---------------------------------------------------------------------------
+#define macro PCT_OF() = takes(1) returns(1) {
+    0x28                   // acc = 40                    | [acc, t]
+    0x04 LOAD_IMM()        // b0                          | [b0, acc, t]
+    dup3                   // t                           | [t, b0, acc, t]
+    lt                     // t < b0                      | [lt0, acc, t]
+    iszero                 // ge0                         | [ge0, acc, t]
+    0x0f mul               // 15*ge0                      | [d0, acc, t]
+    swap1 sub              // acc - d0                    | [acc1, t]
+    0x05 LOAD_IMM()        // b1
+    dup3 lt iszero         // ge1
+    0x0a mul swap1 sub     // acc - 10*ge1                | [acc2, t]
+    0x06 LOAD_IMM()        // b2
+    dup3 lt iszero         // ge2
+    0x05 mul swap1 sub     // acc - 5*ge2                 | [acc3, t]
+    0x07 LOAD_IMM()        // b3
+    dup3 lt iszero         // ge3
+    0x05 mul swap1 sub     // acc - 5*ge3 = x             | [x, t]
+    swap1 pop              //                             | [x]
+}
+
+// ---------------------------------------------------------------------------
+// Constructor. Args appended to CREATION CODE (last 256 bytes):
+// abi.encode(founder, reserve, staking, mdinuTreasury, bound0..3).
+// Validates, then RETURNS MAIN ++ args256 as the deployed code.
+// Runtime offset of MAIN inside creation code: M = codesize - 256 - len(MAIN).
+// ---------------------------------------------------------------------------
+#define macro CONSTRUCTOR() = takes(0) returns(0) {
+    // revert empty if callvalue != 0
+    callvalue
+    ctor_bad jumpi
+
+    // M = codesize - 256 - len(MAIN)
+    0x0100
+    codesize sub           // codesize - 256              | [cs256]
+    __codesize(MAIN)       // len                         | [len, cs256]
+    swap1 sub              // M = cs256 - len             | [M]
+
+    // copy args (256 bytes at code offset M+len == codesize-256) to
+    // mem[len..len+256)
+    dup1                   // M                           | [M, M]
+    __codesize(MAIN) add   // src = M + len               | [src, M]
+    0x0100                 // size                        | [0x100, src, M]
+    swap1                  //                             | [src, 0x100, M]
+    __codesize(MAIN)       // memOff = len                | [len, src, 0x100, M]
+    codecopy               //                             | [M]
+
+    // copy MAIN template (len bytes at code offset M) to mem[0..len)
+    dup1                   // src = M                     | [M, M]
+    __codesize(MAIN)       // size = len                  | [len, M, M]
+    swap1                  //                             | [M, len, M]
+    0x00                   // memOff                      | [0x00, M, len, M]
+    codecopy               //                             | [M]
+    pop                    //                             | []
+
+    // ---- validation (args now in memory at len+32*i) ----
+    // addresses: high 12 bytes zero AND nonzero
+    // founder (i=0)
+    __codesize(MAIN) mload                              // [w]
+    dup1 0xa0 shr ctor_bad jumpi     // dirty high bits -> revert
+    dup1 iszero ctor_bad jumpi       // zero -> revert
+    pop
+    // reserve (i=1)
+    0x20 __codesize(MAIN) add mload
+    dup1 0xa0 shr ctor_bad jumpi
+    dup1 iszero ctor_bad jumpi
+    pop
+    // staking (i=2)
+    0x40 __codesize(MAIN) add mload
+    dup1 0xa0 shr ctor_bad jumpi
+    dup1 iszero ctor_bad jumpi
+    pop
+    // mdinuTreasury (i=3)
+    0x60 __codesize(MAIN) add mload
+    dup1 0xa0 shr ctor_bad jumpi
+    dup1 iszero ctor_bad jumpi
+    pop
+
+    // decay bounds: clean uint64 each (bits above 64 zero)
+    0x80 __codesize(MAIN) add mload  // b0
+    dup1 0x40 shr ctor_bad jumpi
+    dup1 iszero ctor_bad jumpi       // b0 == 0 -> revert
+    pop
+    0xa0 __codesize(MAIN) add mload  // b1
+    dup1 0x40 shr ctor_bad jumpi
+    pop
+    0xc0 __codesize(MAIN) add mload  // b2
+    dup1 0x40 shr ctor_bad jumpi
+    pop
+    0xe0 __codesize(MAIN) add mload  // b3
+    dup1 0x40 shr ctor_bad jumpi
+    pop
+    // strict ascending: b0 < b1 < b2 < b3
+    0xa0 __codesize(MAIN) add mload  // b1 (second operand)
+    0x80 __codesize(MAIN) add mload  // b0 (top)
+    lt                               // b0 < b1
+    iszero ctor_bad jumpi
+    0xc0 __codesize(MAIN) add mload  // b2
+    0xa0 __codesize(MAIN) add mload  // b1
+    lt                               // b1 < b2
+    iszero ctor_bad jumpi
+    0xe0 __codesize(MAIN) add mload  // b3
+    0xc0 __codesize(MAIN) add mload  // b2
+    lt                               // b2 < b3
+    iszero ctor_bad jumpi
+
+    // ---- return(0, len(MAIN) + 256): deployed code = MAIN ++ args ----
+    0x0100
+    __codesize(MAIN) add   // size = len + 256
+    0x00                   // offset (top)
+    return
+
+    ctor_bad:
+    0x00 dup1 revert
+}
+
+// ---------------------------------------------------------------------------
+#define macro MAIN() = takes(0) returns(0) {
+    // empty calldata -> receive(); 1..3 bytes -> revert
+    calldatasize
+    d_nonempty jumpi
+    // ---- receive(): pendingFees += trunc128(callvalue), checked uint128 ----
+    // Reference casts BEFORE the add: uint128 cast truncates callvalue, so
+    // mask with U128M first — only the truncated add is overflow-checked.
+    0x02 sload [U128M] and // pend
+    callvalue [U128M] and  // trunc128(callvalue) | pend
+    add                    // sum (mod 2^256)
+    dup1 0x80 shr          // high128 | sum
+    rcv_of jumpi           // nonzero high -> overflow, revert empty
+    0x02                   // key                        | [0x02, sum]
+    sstore                 // pendingFees = sum (consumes the only copy)
+    stop
+    rcv_of:
+    0x00 dup1 revert
+
+    d_nonempty:
+    // 1..3 bytes -> revert
+    0x04 calldatasize lt   // calldatasize < 4
+    iszero d_len4 jumpi    // len >= 4 -> ok; 1..3 bytes fall through to revert
+    0x00 dup1 revert
+    d_len4:
+    // any callvalue with nonempty calldata -> revert (all fns nonpayable)
+    callvalue
+    iszero d_novalue jumpi // zero value -> ok; nonzero falls through to revert
+    0x00 dup1 revert
+    d_novalue:
+
+    0x00 calldataload 0xe0 shr       // selector
+
+    dup1 0x4d853ee5 eq fn_founder jumpi
+    dup1 0xcd3293de eq fn_reserve jumpi
+    dup1 0x4cf088d9 eq fn_staking jumpi
+    dup1 0xc80fe0f1 eq fn_mdinu_treasury jumpi
+    dup1 0xebad767c eq fn_bound0 jumpi
+    dup1 0x1e8c50c6 eq fn_bound1 jumpi
+    dup1 0xc36be15b eq fn_bound2 jumpi
+    dup1 0x68fa45d5 eq fn_bound3 jumpi
+    dup1 0x670f8736 eq fn_mdinu_bps jumpi
+    dup1 0x57d54168 eq fn_founder_claimable jumpi
+    dup1 0x1efae1c4 eq fn_staking_accrued jumpi
+    dup1 0x47d67339 eq fn_last_distribute jumpi
+    dup1 0x224438d1 eq fn_pending_fees jumpi
+    dup1 0xd4695440 eq fn_mdinu_claimable jumpi
+    dup1 0xcecef1e1 eq fn_founder_share_pct jumpi
+    dup1 0xe4fc6b6d eq fn_distribute jumpi
+    dup1 0xbb7f995b eq fn_claim_founder jumpi
+    dup1 0x5a1f8684 eq fn_claim_mdinu jumpi
+    dup1 0x855bd22d eq fn_sweep_surplus jumpi
+
+    // unknown selector
+    0x00 dup1 revert
+// ---------------------------------------------------------------------------
+// Function bodies. Each consumes the selector word first and ends in
+// return/revert/stop; none fall through.
+// ---------------------------------------------------------------------------
+
+// ---- immutable getters: one word from the trailer ----
+fn_founder:
+    pop
+    0x00 LOAD_IMM() ret40 jump
+fn_reserve:
+    pop
+    0x01 LOAD_IMM() ret40 jump
+fn_staking:
+    pop
+    0x02 LOAD_IMM() ret40 jump
+fn_mdinu_treasury:
+    pop
+    0x03 LOAD_IMM() ret40 jump
+fn_bound0:
+    pop
+    0x04 LOAD_IMM() ret40 jump
+fn_bound1:
+    pop
+    0x05 LOAD_IMM() ret40 jump
+fn_bound2:
+    pop
+    0x06 LOAD_IMM() ret40 jump
+fn_bound3:
+    pop
+    0x07 LOAD_IMM() ret40 jump
+
+fn_mdinu_bps:
+    pop
+    0x042f               // 1071
+    ret40 jump
+
+// ---- storage getters (masked per layout) ----
+fn_founder_claimable:
+    pop
+    0x00 sload [U128M] and
+    ret40 jump
+
+fn_staking_accrued:
+    pop
+    0x01 sload [U128M] and
+    ret40 jump
+
+fn_last_distribute:
+    pop
+    0x01 sload 0x80 shr [U64M] and
+    ret40 jump
+
+fn_pending_fees:
+    pop
+    0x02 sload [U128M] and
+    ret40 jump
+
+fn_mdinu_claimable:
+    pop
+    0x03 sload [U128M] and
+    ret40 jump
+
+// shared return-one-word: in [value]; never returns to caller
+ret40:
+    0x00 mstore
+    0x20 0x00 return
+
+// ---- founderSharePct(uint64 t) ----
+// needs >= 0x24 bytes; arg must be clean uint64; trailing bytes ignored.
+fn_founder_share_pct:
+    pop
+    0x24 calldatasize lt   // calldatasize < 0x24 -> revert
+    fsp_bad jumpi
+    0x04 calldataload      // t
+    dup1 0x40 shr          // high192 | t  (nonzero iff not clean uint64)
+    fsp_bad jumpi
+    PCT_OF()
+    ret40 jump
+    fsp_bad:
+    0x00 dup1 revert
+
+// ---- distribute() ----
+fn_distribute:
+    pop
+    // exactly 4 bytes of calldata
+    0x04 calldatasize eq
+    dist_len_ok jumpi
+    0x00 dup1 revert
+    dist_len_ok:
+
+    // bal = pendingFees; accrued = stakingAccrued; both zero -> success noop
+    0x02 sload [U128M] and
+    0x80 mstore            // stash bal
+    0x01 sload [U128M] and
+    0xa0 mstore            // stash accrued
+    0x80 mload 0xa0 mload or
+    dist_work jumpi
+    0x00 dup1 return       // nothing to do: success, no events, no writes
+    dist_work:
+
+    // x = founderSharePct(trunc64(timestamp))
+    timestamp [U64M] and
+    PCT_OF()
+    0xc0 mstore            // stash x
+
+    // founderGross = bal*x/100 (floor). bal < 2^128 and x <= 40, so the
+    // product cannot overflow 256 bits; plain mul/div is the exact floor.
+    0x80 mload             // bal
+    0xc0 mload             // x (top) | bal
+    mul                    // bal*x (commutative)
+    0x64 swap1 div         // bal*x/100
+    0xe0 mstore            // stash founderGross
+
+    // mdinuShare = founderGross*1071/10000 (floor)
+    0xe0 mload             // fgrs
+    0x042f mul             // fgrs*1071
+    0x2710 swap1 div       // /10000
+    0x100 mstore           // stash mdinuShare
+
+    // founderShare = founderGross - mdinuShare
+    0x100 mload            // mdinu (second operand)
+    0xe0 mload             // fgrs (top)
+    sub                    // fgrs - mdinu
+    0x120 mstore           // stash founderShare
+
+    // reserveShare = bal*(80-x)/100 (floor)
+    0xc0 mload             // x
+    0x50 sub               // 80 - x (a=0x50 is top, b=x)
+    0x80 mload mul         // bal*(80-x)
+    0x64 swap1 div         // /100
+    0x140 mstore           // stash reserveShare
+
+    // stakingShare = bal - founderGross - reserveShare = bal - (fgrs + rsv)
+    0xe0 mload 0x140 mload add   // s = fgrs + rsv
+    0x80 mload             // bal (top) | s
+    sub                    // bal - s   (dust/remainder absorber)
+    0x160 mstore           // stash stakingShare
+
+    // stakingOut = stakingShare + accrued (backlog NOT re-split)
+    0x160 mload 0xa0 mload add
+    0x180 mstore           // stash stakingOut
+
+    // ---- effects (CEI), matching reference order ----
+    // pendingFees = 0
+    0x00 0x02 sstore       // key 0x02 (top), value 0
+
+    // founderClaimable += founderShare (checked uint128 add)
+    0x120 mload            // founderShare
+    0x00 sload [U128M] and // cur | founderShare
+    add                    // sum
+    dup1 0x80 shr d_of jumpi   // high bits nonzero -> overflow revert
+    0x00 sstore            // slot0 = sum
+
+    // mdinuClaimable += mdinuShare (checked uint128 add)
+    0x100 mload
+    0x03 sload [U128M] and
+    add
+    dup1 0x80 shr d_of jumpi
+    0x03 sstore
+
+    // slot1 = stakingAccrued(0) | trunc64(timestamp)<<128
+    // (this is the state visible to a totalStaked observer, as in reference)
+    timestamp [U64M] and
+    0x80 shl               // t64 << 128
+    0x01 sstore
+
+    // ---- deliver decision ----
+    // deliverStaking = stakingOut >= 2592000 AND totalStaked() > 0
+    // short-circuit: dust -> hold WITHOUT calling totalStaked.
+    0x278d00               // 2592000 (second operand)
+    0x180 mload            // stakingOut (top)
+    lt                     // stakingOut < 2592000
+    d_hold jumpi           // dust -> hold
+
+    // totalStaked() high-level STATICCALL
+    0x02 LOAD_IMM()        // staking addr
+    dup1 0x1c0 mstore      // stash addr (reused for notifyReward)
+    dup1 extcodesize       // size | addr
+    d_sc_code jumpi        // nonzero size -> has code
+    0x00 dup1 revert       // extcodesize == 0 -> revert empty
+    d_sc_code:             // | [addr]
+    pop                    // drop; addr reloaded from stash in call pushes
+    // input: totalStaked selector left-aligned at mem[0x220]
+    0x817b1cd200000000000000000000000000000000000000000000000000000000
+    0x220 mstore
+    // staticcall(gas, addr, argsOff=0x220, argsSize=4, retOff=0x00, retSize=0x20)
+    0x20                   // retSize
+    0x00                   // retOff
+    0x04                   // argsSize
+    0x220                  // argsOff
+    0x1c0 mload            // addr
+    gas
+    staticcall             //                             | [ok]
+    d_sc_ok jumpi
+    // failure: bubble returndata
+    returndatasize
+    0x00 0x00              // [memOff, rdOff, size] after pushes
+    returndatacopy
+    returndatasize
+    0x00                   // offset | size
+    revert
+    d_sc_ok:
+    // returndatasize < 32 -> revert empty
+    0x20 returndatasize lt
+    d_sc_bad jumpi
+    // returned word must fit uint128; nonzero -> deliver, zero -> hold
+    0x00 mload             // totalStaked                 | [ts]
+    dup1 0x80 shr          // high128 | ts
+    d_sc_bad jumpi         // dirty high bits -> revert empty
+    d_deliver jumpi        // ts nonzero -> deliver
+    d_hold jump            // ts zero -> hold
+    d_sc_bad:
+    0x00 dup1 revert
+
+    // ---- hold: stakingAccrued = trunc128(stakingOut), keep lastDistribute ----
+    d_hold:
+    0x180 mload [U128M] and    // out128 (Solidity uint128 cast truncates)
+    timestamp [U64M] and 0x80 shl   // t64 << 128 | out128
+    add                          // slot1 = hi | out128 (disjoint bits)
+    0x01 sstore
+    d_events jump
+
+    d_deliver:
+    0x01 0x1a0 mstore            // deliverStaking flag = 1
+
+    // ---- events ----
+    d_events:
+    // Distributed(founderShare, reserveShare, deliver ? stakingOut : 0)
+    0x120 mload 0x40 mstore      // word0 = founderShare
+    0x140 mload 0x60 mstore      // word1 = reserveShare
+    0x1a0 mload                  // flag
+    d_ev_out jumpi               // nonzero -> third word is stakingOut
+    0x00 0x80 mstore             // third word = 0
+    d_ev_emit jump
+    d_ev_out:
+    0x180 mload 0x80 mstore      // third word = stakingOut
+    d_ev_emit:
+    [DISTRIBUTED_TOPIC]
+    0x60 0x40 log1               // log1(mem[0x40..0xa0), topic0)
+
+    // if mdinuShare > 0: MdinuAccrued(mdinuShare)
+    0x100 mload                  // mdinu
+    dup1 d_md_emit jumpi
+    pop
+    d_md_done jump
+    d_md_emit:                   // | [mdinu]
+    0x00 mstore                  // mem[0x00] = mdinuShare (consumes value)
+    [MDINUACCRUED_TOPIC]
+    0x20 0x00 log1
+    d_md_done:
+
+    // ---- reserve push (low-level call, no extcodesize check) ----
+    0x140 mload                  // rsv
+    dup1 d_res_go jumpi          // nonzero -> push
+    pop
+    d_res_done jump
+    d_res_go:                    // | [rsv]
+    pop                          // value reloaded in the push sequence
+    // call(gas, reserve, rsv, 0, 0, 0, 0) — deepest-first pushes:
+    0x00 0x00 0x00 0x00          // retSize retOff argsSize argsOff
+    0x140 mload                  // value
+    0x01 LOAD_IMM()              // addr = reserve
+    gas
+    call                         //                             | [ok]
+    d_res_ok jumpi
+    0x00 dup1 revert             // failure -> revert empty
+    d_res_ok:
+    d_res_done:
+
+    // ---- staking delivery: notifyReward{value: stakingOut}() ----
+    0x1a0 mload                  // flag
+    d_ntf_go jumpi
+    d_fin jump                   // not delivering -> done
+    d_ntf_go:
+    // high-level call: extcodesize(staking) == 0 -> revert empty
+    0x1c0 mload                  // addr
+    dup1 extcodesize             // size | addr
+    d_ntf_code jumpi
+    0x00 dup1 revert
+    d_ntf_code:                  // | [addr]
+    pop
+    // input: notifyReward selector left-aligned at mem[0x220]
+    0x5d54bda400000000000000000000000000000000000000000000000000000000
+    0x220 mstore
+    // call(gas, staking, stakingOut, 0x220, 4, 0, 0)
+    0x00 0x00 0x04 0x220         // retSize retOff argsSize argsOff
+    0x180 mload                  // value = stakingOut
+    0x1c0 mload                  // addr
+    gas
+    call                         //                             | [ok]
+    d_ntf_ok jumpi
+    // failure: bubble returndata
+    returndatasize
+    0x00 0x00
+    returndatacopy
+    returndatasize
+    0x00
+    revert
+    d_ntf_ok:
+    // success: returndata ignored
+    d_fin:
+    0x00 dup1 return             // return empty, success
+
+    d_of:
+    0x00 dup1 revert
+
+// ---- claimFounder() ----
+fn_claim_founder:
+    pop
+    0x04 calldatasize eq cf_len jumpi
+    0x00 dup1 revert
+    cf_len:
+    0x00 sload [U128M] and       // amount
+    dup1 cf_has jumpi            // nonzero -> proceed
+    0x00 dup1 revert             // nothing to claim
+    cf_has:                      // | [amount]
+    dup1 0x40 mstore             // stash amount
+    pop
+    // founderClaimable = 0 (CEI: zeroed before the send)
+    0x00 0x00 sstore             // key 0x00 (top), value 0
+    // emit FounderClaimed(amount)
+    0x40 mload 0x00 mstore       // mem[0x00] = amount
+    [FOUNDERCLAIMED_TOPIC]
+    0x20 0x00 log1
+    // call(gas, founder, amount, 0, 0, 0, 0)
+    0x00 0x00 0x00 0x00          // retSize retOff argsSize argsOff
+    0x40 mload                   // value = amount
+    0x00 LOAD_IMM()              // addr = founder
+    gas
+    call                         //                             | [ok]
+    cf_ok jumpi
+    0x00 dup1 revert             // failure -> revert empty
+    cf_ok:
+    0x00 dup1 return
+
+// ---- claimMdinu() ----
+fn_claim_mdinu:
+    pop
+    0x04 calldatasize eq cm_len jumpi
+    0x00 dup1 revert
+    cm_len:
+    0x03 sload [U128M] and       // amount
+    dup1 cm_has jumpi
+    0x00 dup1 revert
+    cm_has:                      // | [amount]
+    dup1 0x40 mstore
+    pop
+    // mdinuClaimable = 0
+    0x00 0x03 sstore
+    // emit MdinuClaimed(amount)
+    0x40 mload 0x00 mstore
+    [MDINUCLAIMED_TOPIC]
+    0x20 0x00 log1
+    // call(gas, mdinuTreasury, amount, 0, 0, 0, 0)
+    0x00 0x00 0x00 0x00
+    0x40 mload
+    0x03 LOAD_IMM()              // addr = mdinuTreasury
+    gas
+    call
+    cm_ok jumpi
+    0x00 dup1 revert
+    cm_ok:
+    0x00 dup1 return
+
+// ---- sweepSurplus() ----
+fn_sweep_surplus:
+    pop
+    0x04 calldatasize eq sw_len jumpi
+    0x00 dup1 revert
+    sw_len:
+    // obligations = pending + founder + mdinu + stakingAccrued (uint256 sum)
+    0x02 sload [U128M] and
+    0x00 sload [U128M] and add
+    0x03 sload [U128M] and add
+    0x01 sload [U128M] and add   // obl
+    selfbalance                  // bal (top) | obl
+    dup2 dup2 gt                 // bal > obl  | bal | obl
+    sw_yes jumpi
+    0x00 dup1 revert             // no surplus
+    sw_yes:                      // | [bal, obl]
+    sub                          // surplus = bal - obl
+    // pendingFees += trunc128(surplus), checked uint128 add
+    // (reference casts BEFORE the add: vm.deal/selfdestruct can force
+    // balance > 2^128, so the truncating uint128 cast matters; the
+    // SurplusSwept event below still emits the FULL surplus)
+    dup1 [U128M] and       // trunc128(surplus) | surplus
+    0x02 sload [U128M] and // pend | tsurplus | surplus
+    add                    // newpend | surplus
+    dup1 0x80 shr sw_of jumpi    // high bits nonzero -> overflow revert
+    0x02                         // key | newpend | surplus
+    sstore                       // | [surplus]
+    // emit SurplusSwept(surplus)
+    0x00 mstore                  // mem[0x00] = surplus
+    [SURPLUSWEPT_TOPIC]
+    0x20 0x00 log1
+    0x00 dup1 return
+    sw_of:
+    0x00 dup1 revert
+}

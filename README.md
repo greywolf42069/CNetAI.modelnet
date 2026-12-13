@@ -611,3 +611,36 @@ Ethereum provides the settlement foundation. Independent peers provide the infra
 - IPFS: https://docs.ipfs.tech/
 - Filecoin PDP: https://docs.filecoin.cloud/core-concepts/pdp-overview/
 - Ethereum: https://ethereum.org/
+
+---
+
+# Build & Deploy (Stage 0, in progress)
+
+Nothing is deployed. Launch is December 25, 2026 — see the warning at
+the top and [CANONICAL.md](CANONICAL.md). This code is public so anyone
+can build, verify, and mirror it before then.
+
+- `huff/` — Huff (Huff Neo, pinned toolchain) contract sources, creation
+  and runtime bytecode, differential tests, and recorded hashes.
+  6 of 7 Huff contracts present; SeatStaking is the last one landing.
+  LiquiditySeeder is Solidity by design (Uniswap V2 pair creation).
+- `ref/` — Solidity reference implementation + Foundry test suite; the
+  executable spec the Huff contracts are differential-tested against.
+- `deploy/` — deploy script + address computation. Doctrine: CREATE
+  nonce-map from a dedicated fresh deployer (CREATE2 is circular here
+  because constructor args embed sibling addresses). Addresses are
+  precomputable from deployer + nonce order and will be published in
+  CANONICAL.md at freeze. The script is fail-closed: it refuses to
+  deploy until every artifact exists, and only allows anvil/Sepolia
+  until launch.
+- `verification/` — one-command reproducibility check: rebuild every
+  Huff contract from source with the pinned compiler and diff bytecode
+  hashes. Etherscan/Sourcify do not verify Huff; reproducibility is
+  the verification. Anyone can checksum runtime bytecode against the
+  hashes recorded here.
+- `frontend/` — purple Windows 95 static site, installable PWA
+  (manifest, service worker, offline shell). Host the whole directory
+  on any HTTPS static host; bump the service-worker VERSION on
+  shell-changing deploys. `modelnet95.html` is a standalone
+  single-file bundle that also opens from disk. Contract addresses
+  live only in `frontend/config.js` and stay TBD until launch.

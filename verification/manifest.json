@@ -1,0 +1,156 @@
+{
+  "compiler": {
+    "asset_sha256": "da57ff18630d75a27499adea7fe8e31a1cdb7984842b5ec533a32b3bdae1f1e2",
+    "asset_url": "https://github.com/cakevm/huff-neo/releases/download/v1.7.1/hnc-v1.7.1-x86_64-unknown-linux-gnu.tar.gz",
+    "binary_sha256_linux_x86_64": "62f3c6ad2edb1ef7f8f0b25c45150a108837b011c943444d13e288114d0fc569",
+    "compile_creation": "hnc <Contract>.huff -b -e cancun",
+    "evm_target": "cancun",
+    "installer": "huff/setup-toolchain.sh (idempotent, pinned URL + sha256)",
+    "name": "Huff Neo hnc (cakevm/huff-neo)",
+    "rev": "2fe1d0c9",
+    "version": "1.7.1",
+    "version_output": "hnc 1.7.1 (rev: 2fe1d0c9)"
+  },
+  "contracts": [
+    {
+      "ctor_args": "abi.encode(auction, vesting, seeder, seederCarveWad=222e18)",
+      "deploy_name": "SeatToken",
+      "name": "SeatToken",
+      "nonce_index": 0,
+      "source_sha256": "6e3609e5ec8b810f0b0211006e047549cbd01e512d9427fcc6cfa1415092d3d9",
+      "creation": {
+        "bytes": 1406,
+        "sha256_hexfile": "e5cb139c9e7edfee8c476f17a241d1ce450ad375a917a5976c41defd986881f4",
+        "keccak256": "0xa275e0a9cc00fa7f3566b88953c063bc349efd371cb2b3421ccdba41ac6e426d"
+      },
+      "runtime": {
+        "bytes": 1028,
+        "sha256_hexfile": "d232c80fdad086b5a45eab75d6f3ee9fd7c94504887b427da3f0d06b7e523441",
+        "keccak256": "0x95104c65a4fa7661391201918f007bd51645d55aa33f33cbbe131e5d332950a6",
+        "trailer_bytes": 0,
+        "deployed_bytes": 1028
+      }
+    },
+    {
+      "ctor_args": "abi.encode(seatToken, vesting, reserve, seeder, startTime)",
+      "deploy_name": "SeatAuction",
+      "name": "SeatAuction",
+      "nonce_index": 1,
+      "source_sha256": "e4c98484063045d5740875b5db5f2f575dac4d1cf42e189c03f359afb2fb78ae",
+      "creation": {
+        "bytes": 3120,
+        "sha256_hexfile": "52ccce8a6af3e80c0186168e62afdf3abf3be7461b5ab127e18dea55470d5fd1",
+        "keccak256": "0x8ccbd1e7d8d15914af7b3d45f5411f2974db37c99a6594e131ed7866f89b4c9b"
+      },
+      "runtime": {
+        "bytes": 2961,
+        "sha256_hexfile": "36fb2e2274a88881736aa7c8d93d50d4a83bb873bc468c846d55482e26a379bf",
+        "keccak256": "0x8823fc67b2a7b43a4258e2bdc2a9edc468ec4b7757d9a7ba2c56d995c37b94eb",
+        "trailer_bytes": 160,
+        "deployed_bytes": 3121
+      }
+    },
+    {
+      "ctor_args": "abi.encode(feeRouter, escrowCapWei=500 ether)",
+      "deploy_name": "SponsorshipVault",
+      "name": "SponsorshipEscrow",
+      "nonce_index": 2,
+      "source_sha256": "9be8b3f4124f3c1822926ff3e23b27f6c168e8480a094b63e2ca1411404fedcb",
+      "creation": {
+        "bytes": 1614,
+        "sha256_hexfile": "1db1a76b1ec23642aed99c1619189f6778e6a1e1098c9e3656d198141a22fc77",
+        "keccak256": "0x13ea55ac3f5cfdc0d3168810151c334f802faec95312234473e0a7da199b33f2"
+      },
+      "runtime": {
+        "bytes": 1523,
+        "sha256_hexfile": "56231f33fa16b5470578e4bc72d548a06bb2bbf02f947041393ebe7ce757af1f",
+        "keccak256": "0xe00a66c1d6654552d85a821a7ee98bb73a2bcdaa4cab65b033a4cde680203729",
+        "trailer_bytes": 64,
+        "deployed_bytes": 1587
+      }
+    },
+    {
+      "ctor_args": "abi.encode(founder, reserve, staking, mdinuTreasury, decayBound0..3)",
+      "deploy_name": "FeeRouter",
+      "name": "FeeRouter",
+      "nonce_index": 3,
+      "source_sha256": "49c81548acc7adc02716fd04b6b3f6c564fe74dfce89d966e7322ed8ec2bdf28",
+      "creation": {
+        "bytes": 2374,
+        "sha256_hexfile": "c436aa1571891f2afa7d63526eda637ee3efb5a8ab7ec3ebe4a813b2802271f0",
+        "keccak256": "0x4a6e123fb85b57bf626efc55005e615fb37dfb8a2064d7c87c712ec138515546"
+      },
+      "runtime": {
+        "bytes": 2110,
+        "sha256_hexfile": "751d4225814435dead29473179b655ca1d3d95950b024518b972d694845b6ff1",
+        "keccak256": "0x984a3909cf119ae594cf71f3d54b20a5aaf5e46b86f6500ef8fc32394201e4a8",
+        "trailer_bytes": 256,
+        "deployed_bytes": 2366
+      }
+    },
+    {
+      "ctor_args": "abi.encode(beneficiary, seatToken, startTime, vestingDurationSeconds=78883200)",
+      "deploy_name": "FounderVesting",
+      "name": "FounderVesting",
+      "nonce_index": 4,
+      "source_sha256": "4cbde0b18e704bd70c918653aab1f8dd50b87008387ccc6052e2c2b132520c1b",
+      "creation": {
+        "bytes": 2169,
+        "sha256_hexfile": "6e8b5d03f7af148eb7d7c46490dab1cf27ac26b37a28778dbdcc61bdeb0c3044",
+        "keccak256": "0xab12c530adf2bef952ca68313375699e3ab62267346baa69f117f3f99c817a3d"
+      },
+      "runtime": {
+        "bytes": 2043,
+        "sha256_hexfile": "a110039e22ab796c79de8f4d33ad2fab5fe0c7785be634b756de514522a7af81",
+        "keccak256": "0xfcd1ba4b1f663061142f252d869f37fbbb521bf390e46fa9f07fd512ac8ca2f5",
+        "trailer_bytes": 128,
+        "deployed_bytes": 2171
+      }
+    },
+    {
+      "ctor_args": "abi.encode(seatStaking, feeRouter)",
+      "deploy_name": "BountyReserve",
+      "name": "BountyReserve",
+      "nonce_index": 7,
+      "source_sha256": "6f8788394aca18cb69022fd28c5589f832438ce6f318e608a659331aa9bde310",
+      "creation": {
+        "bytes": 3075,
+        "sha256_hexfile": "19fb4ca4d97be2cb1a477d2d4de16252a764d1a8a38daf10b4ef5b891382a05c",
+        "keccak256": "0x8eeab782abeffff483f50fadab8731240355baf23d2cad76ff7bd34e65efcf83"
+      },
+      "runtime": {
+        "bytes": 2988,
+        "sha256_hexfile": "e88b595cb08f4d79be808c1f890f2e875ce43f8cab6cca2889e770fce2b9cc59",
+        "keccak256": "0xd1b4411309c30d526a3dd705de6a328149852c3dbcddedbbc153f7d076ac2b76",
+        "trailer_bytes": 64,
+        "deployed_bytes": 3052
+      }
+    }
+  ],
+  "doctrine": "Etherscan/Sourcify do not verify Huff; reproducibility is the verification. Hash conventions: sha256_hexfile = sha256 of the .bin hex-text file exactly as committed (lowercase hex, no 0x, no trailing newline); keccak256 = keccak256 of the decoded bytecode bytes. Runtime = MAIN template; deployed code = template ++ immutable trailer (trailer = constructor args, appended by the constructor) except SeatToken (trailer 0, deployed == template).",
+  "nonce_order": [
+    "SeatToken",
+    "SeatAuction",
+    "SponsorshipVault",
+    "FeeRouter",
+    "FounderVesting",
+    "LiquiditySeeder",
+    "SeatStaking",
+    "BountyReserve"
+  ],
+  "pending": [
+    {
+      "deploy_name": "SeatStaking",
+      "name": "SeatStaking",
+      "nonce_index": 6,
+      "note": "Huff contract not yet landed (other lane). On landing: add stub entry + huff/README.md hashes, run build.py --update-manifest, review diff."
+    },
+    {
+      "deploy_name": "LiquiditySeeder",
+      "name": "LiquiditySeeder",
+      "nonce_index": 5,
+      "note": "Solidity (ref/reference/LiquiditySeeder.sol, solc 0.8.26, optimizer 200 per ref/foundry.toml). Verifies normally on Etherscan/Sourcify; its creation/runtime hashes join CANONICAL.md at freeze via forge artifact, not this Huff gate."
+    }
+  ],
+  "schema": 1
+}

@@ -1,0 +1,782 @@
+// SPDX-License-Identifier: MIT
+// SeatAuction — Huff implementation.
+// Matches SeatAuction.sol reference semantics exactly (linear-multiplier
+// VRGDA seat sale; spec §3.2/§4/§7).
+//
+// Stack notation in comments: [top, second, ...]. dup1 = top.
+// EVM op operand order (a = top, b = second):
+//   sub -> a-b, lt -> a<b, gt -> a>b, slt/sgt signed likewise,
+//   div/sdiv -> a/b (sdiv truncates toward zero), shr -> b>>a, shl -> b<<a
+//   sstore pops [key(top), value]; mstore pops [offset(top), value]
+//   log2 pops [memOffset(top), size, topic0, topic1]
+//   return/revert pop [offset(top), size]
+//   codecopy pops [memOffset(top), codeOffset, size]
+//   returndatacopy pops [memOffset(top), retOffset, size]
+//   jumpi pops [dest(top), cond]
+//   call pops [gas(top), addr, value, argsOff, argsSize, retOff, retSize]
+//   staticcall pops [gas(top), addr, argsOff, argsSize, retOff, retSize]
+//   (the deepest of the seven is consumed first: push retSize first,
+//   gas last)
+//
+// Memory map (runtime):
+//   0x00-0x1f : scratch — immutable loads land here (LOAD_IMM clobbers it);
+//               reused for ext-call returndata / return words.
+//   0x20-0x5f : ERC-20 calldata window: 0x20 selector word (right-padded,
+//               calldata starts at 0x3c), 0x40 arg0, 0x60 arg1.
+//   0x40-0x7f : Bought event data AFTER the token transfer (transfer
+//               calldata dead by then): 0x40 = quantity, 0x60 = cost.
+//   buy() stashes:
+//     0x80=q 0xa0=maxCost 0xc0=deadline 0xe0=cost 0x100=remaining
+//     0x120=balBefore 0x140=balAfter 0x160=buyer
+//   COSTWAD() workspace (written before the custody stashes are live):
+//     0x180=s0 0x1a0=q 0x1c0=target 0x1e0=xLo 0x200=xHi 0x220=integral
+//     0x240=len 0x260=xa 0x280=timestamp
+//     0x2a0=q1 0x2c0=r1 0x2e0=q2 0x300=r2
+//   0x320 : push-amount stash for PUSHETH.
+// Constructor: validates the 160-byte trailer args, writes
+//   startTime << 128 into slot 0x00, then returns MAIN ++ args160 as the
+//   deployed code. Runtime loads immutables from the trailer via codecopy.
+//
+// Immutables (bytecode trailer, 5 words = 160 bytes): in DEPLOYED code,
+//   word i (0=seatToken 1=vesting 2=reserve 3=seeder 4=startTime) sits at
+//   code offset (codesize - 160 + 32*i).
+
+// ---------- locked constants (DECISIONS.md; never adjustable) ----------
+#define constant P0        = 0x0314b3d2e4230000    // 0.222 ETH target price
+#define constant EMISSION  = 0x4563918244f40000    // 5e18 wad-seats/day
+#define constant SENS      = 0x000e35fa931a0000    // a = 4e15
+#define constant FLOORM    = 0x016345785d8a0000    // 1e17 multiplier floor
+#define constant CAPM      = 0x8ac7230489e80000    // 1e19 multiplier cap
+#define constant FLOORDEV  = 0x0c328093e61ee40000  // 225e18
+#define constant CAPDEV    = 0x79f905c6fd34e80000  // 2250e18
+#define constant WADC      = 0xde0b6b3a7640000     // 1e18
+#define constant WAD2      = 0x1bc16d674ec80000    // 2e18
+#define constant SECDAY    = 0x15180               // 86400
+#define constant QMAX      = 0x3a0f1c59994b5c0000  // 1071e18 quote domain
+
+#define constant U128M = 0xffffffffffffffffffffffffffffffff
+#define constant U64M  = 0xffffffffffffffff
+
+#define constant BOUGHT_TOPIC = 0xa9a40dec7a304e5915d11358b968c1e8d365992abf20f82285d1df1b30c8e24c
+// balanceOf(address) / transfer(address,uint256) selectors, right-padded
+// to 32 bytes so one mstore seeds calldata starting at +4.
+#define constant BALOF_SEL = 0x70a0823100000000000000000000000000000000000000000000000000000000
+#define constant TRANS_SEL = 0xa9059cbb00000000000000000000000000000000000000000000000000000000
+
+// ---------------------------------------------------------------------------
+// LOAD_IMM: load immutable word i from the bytecode trailer.
+// in:  [i]   out: [word]   Clobbers mem[0x00-0x1f].
+// ---------------------------------------------------------------------------
+#define macro LOAD_IMM() = takes(1) returns(1) {
+    // NOTE: must NOT copy to mem[0x00] — call-input words live there
+    // (selector at 0x00, args at 0x04/0x24). Scratch at 0x60 is free in
+    // every context where LOAD_IMM is used (checked: BALOF inputs are
+    // rewritten after each LOAD_IMM use; buy-path uses 0x60 only for the
+    // Bought event, written later).
+    0x05 shl               // i*32
+    0x00a0                 // 160
+    codesize sub           // codesize - 160
+    add                    // codeOff = cs-160+32i
+    0x20 swap1
+    0x60                   // memOff | codeOff | 0x20
+    codecopy
+    0x60 mload
+}
+
+// ---------------------------------------------------------------------------
+// BALOF: balanceOf(token, who) with BOUNDED returndata handling (A159):
+// at most one word copied, excess ignored. Call failure or
+// returndatasize < 32 reverts EMPTY (EOA token: success + size 0 -> revert).
+// in:  [who, token]  (token top)   out: [balance]
+// Writes mem[0x00-0x5f].
+// ---------------------------------------------------------------------------
+#define macro BALOF() = takes(2) returns(1) {
+    // stack in: [who, token]  (top = token)
+    [BALOF_SEL] 0x00 mstore  // selector word first   | [token]
+    dup2 0x04 mstore         // mem[0x04] = who (after sel!) | [token]
+    // staticcall(gas, token, 0x3c, 0x24, 0x00, 0x00)
+    0x00                     // retSize               | [rs, token]
+    0x00                     // retOff                | [ro, rs, token]
+    0x24                     // argsSize              | [as, ro, rs, token]
+    0x00                     // argsOff               | [ao, as, ro, rs, token]
+    dup5                     // addr = token          | [addr, ao, as, ro, rs, token]
+    gas                      //                       | [gas, addr, ao, as, ro, rs, token]
+    staticcall               //                       | [ok, token]
+    swap1 pop                // drop token            | [ok]
+    balof_ok jumpi
+    0x00 dup1 revert         // call failed -> revert empty
+    balof_ok:
+    // returndatasize >= 32 required; copy exactly one word, ignore excess
+    0x20 returndatasize lt
+    balof_short jumpi
+    0x20 0x00 0x00           // size rdOff memOff
+    returndatacopy
+    0x00 mload               //                       | [bal]
+    balof_done jump
+    balof_short:
+    0x00 dup1 revert
+    balof_done:
+}
+
+// ---------------------------------------------------------------------------
+// BALOF_REREAD: repeat balanceOf(token, mem[0x40]) with the calldata
+// window still populated (custody re-read of the same account).
+// in:  [token]  out: [balance]
+// ---------------------------------------------------------------------------
+#define macro BALOF_REREAD() = takes(1) returns(1) {
+    // stack in: [token]  (top) — rewrites input since transfer clobbered mem
+    [BALOF_SEL] 0x00 mstore  // selector word first
+    address 0x04 mstore      // mem[0x04] = this (who) after sel
+    0x00                     // retSize               | [rs, token]
+    0x00                     // retOff                | [ro, rs, token]
+    0x24                     // argsSize
+    0x00                     // argsOff
+    dup5                     // addr = token
+    gas
+    staticcall               //                       | [ok]
+    balr_ok jumpi
+    0x00 dup1 revert
+balr_ok:
+    0x20 returndatasize lt
+    balr_short jumpi
+    0x20 0x00 0x00
+    returndatacopy
+    0x00 mload               //                       | [bal]
+    balr_done jump
+    balr_short:
+    0x00 dup1 revert
+    balr_done:
+}
+
+// ---------------------------------------------------------------------------
+// COSTWAD: exact reference _costWad math, signed 256-bit integer arithmetic.
+// in:  [s0, t, q]   (pushed in that order — s0 deepest, q top)
+// out: [cost]
+// reverts EMPTY if q > 1071e18. The unsigned check covers the reference's
+// require(q >= 0 && q <= 1071e18): int256-negative inputs are >= 2^255
+// unsigned, hence > 1071e18.
+// Writes mem[0x180-0x31f]; does not touch 0x00-0x17f.
+//
+// OVERFLOW/EXACTNESS PROOF (why plain 256-bit mul/sdiv/div is exact — no
+// 512-bit mulDiv needed):
+//   q <= 1071e18 (< 2^81). Floor/cap segment lengths never exceed q AND are
+//   clamped inside the integration window, so each is at most q in
+//   magnitude. Middle len <= 2475e18 (band width) AND <= q.
+//   Middle correction factor: |xa + xb - 2T| <= 4500e18 because xa,xb are
+//   clamped into [T-225e18, T+2250e18]. Worst intermediate:
+//     |4e15 · len · (xa+xb-2T)| <= 4e15 · 2475e18 · 4500e18 = 4.455e58 < 2^196
+//     vs signed headroom 2^255 ≈ 5.79e76 — ~19 orders of magnitude spare.
+//   |integral| <= 1071e18·1e19 + 1071e18·1e18 ≈ 1.082e58 < 2^193.
+//   Conversion chain (integ = integral as uint256; integral is positive for
+//   q > 0 because u(x) > 0 inside the unclamped band and the clamp
+//   contributions are positive — same positivity argument as the reference):
+//     q1 = (integ + 1e18 - 1)/1e18  — integ < 2^193, +1e18 cannot wrap.
+//     q1·P0 <= 1.082e40 · 2.22e17 = 2.402e57 < 2^190 — no wrap; adding
+//       1e18-1 cannot wrap either. (The brief's "< 2^133" bound holds only
+//       for in-domain production states; the honest general bound is < 2^190,
+//       still far inside 256 bits — plain mul/div is exact either way.)
+//     r1 < 1e18 => r1·P0 < 2.22e35 < 2^119; r2 < 1e18; the correction sum
+//       cannot overflow. cost = q2 - correction >= 0: this is the identical
+//       integer chain as the reference, whose REFERENCE_NOTES proof shows
+//       error ∈ {0, +1} wei vs exact-rational cost.
+//   All signed divisions use sdiv = truncation toward zero, matching
+//   Solidity int256 division exactly.
+// ---------------------------------------------------------------------------
+#define macro COSTWAD() = takes(3) returns(1) {
+    // stack in: [s0, t, q]  (top = q)
+    dup1                     //                       | [q, s0, t, q]
+    [QMAX] lt                // QMAX < q  (unsigned)  | [tooBig, s0, t, q]
+    cost_badq jumpi
+    0x1a0 mstore             // mem[0x1a0] = q        | [t, s0]
+    0x280 mstore             // mem[0x280] = t        | [s0]
+    0x180 mstore             // mem[0x180] = s0       | []
+
+
+    // target = EMISSION * (t - startTime) / 86400, signed trunc toward zero
+    0x04 LOAD_IMM()          // startTime             | [st]
+    0x280 mload sub          // t - startTime (a=t top)| [dt]
+    [EMISSION] mul           // EMISSION * dt
+    [SECDAY] swap1 sdiv      // product / 86400       | [target]
+    dup1 0x1c0 mstore        // mem[0x1c0] = target   | [target]
+
+    // xLo = target - 225e18 ; xHi = target + 2250e18
+    [FLOORDEV] swap1 sub     // target - FLOORDEV     | [xLo]
+    0x1e0 mstore
+    0x1c0 mload [CAPDEV] add
+    0x200 mstore             // mem[0x200] = xHi
+
+    // ---- segment 1: below the floor breakpoint ----
+    // if s0 < xLo: integral += (min(s1, xLo) - s0) * 1e17
+    0x1e0 mload              // xLo (b)
+    0x180 mload              // s0 (a)                  | [s0, xLo]
+    slt                      // s0 < xLo
+    iszero seg1_done jumpi
+    // end = min(s1, xLo)
+    0x1a0 mload 0x180 mload add   // s1                  | [s1]
+    0x1e0 mload                   // xLo                 | [xLo, s1]
+    dup2 dup2 sgt                 // xLo > s1  ==  s1 < xLo | [c, xLo, s1]
+    seg1_uses1 jumpi
+    // end = xLo:  (s1 >= xLo)                           | [xLo, s1]
+    swap1 pop                     // drop s1             | [xLo]
+    seg1_haveend jump
+    seg1_uses1:                   //                       | [xLo, s1]
+    pop                           // drop xLo            | [s1]
+    seg1_haveend:                 //                       | [end]
+    0x180 mload                   // s0                  | [s0, end]
+    swap1 sub                     // end - s0
+    [FLOORM] mul                  // len * 1e17
+    0x220 mload add 0x220 mstore  // integral += ...
+    seg1_done:
+
+    // ---- segment 3: above the cap breakpoint ----
+    // if s1 > xHi: integral += (s1 - max(s0, xHi)) * 1e19
+    0x200 mload                   // xHi (b)
+    0x1a0 mload 0x180 mload add   // s1 (a)              | [s1, xHi]
+    sgt                           // s1 > xHi
+    iszero seg3_done jumpi
+    // start = max(s0, xHi)
+    0x180 mload                   // s0                  | [s0]
+    0x200 mload                   // xHi                 | [xHi, s0]
+    dup2 dup2 sgt                 // xHi > s0  ==  s0 < xHi | [c, xHi, s0]
+    seg3_usehi jumpi
+    // start = s0:  (s0 >= xHi)                          | [xHi, s0]
+    pop                           // drop xHi            | [s0]
+    seg3_havestart jump
+    seg3_usehi:                   //                       | [xHi, s0]
+    swap1 pop                     // drop s0             | [xHi]
+    seg3_havestart:               //                       | [start]
+    0x1a0 mload 0x180 mload add   // s1                  | [s1, start]
+    sub                           // s1 - start (a=s1)
+    [CAPM] mul                    // len * 1e19
+    0x220 mload add 0x220 mstore
+    seg3_done:
+
+    // ---- segment 2: the unclamped linear middle ----
+    // xa = max(s0, xLo)
+    0x1e0 mload                   // xLo (b)
+    0x180 mload                   // s0 (a)              | [s0, xLo]
+    dup1 dup3 sgt                 // xLo > s0  ==  s0 < xLo | [c, s0, xLo]
+    seg2_xalo jumpi
+    // xa = s0:                                          | [s0, xLo]
+    swap1 pop                     // drop xLo            | [s0]
+    seg2_havexa jump
+    seg2_xalo:                    //                       | [s0, xLo]
+    pop                           // xa = xLo (drop s0)  | [xLo]
+    seg2_havexa:                  //                       | [xa]
+    dup1 0x260 mstore             // mem[0x260] = xa     | [xa]
+    // xb = min(s1, xHi)
+    0x200 mload                   // xHi (b)
+    0x1a0 mload 0x180 mload add   // s1 (a)              | [s1, xHi, xa]
+    dup1 dup3 sgt                 // xHi > s1  ==  s1 < xHi | [c, s1, xHi, xa]
+    seg2_xbs1 jumpi
+    // xb = xHi:  (s1 >= xHi)                            | [s1, xHi, xa]
+    pop                           // drop s1             | [xHi, xa]
+    seg2_havexb jump
+    seg2_xbs1:                    //                       | [s1, xHi, xa]
+    swap1 pop                     // drop xHi            | [s1, xa]
+    seg2_havexb:                  //                       | [xb, xa]
+    // if xb > xa
+    dup1 dup3 slt                 // xa < xb  ==  xb > xa | [c, xb, xa]
+    iszero seg2_done jumpi
+    // len = xb - xa
+    sub                           // xb - xa (a=xb top)   | [len]
+    dup1 0x240 mstore             // mem[0x240] = len    | [len]
+    // integral += len * 1e18
+    [WADC] mul
+    0x220 mload add 0x220 mstore
+    // integral += sdiv(SENS * len * (xa + xb - 2T), 2e18)
+    // xb = xa + len exactly (both derived from the same clamped endpoints).
+    0x1c0 mload 0x02 mul          // 2T                  | [2T]
+    0x260 mload                   // xa                  | [xa, 2T]
+    dup1 0x240 mload add          // xa + len = xb       | [xb, xa, 2T]
+    add                           // xa + xb             | [xsum, 2T]
+    sub                           // xsum - 2T (a=xsum top) | [d]
+    0x240 mload mul               // len * d  (mul commutative)
+    [SENS] mul                    // SENS * len * d
+    [WAD2] swap1 sdiv             // / 2e18, trunc toward zero
+    0x220 mload add 0x220 mstore
+    seg2_done:
+
+    // ---- dimensional conversion (exact ceil composition; see header) ----
+    0x220 mload                   // integ               | [integ]
+    // q1 = ceil(integ / 1e18) = (integ + 1e18 - 1) / 1e18
+    dup1 [WADC] add 0x01 swap1 sub // integ + 1e18 - 1    | [x, integ]
+    [WADC] swap1 div              // q1                  | [q1, integ]
+    // r1 = q1*1e18 - integ (exact: q1*1e18 >= integ)
+    dup1 0x2a0 mstore             // mem[0x2a0] = q1     | [q1, integ]
+    pop                           //                     | [integ]
+    // r1 = q1*1e18 - integ (exact: q1*1e18 >= integ)
+    0x2a0 mload [WADC] mul        // q1w                 | [q1w, integ]
+    sub                           // q1w - integ (q1w top) | [r1]
+    0x2c0 mstore                  // mem[0x2c0] = r1     | []
+    // q2 = ceil(q1*P0 / 1e18); r2 = q2*1e18 - q1*P0
+    0x2a0 mload [P0] mul          // prod = q1*P0        | [prod]
+    dup1 dup1 [WADC] add 0x01 swap1 sub // prod + 1e18 - 1 | [x, prod, prod]
+    [WADC] swap1 div              // q2                  | [q2, prod, prod]
+    swap1 pop                     // drop spare prod     | [q2, prod]
+    dup1 0x2e0 mstore             // mem[0x2e0] = q2     | [q2, prod]
+    pop                           //                     | [prod]
+    // r2 = q2*1e18 - prod
+    0x2e0 mload [WADC] mul        // q2w                 | [q2w, prod]
+    sub                           // q2w - prod (q2w top) | [r2]
+    0x300 mstore                  // mem[0x300] = r2     | []
+    // correction = ((r1*P0)/1e18 + r2) / 1e18;  cost = q2 - correction
+    0x2c0 mload [P0] mul          // r1*P0               | [r1p]
+    [WADC] swap1 div              // r1*P0 / 1e18        | [c1]
+    0x300 mload add               // c1 + r2             | [csum]
+    [WADC] swap1 div              // correction          | [corr]
+    0x2e0 mload sub               // cost = q2 - corr    | [cost]
+    cost_done jump
+    cost_badq:
+    0x00 dup1 revert
+    cost_done:
+}
+
+// ---------------------------------------------------------------------------
+// SPOT: exact reference spotPrice math.
+// in:  []   out: [price]
+// u = 1e18 + sdiv(4e15 * (sold - target), 1e18); clamp to [1e17, 1e19];
+// price = TARGET_PRICE * u / 1e18 (unsigned floor division).
+// ---------------------------------------------------------------------------
+#define macro SPOT() = takes(0) returns(1) {
+    // target = EMISSION * (timestamp - startTime) / 86400
+    0x04 LOAD_IMM()          // startTime             | [st]
+    timestamp sub            // ts - st               | [dt]
+    [EMISSION] mul
+    [SECDAY] swap1 sdiv      // target                | [target]
+    // sold (slot0 low 128 bits)
+    0x00 sload [U128M] and   // sold                  | [sold, target]
+    sub                      // sold - target (a=sold top) | [dsold]
+    [SENS] mul               // 4e15 * dsold
+    [WADC] swap1 sdiv        // / 1e18 trunc toward zero
+    [WADC] add               // u = 1e18 + term       | [u]
+    // clamp with signed compares: if u < 1e17 u = 1e17; if u > 1e19 u = 1e19
+    dup1 [FLOORM] sgt        // floor > u  ==  u < floor
+    spot_floor jumpi
+    dup1 [CAPM] swap1 sgt    // u > cap               | [c, u]
+    spot_cap jumpi
+    spot_have jump
+    spot_floor:              //                       | [u]
+    pop [FLOORM]             //                       | [floor]
+    spot_have jump
+    spot_cap:                //                       | [u]
+    pop [CAPM]               //                       | [cap]
+    spot_have:               //                       | [u]
+    // price = P0 * u / 1e18. u clamped into [1e17, 1e19], positive;
+    // product <= 2.22e36 — no wrap.
+    [P0] mul                 // P0 * u
+    [WADC] swap1 div
+}
+
+// ---------------------------------------------------------------------------
+// PUSHETH: plain ETH push; if amount != 0, CALL with empty calldata;
+// failure reverts EMPTY (the whole buy).
+// in:  [amount, to]  (to top)   out: []
+// ---------------------------------------------------------------------------
+#define macro PUSHETH() = takes(2) returns(0) {
+    // stack in: [amount, to]  (top = amount)
+    dup1 push_go jumpi       // amount != 0           | [amount, to]
+    pop pop                  // nothing to push       | []
+    push_done jump
+    push_go:                 //                       | [amount, to]
+    0x320 mstore             // mem[0x320] = amount   | [to]
+    0x380 mstore             // mem[0x380] = to       | []
+    // call(gas, to, amount, 0, 0, 0, 0) — 7 words pushed in reverse order
+    0x00                     // retSize               | [rs]
+    0x00                     // retOff                | [ro, rs]
+    0x00                     // argsSize              | [as, ro, rs]
+    0x00                     // argsOff               | [ao, as, ro, rs]
+    0x320 mload              // value = amount        | [v, ao, as, ro, rs]
+    0x380 mload              // addr = to             | [addr, v, ao, as, ro, rs]
+    gas                      //                       | [gas, addr, v, ao, as, ro, rs]
+    call                     //                       | [ok]
+    push_ok jumpi
+    0x00 dup1 revert         // push failed -> revert empty
+    push_ok:
+    push_done:
+}
+
+// ---------------------------------------------------------------------------
+// Constructor. Args appended to CREATION CODE (last 160 bytes):
+// abi.encode(seatToken, vesting, reserve, seeder, startTime).
+// Validates, writes startTime << 128 into slot 0x00, then RETURNS
+// MAIN ++ args160 as the deployed code.
+// Runtime offset of MAIN inside creation code: M = codesize - 160 - len(MAIN).
+// ---------------------------------------------------------------------------
+#define macro CONSTRUCTOR() = takes(0) returns(0) {
+    // revert empty if callvalue != 0
+    callvalue
+    ctor_bad jumpi
+
+    // M = codesize - 160 - len(MAIN)
+    0x00a0
+    codesize sub           // codesize - 160              | [cs160]
+    __codesize(MAIN)       // len                         | [len, cs160]
+    swap1 sub              // M = cs160 - len             | [M]
+
+    // copy args (160 bytes at code offset M+len == codesize-160) to
+    // mem[len..len+160)
+    dup1                   // M                           | [M, M]
+    __codesize(MAIN) add   // src = M + len               | [src, M]
+    0x00a0                 // size = 160                  | [0xa0, src, M]
+    swap1                  //                             | [src, 0xa0, M]
+    __codesize(MAIN)       // memOff = len                | [len, src, 0xa0, M]
+    codecopy               //                             | [M]
+
+    // copy MAIN template (len bytes at code offset M) to mem[0..len)
+    dup1                   // src = M                     | [M, M]
+    __codesize(MAIN)       // size = len                  | [len, M, M]
+    swap1                  //                             | [M, len, M]
+    0x00                   // memOff                      | [0x00, M, len, M]
+    codecopy               //                             | [M]
+    pop                    //                             | []
+
+    // ---- validation (args now in memory at len+32*i) ----
+    // addresses (i=0..3): high 12 bytes zero AND nonzero
+    __codesize(MAIN) mload            // seatToken         | [w]
+    dup1 0xa0 shr ctor_bad jumpi      // dirty high bits -> revert
+    dup1 iszero ctor_bad jumpi        // zero -> revert
+    pop
+    0x20 __codesize(MAIN) add mload   // vesting
+    dup1 0xa0 shr ctor_bad jumpi
+    dup1 iszero ctor_bad jumpi
+    pop
+    0x40 __codesize(MAIN) add mload   // reserve
+    dup1 0xa0 shr ctor_bad jumpi
+    dup1 iszero ctor_bad jumpi
+    pop
+    0x60 __codesize(MAIN) add mload   // seeder
+    dup1 0xa0 shr ctor_bad jumpi
+    dup1 iszero ctor_bad jumpi
+    pop
+    // startTime (i=4): clean uint64 (zero ALLOWED)
+    0x80 __codesize(MAIN) add mload
+    dup1 0x40 shr ctor_bad jumpi
+    pop
+
+    // ---- storage init: slot0 = startTime << 128 (soldWad = 0) ----
+    0x80 __codesize(MAIN) add mload   // startTime         | [st]
+    0x80 shl                          // st << 128
+    0x00 sstore                       // key 0x00, value st<<128
+
+    // ---- return(0, len(MAIN) + 160): deployed code = MAIN ++ args ----
+    0x00a0
+    __codesize(MAIN) add   // size = len + 160
+    0x00                   // offset (top)
+    return
+
+    ctor_bad:
+    0x00 dup1 revert
+}
+
+// ---------------------------------------------------------------------------
+#define macro MAIN() = takes(0) returns(0) {
+    // empty calldata reverts (no receive/fallback); 1..3 bytes revert
+    0x04 calldatasize lt   // calldatasize < 4 (covers empty)
+    iszero d_len4 jumpi
+    0x00 dup1 revert
+    d_len4:
+
+    0x00 calldataload 0xe0 shr       // selector        | [sel]
+
+    // nonpayable guard: callvalue != 0 reverts UNLESS selector == buy
+    callvalue
+    iszero d_novalue jumpi           // no value -> fine  | [sel]
+    dup1 0x40993b26 eq               // sel == buy
+    iszero d_badvalue jumpi          // value to non-buy -> revert
+    d_novalue jump                   // buy with value -> dispatch
+    d_badvalue:
+    0x00 dup1 revert
+    d_novalue:                       //                       | [sel]
+
+    dup1 0x7e99ce59 eq fn_target_price jumpi
+    dup1 0x40993b26 eq fn_buy jumpi
+    dup1 0xca703075 eq fn_buycount jumpi
+    dup1 0xed1bd76c eq fn_quote jumpi
+    dup1 0x55234ec0 eq fn_remaining jumpi
+    dup1 0xcd3293de eq fn_reserve jumpi
+    dup1 0x9a348d9b eq fn_seattoken jumpi
+    dup1 0x684931ed eq fn_seeder jumpi
+    dup1 0x44c63eec eq fn_vesting jumpi
+    dup1 0x02c7e7af eq fn_sold jumpi
+    dup1 0x398482d8 eq fn_spotprice jumpi
+    dup1 0x78e97925 eq fn_starttime jumpi
+    dup1 0xf1db23dc eq fn_totalproceeds jumpi
+
+    // unknown selector
+    0x00 dup1 revert
+// ---------------------------------------------------------------------------
+// Function bodies. Each consumes the selector word first and ends in
+// return/revert/stop; none fall through.
+// ---------------------------------------------------------------------------
+
+// ---- immutable getters: one word from the trailer ----
+fn_seattoken:
+    pop
+    0x00 LOAD_IMM() ret40 jump
+fn_vesting:
+    pop
+    0x01 LOAD_IMM() ret40 jump
+fn_reserve:
+    pop
+    0x02 LOAD_IMM() ret40 jump
+fn_seeder:
+    pop
+    0x03 LOAD_IMM() ret40 jump
+
+// startTime(): read the STORAGE slot (spec §3.2 normative; identical to
+// the trailer value — slot is authoritative for the getter).
+fn_starttime:
+    pop
+    0x00 sload 0x80 shr [U64M] and
+    ret40 jump
+
+// ---- constant getter ----
+fn_target_price:
+    pop
+    [P0]
+    ret40 jump
+
+// ---- storage getters (masked per spec §3.2 packing) ----
+fn_sold:
+    pop
+    0x00 sload [U128M] and
+    ret40 jump
+
+fn_totalproceeds:
+    pop
+    0x01 sload [U128M] and
+    ret40 jump
+
+fn_buycount:
+    pop
+    0x01 sload 0x80 shr [U64M] and
+    ret40 jump
+
+// shared return-one-word: in [value]; never returns to caller
+ret40:
+    0x00 mstore
+    0x20 0x00 return
+
+// ---- remaining() = balanceOf(seatToken, this) ----
+fn_remaining:
+    pop
+    address                    // who = this            | [who]
+    0x00 LOAD_IMM()            // token                 | [token, who]
+    BALOF()                    //                       | [bal]
+    ret40 jump
+
+// ---- spotPrice() ----
+fn_spotprice:
+    pop
+    SPOT()
+    ret40 jump
+
+// ---- quote(uint256) — needs >= 0x24 bytes; trailing bytes ignored ----
+fn_quote:
+    pop
+    0x24 calldatasize lt       // truncated -> revert
+    q_lenbad jumpi
+    0x00 sload [U128M] and     // sold (deepest)        | [s0]
+    timestamp                  // t                     | [t, s0]
+    0x04 calldataload          // q (top)               | [q, t, s0]
+    COSTWAD()                  // consumes q,t,s0       | [cost]
+    ret40 jump
+    q_lenbad:
+    0x00 dup1 revert
+
+// ---- buy(uint256,uint256,uint256) payable — exact reference order ----
+fn_buy:
+    pop
+    // 1. calldata length == 100 exactly
+    0x64 calldatasize eq
+    buy_lenok jumpi
+    0x00 dup1 revert
+    buy_lenok:
+    // args: q at 0x04, maxCost at 0x24, deadline at 0x44
+    0x04 calldataload 0x80 mstore   // q
+    0x24 calldataload 0xa0 mstore   // maxCost
+    0x44 calldataload 0xc0 mstore   // deadline
+
+    // 2a. block.timestamp >= startTime
+    0x04 LOAD_IMM()             // startTime (b)       | [st]
+    timestamp                   // ts (a)              | [ts, st]
+    lt                          // ts < startTime
+    buy_bad jumpi
+
+    // 2b. block.timestamp <= deadline
+    timestamp                   // ts (b)              | [ts]
+    0xc0 mload                  // deadline (a)        | [dl, ts]
+    lt                          // deadline < ts
+    buy_bad jumpi
+
+    // 2c. quantityWad != 0
+    0x80 mload
+    iszero buy_bad jumpi
+
+    // 2d. quantityWad <= remaining() (bounded staticcall; EOA reverts)
+    address                     // who = this          | [who]
+    0x00 LOAD_IMM()             // token               | [token, who]
+    BALOF()                     //                     | [rem]
+    dup1 0x100 mstore           // mem[0x100] = rem    | [rem]
+    0x80 mload                  // q (a)               | [q, rem]
+    swap1 lt                    // rem < q  ==  q > rem
+    buy_bad jumpi
+
+    // 3. cost = quote-math(q) at current timestamp
+    0x00 sload [U128M] and      // sold (deepest)      | [s0]
+    timestamp                   //                     | [t, s0]
+    0x80 mload                  // q (top)             | [q, t, s0]
+    COSTWAD()                   //                     | [cost]
+    dup1 0xe0 mstore            // mem[0xe0] = cost    | [cost]
+
+    // 3a. cost <= maxCost
+    dup1                        // cost (b)            | [cost, cost]
+    0xa0 mload                  // maxCost (a)         | [mc, cost, cost]
+    lt                          // maxCost < cost
+    buy_bad jumpi
+
+    // 3b. msg.value >= cost
+    callvalue                   // value (b)           | [v, cost]
+    lt                          // value < cost        | [v<cost]
+    buy_bad jumpi
+
+    // ---- 4. Effects (strict CEI — all before any interaction) ----
+    // soldWad += trunc128(quantityWad), checked uint128 add
+    0x80 mload [U128M] and      // trunc128(q)         | [q128]
+    0x00 sload [U128M] and      // sold                | [sold, q128]
+    add                         // soldNew             | [soldNew]
+    dup1 0x80 shr buy_bad jumpi // high bits nonzero -> overflow revert
+    // slot0 = startTime<<128 | soldNew  (startTime sibling immutable,
+    // written by ctor; reconstructing preserves the packing exactly)
+    0x04 LOAD_IMM()             // st                  | [st, soldNew]
+    0x80 shl                    // st << 128           | [hi, soldNew]
+    add                         // slot0 (disjoint bits)
+    0x00 sstore                 //                     | []
+
+    // totalProceeds += trunc128(cost), checked uint128 add
+    0xe0 mload [U128M] and      // trunc128(cost)      | [c128]
+    0x01 sload [U128M] and      // tp                  | [tp, c128]
+    add                         // tpNew               | [tpNew]
+    dup1 0x80 shr buy_bad jumpi // overflow -> revert
+    // buyCount += 1, checked uint64 (overflow reverts)
+    0x01 sload 0x80 shr [U64M] and  // bc              | [bc, tpNew]
+    0x01 add                        // bcNew           | [bcNew, tpNew]
+    dup1 0x40 shr buy_bad jumpi     // overflow -> revert
+    0x80 shl                        // bcNew << 128    | [hi, tpNew]
+    add                             // slot1           | [slot1]
+    0x01 sstore                     //                 | []
+
+    // ---- 5. Seat delivery ----
+    // balBefore = balanceOf(this) (bounded)
+    address                     // who                 | [who]
+    0x00 LOAD_IMM()             // token               | [token, who]
+    BALOF()                     //                     | [bal]
+    0x120 mstore                // mem[0x120] = balBefore
+
+    // CALL seatToken.transfer(buyer, quantityWad) value 0
+    caller 0x160 mstore         // stash buyer
+    [TRANS_SEL] 0x00 mstore     // selector word FIRST (mem[0x00-0x1f])
+    0x160 mload 0x04 mstore     // mem[0x04] = buyer (arg0) after sel
+    0x80 mload 0x24 mstore      // mem[0x24] = quantityWad (arg1)
+    // call(gas, token, 0, 0x3c, 0x44, 0, 0) — LOAD_IMM pushes nothing extra
+    0x00                        // retSize             | [rs]
+    0x00                        // retOff              | [ro, rs]
+    0x44                        // argsSize = 68       | [as, ro, rs]
+    0x00                        // argsOff             | [ao, as, ro, rs]
+    0x00                        // value = 0           | [v, ao, as, ro, rs]
+    0x00 LOAD_IMM()             // addr = token        | [addr, v, ao, as, ro, rs]
+    gas                         //                     | [gas, addr, v, ao, as, ro, rs]
+    call                        //                     | [ok]
+    xfer_ok jumpi
+    0x00 dup1 revert            // call failed -> revert
+    xfer_ok:
+    // accept iff returndatasize == 0 OR (size >= 32 AND first word == 1);
+    // sizes 1..31 fail
+    returndatasize iszero xfer_empty jumpi   // size == 0 -> accept
+    0x20 returndatasize lt            // size < 32
+    xfer_bad jumpi
+    0x20 0x00 0x00
+    returndatacopy
+    0x00 mload                        // retWord
+    0x01 eq xfer_wordok jumpi         // word == 1 -> accept
+    xfer_bad jump                     // unconditional (cond already consumed)
+    xfer_empty:
+    xfer_wordok:
+    // custody: balBefore - balanceOf(this) == q, checked subtraction
+    // (balance increase -> revert BEFORE comparison, like Solidity)
+    0x00 LOAD_IMM()             // token               | [token]
+    BALOF_REREAD()              // balAfter            | [balAfter]
+    dup1 0x140 mstore           //                     | [balAfter]
+    0x120 mload                 // balBefore           | [balAfter, bb]  bb top
+    dup2                        // copy balAfter       | [balAfter, bb, balAfter]
+    dup2                        // copy bb             | [balAfter, bb, balAfter, bb]
+    swap1                       //                     | [balAfter, bb, bb, balAfter]
+    gt xfer_bad jumpi           // balAfterCopy > bbCopy -> checked-sub underflow; originals survive
+    sub                         // diff = bb - balAfter (bb top) | [diff]
+    0x80 mload                  // q                   | [q, diff]
+    eq xfer_custodyok jumpi     // diff == q -> ok
+    xfer_bad jump               // unconditional (eq cond already consumed)
+    xfer_custodyok:
+
+    // ---- 6. Pushes: founder 35% vesting, reserve 35%, seeder remainder ----
+    // founderShare = reserveShare = cost*35/100 (floor). cost < 2^83 in
+    // practice; cost*35 cannot wrap (cost is at most q2 <= q1*P0/1e18+1
+    // << 2^250 even adversarially).
+    // vesting push (founder share)
+    0xe0 mload 0x23 mul 0x64 swap1 div   // founderShare  | [fs]
+    dup1 0x340 mstore         // mem[0x340] = fs       | [fs]
+    0x01 LOAD_IMM()           // vesting               | [to, fs]
+    swap1                     //                       | [fs, to]  wait: PUSHETH wants [amount, to] top=to
+    PUSHETH()
+    // reserve push (reserve share — identical value)
+    0xe0 mload 0x23 mul 0x64 swap1 div   // reserveShare  | [rs]
+    dup1 0x360 mstore         // mem[0x360] = rs       | [rs]
+    0x02 LOAD_IMM()           // reserve               | [to, rs]
+    swap1                     //                       | [rs, to]
+    PUSHETH()
+    // seeder push: remainder = cost - fs - rs (absorbs rounding dust)
+    0x340 mload 0x360 mload add  // fs + rs             | [frs]
+    0xe0 mload                // cost                  | [cost, frs]
+    sub                       // cost - (fs+rs)        | [ss]
+    0x03 LOAD_IMM()           // seeder                | [to, ss]
+    swap1                     //                       | [ss, to]
+    PUSHETH()
+
+    // ---- 7. emit Bought(buyer, quantityWad, cost) AFTER pushes ----
+    0x80 mload 0x40 mstore    // mem[0x40] = quantityWad
+    0xe0 mload 0x60 mstore    // mem[0x60] = cost
+    0x160 mload               // topic1 = buyer        | [t1]
+    [BOUGHT_TOPIC]            // topic0                | [t0, t1]
+    0x40                      // size = 64             | [sz, t0, t1]
+    0x40                      // memOff = 0x40         | [mo, sz, t0, t1]
+    log2
+
+    // ---- 8. refund excess = msg.value - cost LAST if nonzero ----
+    0xe0 mload                // cost (b)              | [cost]
+    callvalue                 // value (a)             | [v, cost]
+    sub                       // excess = v - cost     | [excess]
+    dup1 rf_go jumpi          // nonzero -> refund
+    pop                       //                       | []
+    buy_done jump
+    rf_go:                    //                       | [excess]
+    0x320 mstore              // mem[0x320] = excess   | []
+    // call(gas, buyer, excess, 0, 0, 0, 0)
+    0x00                      // retSize
+    0x00                      // retOff
+    0x00                      // argsSize
+    0x00                      // argsOff
+    0x320 mload               // value = excess
+    0x160 mload               // addr = buyer
+    gas
+    call                      //                       | [ok]
+    rf_ok jumpi
+    0x00 dup1 revert          // refund failed -> whole buy reverts
+    rf_ok:
+    buy_done:
+    stop
+    xfer_bad:
+    0x00 dup1 revert
+    buy_bad:
+    0x00 dup1 revert
+}

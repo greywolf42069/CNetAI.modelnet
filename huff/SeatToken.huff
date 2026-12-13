@@ -1,0 +1,447 @@
+// SPDX-License-Identifier: MIT
+// SeatToken — MNST ("ModelNet Seat"), Huff implementation.
+// Matches SeatToken.sol reference semantics exactly.
+//
+// Stack notation in comments: [top, second, ...]. dup1 = top.
+// EVM op operand order (a = top, b = second):
+//   sub -> a-b, lt -> a<b, gt -> a>b, shr -> b>>a
+//   sstore pops [key(top), value]; mstore pops [offset(top), value]
+//   log3 pops [memOffset(top), size, topic0, topic1, topic2]
+//   return/revert pop [offset(top), size]; sha3 pops [offset(top), size]
+//   codecopy pops [memOffset(top), codeOffset, size]
+//   jumpi pops [dest(top), cond], jumps iff cond != 0
+//
+// Memory map (runtime):
+//   0x00-0x3f : hashing scratch (BAL_SLOT / ALLOW_SLOT), reused for event data
+//   0x00-0x5f : ABI string/return encoding scratch
+//   0x80-0xbf : transferFrom stashes: 0x80=from, 0xa0=to, 0xc0=amount
+//   0xe0-0xff : transferFrom allowance-slot stash
+// Constructor only: args copied to 0x80-0xff, scratch stays 0x00-0x3f.
+
+#define constant TOTAL_SUPPLY   = 0x3a0f1c59994b5c0000  // 1071e18
+#define constant FOUNDER_ALLOC  = 0x5ccec5d16f6cc0000   // 107e18
+#define constant TRANSFER_TOPIC = 0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef
+#define constant APPROVAL_TOPIC = 0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925
+#define constant MAX_UINT       = 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+#define constant SEEDER_CARVE   = 0xc08de6fcb28b80000 // 222e18 (LOCKED Wolf 2026-12-12)
+#define constant AUCTION_INV    = 0x2839518cb72bd80000  // 742e18 = PUBLIC_ALLOC - SEEDER_CARVE
+
+// ---------------------------------------------------------------------------
+// Storage slot helpers
+// ---------------------------------------------------------------------------
+
+// Balance slot for an address: keccak256(addr32 || 0x01)
+// in:  [addr]
+// out: [slot]
+#define macro BAL_SLOT() = takes(1) returns(1) {
+    0x00 mstore          // mem[0x00..0x1f] = addr
+    0x01 0x20 mstore     // mem[0x20..0x3f] = 1
+    0x40 0x00 sha3       // keccak256(mem[0x00..0x40))
+}
+
+// Allowance slot: keccak256(owner32 || keccak256(spender32 || 0x02))
+// in:  [owner, spender]   (owner on top)
+// out: [slot]
+#define macro ALLOW_SLOT() = takes(2) returns(1) {
+    swap1              // [spender, owner]
+    0x00 mstore          // mem[0x00] = spender | owner
+    0x02 0x20 mstore     // mem[0x20] = 0x02    | owner
+    0x40 0x00 sha3       // inner               | owner
+    0x20 mstore          // mem[0x20] = inner   | owner
+    0x00 mstore          // mem[0x00] = owner   |
+    0x40 0x00 sha3       // keccak256(owner || inner)
+}
+
+// Revert unless the 256-bit word is a clean address (high 12 bytes zero).
+// in:  [word]
+// out: [word]
+#define macro CHECK_ADDR() = takes(1) returns(1) {
+    dup1 0xa0 shr        // (word >> 160) | word — nonzero iff dirty
+    clean jumpi          // jump iff dirty -> REVERT path below target?
+    ca_ok            // zero high bits: clean, continue
+    jump
+    clean:
+    0x00 dup1 revert
+    ca_ok:
+}
+
+// ---------------------------------------------------------------------------
+// Shared transfer bookkeeping.
+// Debits from, credits to, emits Transfer, returns true.
+// Reverts if to == 0 or balance(from) < amount.
+// Self-transfer nets zero: debit is sstored first, then credit reloads the
+// updated slot and adds amount back.
+// in:  [from, to, amount]
+// Never falls through: ends in return or revert.
+#define macro TRANSFER_CORE() = takes(3) returns(0) {
+    // --- revert if to == 0 ---
+    dup2                 // to | from to amount
+    tc_to_ok jumpi       // nonzero to -> ok
+    0x00 dup1 revert
+    tc_to_ok:
+
+    // --- load balance(from) ---
+    dup1                 // from | from to amount
+    BAL_SLOT()           // slot | from to amount
+    sload                // fromBal | from to amount
+
+    // --- revert if amount > fromBal ---
+    dup1                 // fromBal fromBal | from to amount
+    dup5                 // amount fromBal fromBal | from to amount
+    gt                   // (amount > fromBal) | fromBal from to amount
+    tc_bal_bad jumpi
+    tc_bal_ok
+    jump
+    tc_bal_bad:
+    0x00 dup1 revert
+    tc_bal_ok:
+
+    // --- debit: balances[from] = fromBal - amount ---
+    // stack: fromBal | from to amount
+    dup4                 // amount fromBal | from to amount
+    swap1                // fromBal amount | from to amount
+    sub                  // newFromBal = fromBal - amount | from to amount
+    dup2                 // from newFromBal | from to amount
+    BAL_SLOT()           // slot newFromBal | from to amount
+    sstore               // | from to amount
+
+    // --- credit: balances[to] += amount ---
+    dup2                 // to | from to amount
+    BAL_SLOT()           // slot | from to amount
+    dup1 sload           // toBal slot | from to amount
+    dup5                 // amount toBal slot | from to amount
+    add                  // newToBal slot | from to amount
+    swap1                // slot newToBal | from to amount
+    sstore               // | from to amount
+
+    // --- emit Transfer(from, to, amount) ---
+    dup3                 // amount | from to amount
+    0x00 mstore          // mem[0x00] = amount
+    // stack now top-first: [from, to, amount] (leftover amount below the
+    // topics is harmless: log3 pops exactly 5 items and return ends exec).
+    // log3 pops [memOff, size, t0, t1, t2]; final push order (deepest first):
+    // to, from, topic0, 0x20, 0x00. `to`/`from` already sit where t2/t1 go.
+    [TRANSFER_TOPIC]
+    0x20 0x00 log3       // | (empty)
+
+    // --- return true ---
+    0x01 0x00 mstore
+    0x20 0x00 return
+}
+
+// ---------------------------------------------------------------------------
+// Constructor. Args are appended to CREATION CODE (not calldata):
+// abi.encode(auction, vesting, seeder, seederCarveWad) = last 128 bytes.
+// Copy them to mem[0x80..0x100) so hashing scratch 0x00-0x3f stays free.
+// Carve LOCKED 222e18 (Wolf 2026-12-12): spec sec.3.1 does not mandate
+// baking, but the reference keeps the 4-arg constructor and enforces
+// equality, so Huff does the same — same arg encoding, SEEDER_CARVE baked
+// as a bytecode constant, empty revert iff carve != 222e18. Allocations are
+// then constant: auction 742e18 (AUCTION_INV) / vesting 107e18 / seeder
+// 222e18; the old carve>PUBLIC_ALLOC guard and PUBLIC_ALLOC-carve
+// subtraction are dead code and removed. Event order unchanged.
+// ---------------------------------------------------------------------------
+#define macro CONSTRUCTOR() = takes(0) returns(0) {
+    // revert if callvalue != 0
+    callvalue
+    c_bad jumpi          // nonzero value -> revert
+    c_ok
+    jump
+    c_bad:
+    0x00 dup1 revert
+    c_ok:
+
+    // codecopy last 0x80 bytes of creation code to mem[0x80..0x100)
+    0x80                 // size (deepest)
+    0x80                 // second operand for sub
+    codesize sub         // codeOffset = codesize - 0x80
+    0x80                 // memOffset (top)
+    codecopy             // pops [memOff, codeOff, size]
+
+    // --- validate: high bits of each address must be zero ---
+    // auction = mload(0x80)
+    0x80 mload dup1 0xa0 shr   // dirtybits auction
+    c_a_dirty jumpi
+    c_a_clean
+    jump
+    c_a_dirty:
+    0x00 dup1 revert
+    c_a_clean:
+    // revert if auction == 0 ; stack: auction
+    dup1
+    c_a_nonzero jumpi
+    0x00 dup1 revert
+    c_a_nonzero:
+    pop
+
+    // vesting = mload(0xa0)
+    0xa0 mload dup1 0xa0 shr
+    c_v_dirty jumpi
+    c_v_clean
+    jump
+    c_v_dirty:
+    0x00 dup1 revert
+    c_v_clean:
+    dup1
+    c_v_nonzero jumpi
+    0x00 dup1 revert
+    c_v_nonzero:
+    pop
+
+    // seeder = mload(0xc0)
+    0xc0 mload dup1 0xa0 shr
+    c_s_dirty jumpi
+    c_s_clean
+    jump
+    c_s_dirty:
+    0x00 dup1 revert
+    c_s_clean:
+    dup1
+    c_s_nonzero jumpi
+    0x00 dup1 revert
+    c_s_nonzero:
+    pop
+
+    // --- revert if carve != SEEDER_CARVE (222e18, locked) ---
+    0xe0 mload           // carve
+    [SEEDER_CARVE] eq    // carve == 222e18
+    c_carve_ok jumpi
+    0x00 dup1 revert
+    c_carve_ok:
+
+    // --- balances[auction] = AUCTION_INV (constant: carve is locked) ---
+    [AUCTION_INV]        // inv (value)
+    0x80 mload           // auction | inv
+    BAL_SLOT()           // slot | inv
+    sstore               // key top, value second
+
+    // --- balances[vesting] = FOUNDER_ALLOC (overwrite) ---
+    [FOUNDER_ALLOC]      // value
+    0xa0 mload           // vesting | value
+    BAL_SLOT()           // slot | value
+    sstore
+
+    // --- balances[seeder] = carve (overwrite) ---
+    0xe0 mload           // carve (value)
+    0xc0 mload           // seeder | carve
+    BAL_SLOT()           // slot | carve
+    sstore
+
+    // --- slot 0 = TOTAL_SUPPLY ---
+    [TOTAL_SUPPLY] 0x00 sstore
+
+    // --- emit Transfer(0, auction, inv) ---
+    [AUCTION_INV]        // inv
+    0x00 mstore          // mem[0x00] = inv
+    0x80 mload           // auction (topic2)
+    0x00                 // topic1 = address(0)
+    [TRANSFER_TOPIC]     // topic0
+    0x20 0x00 log3
+
+    // --- emit Transfer(0, vesting, FOUNDER_ALLOC) ---
+    [FOUNDER_ALLOC] 0x00 mstore
+    0xa0 mload
+    0x00
+    [TRANSFER_TOPIC]
+    0x20 0x00 log3
+
+    // --- emit Transfer(0, seeder, carve) ---
+    0xe0 mload 0x00 mstore
+    0xc0 mload
+    0x00
+    [TRANSFER_TOPIC]
+    0x20 0x00 log3
+}
+
+// ---------------------------------------------------------------------------
+#define macro MAIN() = takes(0) returns(0) {
+    // revert if callvalue != 0
+    callvalue
+    m_bad_value jumpi
+    m_value_ok
+    jump
+    m_bad_value:
+    0x00 dup1 revert
+    m_value_ok:
+
+    // revert if calldatasize < 4
+    0x04 calldatasize lt
+    m_short jumpi
+    m_len_ok
+    jump
+    m_short:
+    0x00 dup1 revert
+    m_len_ok:
+
+    0x00 calldataload 0xe0 shr       // selector
+
+    dup1 0x06fdde03 eq fn_name jumpi
+    dup1 0x95d89b41 eq fn_symbol jumpi
+    dup1 0x313ce567 eq fn_decimals jumpi
+    dup1 0x18160ddd eq fn_supply jumpi
+    dup1 0x70a08231 eq fn_balanceof jumpi
+    dup1 0xdd62ed3e eq fn_allowance jumpi
+    dup1 0xa9059cbb eq fn_transfer jumpi
+    dup1 0x095ea7b3 eq fn_approve jumpi
+    dup1 0x23b872dd eq fn_transferfrom jumpi
+
+    // unknown selector
+    0x00 dup1 revert
+// Function bodies. Each ends in return or revert; none fall through.
+// Selector word is on the stack top at entry in the dispatcher; each body
+// consumes it first.
+// ---------------------------------------------------------------------------
+
+fn_name:
+    pop
+    0x20 0x00 mstore     // mem[0x00] = 0x20 (offset)
+    0x0d 0x20 mstore     // mem[0x20] = 13 (length)
+    0x4d6f64656c4e6574205365617400000000000000000000000000000000000000
+    0x40 mstore          // mem[0x40] = "ModelNet Seat" left-aligned
+    0x60 0x00 return
+
+fn_symbol:
+    pop
+    0x20 0x00 mstore
+    0x04 0x20 mstore
+    0x4d4e535400000000000000000000000000000000000000000000000000000000
+    0x40 mstore
+    0x60 0x00 return
+
+fn_decimals:
+    pop
+    0x12 0x00 mstore
+    0x20 0x00 return
+
+fn_supply:
+    pop
+    0x00 sload 0x00 mstore
+    0x20 0x00 return
+
+fn_balanceof:
+    pop
+    0x24 calldatasize lt bo_short jumpi
+    0x04 calldataload
+    CHECK_ADDR()
+    BAL_SLOT()
+    sload 0x00 mstore
+    0x20 0x00 return
+    bo_short:
+    0x00 dup1 revert
+
+fn_allowance:
+    pop
+    0x44 calldatasize lt al_short jumpi
+    0x04 calldataload CHECK_ADDR()   // owner
+    0x24 calldataload CHECK_ADDR()   // spender | owner
+    swap1                            // owner spender  (owner top)
+    ALLOW_SLOT()
+    sload 0x00 mstore
+    0x20 0x00 return
+    al_short:
+    0x00 dup1 revert
+
+fn_approve:
+    pop
+    0x44 calldatasize eq ap_len_ok jumpi
+    0x00 dup1 revert
+    ap_len_ok:
+    0x04 calldataload CHECK_ADDR()   // spender
+    // revert if spender == 0
+    dup1
+    ap_nonzero jumpi
+    0x00 dup1 revert
+    ap_nonzero:
+    // stack: spender. ALLOW_SLOT wants [owner, spender] with owner on top:
+    caller                           // caller spender
+    ALLOW_SLOT()                     // slot
+    0x24 calldataload                // amount slot
+    swap1                            // slot amount  (key top, value second)
+    sstore
+    // emit Approval(caller, spender, amount)
+    0x24 calldataload 0x00 mstore    // mem[0x00] = amount
+    0x04 calldataload                // spender (topic2)
+    caller                           // caller (topic1)
+    [APPROVAL_TOPIC]                 // topic0
+    0x20 0x00 log3
+    0x01 0x00 mstore
+    0x20 0x00 return
+
+fn_transfer:
+    pop
+    0x44 calldatasize eq tr_len_ok jumpi
+    0x00 dup1 revert
+    tr_len_ok:
+    0x24 calldataload                // amount
+    0x04 calldataload CHECK_ADDR()   // to | amount
+    caller                           // from | to amount
+    TRANSFER_CORE()
+
+fn_transferfrom:
+    pop
+    0x64 calldatasize eq tf_len_ok jumpi
+    0x00 dup1 revert
+    tf_len_ok:
+    0x04 calldataload CHECK_ADDR()   // from
+    0x24 calldataload CHECK_ADDR()   // to | from
+    0x44 calldataload                // amount | to from
+    // arrange top-first [from, to, amount]:
+    swap2                            // before: [amount, to, from] -> [from, to, amount]
+    // stash params in memory (TRANSFER_CORE uses only 0x00-0x3f scratch):
+    dup1 0x80 mstore                 // mem[0x80] = from
+    dup2 0xa0 mstore                 // mem[0xa0] = to
+    dup3 0xc0 mstore                 // mem[0xc0] = amount
+    // --- allowance handling ---
+    // compute allowance slot for (owner=from, spender=caller); ALLOW_SLOT
+    // in: [owner, spender] owner on top. from is already on top:
+    caller swap1                     // [from, caller] | to amount
+    ALLOW_SLOT()                     // consumes [from, caller] -> slot | to amount
+    // drop leftover to/amount; params live in memory now:
+    swap2                            // amount to slot
+    pop pop                          // slot
+    dup1 0xe0 mstore                 // stash slot at mem[0xe0]; slot
+    sload                            // allowed
+    // if allowed == MAX_UINT: skip decrement + Approval
+    dup1 [MAX_UINT] eq               // isInf allowed
+    tf_infinite jumpi
+    // finite: revert if amount > allowed. dup1 keeps `allowed` for the sub:
+    dup1                             // allowed allowed
+    0xc0 mload                       // amount allowed allowed
+    gt                               // (amount > allowed) | allowed
+    tf_low jumpi
+    tf_enough
+    jump
+    tf_low:
+    0x00 dup1 revert
+    tf_enough:
+    // newAllowed = allowed - amount ; stack: allowed
+    0xc0 mload                       // amount allowed
+    swap1                            // allowed amount
+    sub                              // newAllowed (a=allowed, b=amount)
+    // store allowance
+    0xe0 mload                       // slot | newAllowed
+    sstore                           // key top, value second -> empty
+    // emit Approval(from, caller, newAllowed) FIRST
+    0xe0 mload sload                 // newAllowed
+    0x00 mstore                      // mem[0x00] = newAllowed -> empty
+    // topics deepest-first: caller(t2), from(t1), topic0, 0x20, 0x00
+    caller                           // caller (topic2)
+    0x80 mload                       // from (topic1) | caller
+    [APPROVAL_TOPIC]                 // topic0
+    0x20 0x00 log3
+    tf_transfer
+    jump
+    tf_infinite:
+    pop                              // drop allowed -> empty
+    tf_transfer:
+    // reload params; calldata order re-arranged to top-first [from, to, amount]
+    0x80 mload                       // from
+    0xa0 mload                       // to | from
+    0xc0 mload                       // amount | to from
+    swap2                            // [from, to, amount] top-first
+    TRANSFER_CORE()
+
+// ---------------------------------------------------------------------------
+// Dispatcher
+// ---------------------------------------------------------------------------
+}
