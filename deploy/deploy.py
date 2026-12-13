@@ -138,7 +138,7 @@ def word_uint(n):
     return n.to_bytes(32, "big")
 
 
-def ctor_args(name, addr, ext):
+def ctor_args(name, addr, ext, launch_ts=LAUNCH_TS):
     """ABI-encoded ctor args (all static types: address/uint64/uint256/
     uint64[4] — plain 32-byte words, matching abi.encode in the
     differential tests and the Solidity reference constructors)."""
@@ -152,7 +152,7 @@ def ctor_args(name, addr, ext):
                          word_addr(addr["FounderVesting"]),
                          word_addr(addr["BountyReserve"]),
                          word_addr(addr["LiquiditySeeder"]),
-                         word_uint(LAUNCH_TS)])
+                         word_uint(launch_ts)])
     if name == "SponsorshipVault":  # (feeRouter, escrowCapWei)
         return b"".join([word_addr(addr["FeeRouter"]), word_uint(ESCROW_CAP)])
     if name == "FeeRouter":      # (founder, reserve, staking, mdinu, bounds[4])
@@ -164,7 +164,7 @@ def ctor_args(name, addr, ext):
     if name == "FounderVesting":  # (beneficiary, token, start, duration)
         return b"".join([word_addr(ext["multisig"]),
                          word_addr(addr["SeatToken"]),
-                         word_uint(LAUNCH_TS), word_uint(VESTING_SECONDS)])
+                         word_uint(launch_ts), word_uint(VESTING_SECONDS)])
     if name == "LiquiditySeeder":  # (token, auction, factory, router, weth, feeRouter)
         # feeRouter arg added SR-10 (2026-12-13): sweepExhaustedEth sink.
         # Predicted sibling address, nonce map unchanged.
@@ -244,6 +244,12 @@ def main():
     ap.add_argument("--factory", default=UNISWAP_FACTORY)
     ap.add_argument("--router", default=UNISWAP_ROUTER)
     ap.add_argument("--weth", default=WETH)
+    ap.add_argument("--launch-ts", type=int, default=None,
+                    help="REHEARSAL ONLY: override launch timestamp (auction/"
+                         "vesting start). Refused unless chain is anvil/"
+                         "sepolia (mainnet already refused); a past ts puts "
+                         "VRGDA at floor price for cheap seeder-trigger "
+                         "rehearsal. Never for a real deploy.")
     ap.add_argument("--anvil-default-key", action="store_true",
                     help="use anvil account 0 key (chain 31337 only)")
     args = ap.parse_args()
@@ -251,6 +257,14 @@ def main():
     if not os.path.exists(CAST):
         die(f"cast not found at {CAST}")
     guard_constants()
+    launch_ts = LAUNCH_TS
+    if args.launch_ts is not None:
+        if not (0 < args.launch_ts < DECAY_BOUNDS[0]):
+            die("--launch-ts out of sane range (0, first decay bound)")
+        launch_ts = args.launch_ts
+        print(f"!! REHEARSAL launch-ts override: {launch_ts} "
+              f"(canonical {LAUNCH_TS}) — NOT a canonical deploy !!",
+              file=sys.stderr)
 
     ext = {
         "multisig": check_addr("multisig", args.multisig),
@@ -318,7 +332,7 @@ def main():
         if code is None:
             missing.append(name)
             continue
-        init[name] = code + ctor_args(name, addr, ext)
+        init[name] = code + ctor_args(name, addr, ext, launch_ts)
 
     print(f"deployer {deployer}  start nonce {start_nonce}"
           + (f"  chain {chain_id} ({ALLOWED_CHAINS[chain_id]})" if chain_id else "  (plan)"))

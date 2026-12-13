@@ -19,7 +19,7 @@ Expected last line: `PASS: N contracts reproduce byte-identical …`.
 Any `FAIL` line names the contract, field, expected vs actual — treat
 the deployment as unverified until it is explained. Requirements:
 python3 (stdlib only), curl + tar for the compiler fetch. No foundry,
-no node, no pip installs. Build itself takes ~1s for 6 contracts; the
+no node, no pip installs. Build itself takes ~1s for 7 contracts; the
 compiler download dominates.
 
 ## What's here
@@ -43,7 +43,7 @@ manifest hash also appears in `huff/README.md`, fresh
 `hnc <src> -b -e cancun` byte-identical to recorded creation code, and
 recorded runtime template is the exact suffix of the creation code.
 
-The suffix check exists because 5 of 6 contracts return
+The suffix check exists because 6 of 7 contracts return
 `MAIN ++ immutable-trailer` from their constructor, so `hnc -r` refuses
 them by design (runtime is deployment-determined). Deployed code =
 runtime template ++ trailer, where the trailer is exactly the
@@ -52,12 +52,12 @@ via `hnc -r`. On-chain check after deploy: `cast code <address>`
 against template ++ your ctor-arg trailer.
 
 A `.huff` file in `huff/` with no manifest entry (or vice versa) is a
-hard FAIL — a newly landed contract cannot slip in unrecorded. Pending
-contracts (SeatStaking, LiquiditySeeder) are listed in the manifest
+hard FAIL — a newly landed contract cannot slip in unrecorded. The one pending
+contract (LiquiditySeeder, Solidity by design) is listed in the manifest
 and printed as notes, never silently skipped, never given invented
 hashes.
 
-## When a contract lands (e.g. SeatStaking)
+## When a contract changes
 
 1. Land `huff/<Name>.huff` + `.creation.bin` + `.runtime.bin` + hashes
    in `huff/README.md` (existing lane convention).

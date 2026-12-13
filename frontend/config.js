@@ -121,8 +121,11 @@ window.MODELNET_CONFIG = {
 
   // ---- leaderboard ----
   // PRE-LAUNCH: rows below are the initial WANTED board — no real ETH is
-  // escrowed yet (bounty 0.000 pre-launch). Set seedExamples:false to hide.
-  seedExamples: true,
+  // escrowed yet (bounty 0.000 pre-launch), shown only pre-launch under
+  // the PRE-LAUNCH banner. seedExamples:false (launch-ready default,
+  // 2026-12-13): once LIVE, seed rows never render under the LIVE banner;
+  // the board shows an honest empty state until real vaults are indexed.
+  seedExamples: false,
   // Names/statuses/sizes mirror lanes/POSTERS.md (verified 2026-12-11,
   // evidence in lanes/evidence/). "Delisted" names a specific repo/event;
   // base models still officially available are never called banned.

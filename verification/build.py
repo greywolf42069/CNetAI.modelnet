@@ -92,8 +92,13 @@ def update_manifest():
               f"not something this script guesses.", file=sys.stderr)
         return 2
     for c in man["contracts"]:
+        # preserve reviewed trailer metadata: entry_hashes() replaces the
+        # runtime dict wholesale and would zero it (bug found 2026-12-13
+        # regenerating for SeatStaking — gate then wrongly demanded hnc -r).
+        trailer = c.pop("trailer_bytes",
+                        c.get("runtime", {}).get("trailer_bytes", 0))
         c.update(entry_hashes(c["name"]))
-        c["runtime"]["trailer_bytes"] = c.pop("trailer_bytes", c["runtime"].get("trailer_bytes", 0))
+        c["runtime"]["trailer_bytes"] = trailer
         c["runtime"]["deployed_bytes"] = c["runtime"]["bytes"] + c["runtime"]["trailer_bytes"]
     man["pending"] = [p for p in man.get("pending", []) if p["name"] not in known]
     json.dump(man, open(MANIFEST, "w"), indent=2)

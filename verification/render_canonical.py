@@ -85,13 +85,13 @@ def main():
     for i, name in enumerate(man["nonce_order"]):
         nonce = str(args.start_nonce + i) if args.deployer else f"start+{i}"
         addr = f"`{addresses[name]}`" if name in addresses else PLACEHOLDER
-        status = "landed, reproducible" if name in by_deploy else "PENDING — not yet landed"
+        status = "landed, reproducible" if name in by_deploy else "Solidity — creation/runtime hashes join at freeze (forge artifact)"
         rows.append(f"| {nonce} | {name} | {addr} | {status} |")
 
     sections = []
     for i, name in enumerate(man["nonce_order"]):
         if name in pending:
-            sections.append(f"### {name} (nonce start+{i}) — PENDING\n\n"
+            sections.append(f"### {name} (nonce start+{i}) — Solidity, hashes at freeze\n\n"
                             f"{pending[name]['note']}\n")
             continue
         c = by_deploy[name]

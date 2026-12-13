@@ -77,3 +77,14 @@ runs produced identical tarball sha256 (deterministic tar).
 - On-chain comparison (`cast code` vs template+trailer) untested until
   Sepolia rehearsal deploys exist.
 - Per-platform compiler pins (point 1) unresolved.
+
+## Re-run 2026-12-13 (7/7)
+
+Fresh-clone stranger rehearsal found the manifest stale after
+SeatStaking landed + BountyReserve hardening (gate would FAIL on
+public HEAD), and `--update-manifest` itself zeroed trailer_bytes
+(dict overwrite — fixed in build.py, trailers preserved). Manifest
+regenerated for 7 contracts; gate re-run locally:
+`PASS: 7 contracts reproduce byte-identical under hnc 1.7.1
+(rev: 2fe1d0c9), -e cancun` in ~1.2s. LiquiditySeeder remains the
+only PENDING note (Solidity, by design).
