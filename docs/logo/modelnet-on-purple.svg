@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 256" width="800" height="256">
+<rect width="800" height="256" fill="#2a0850"/>
+<path d="M32,54 Q75.5,42.5 119,39 L119,107 Q72.5,112.0 26,125 Z" fill="#8a2be2"/>
+<path d="M129,40 Q179.5,50.0 230,68 L234,125 Q181.5,113.0 129,109 Z" fill="#d633ff"/>
+<path d="M26,135 Q72.5,122.5 119,118 L119,183 Q75.5,190.5 32,206 Z" fill="#4b0082"/>
+<path d="M129,119 Q181.5,123.0 234,135 L230,192 Q179.5,184.5 129,185 Z" fill="#b388ff"/>
+<circle cx="124" cy="113" r="28" fill="#f3e8ff"/>
+<circle cx="124" cy="113" r="25" fill="#0a0018"/>
+<path d="M124,99 L133,113 L124,127 L115,113 Z" fill="#b388ff"/>
+<path d="M124,99 L133,113 L124,113 Z" fill="#e9d5ff"/><text x="262" y="126" font-size="94" letter-spacing="-3" font-family="'Arial Black',Arial,'Liberation Sans',sans-serif" font-weight="900" font-style="italic"><tspan fill="#ffffff">Model</tspan><tspan fill="#d633ff">Net</tspan></text>
+<rect x="268" y="146" width="330" height="5" fill="#b388ff"/>
+<text x="268" y="190" font-size="36" letter-spacing="22" font-family="Arial,'Liberation Sans',sans-serif" font-weight="700" fill="#b388ff">STATE</text>
+</svg>
