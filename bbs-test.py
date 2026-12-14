@@ -94,6 +94,59 @@ with sync_playwright() as pw:
     pg.screenshot(path=os.path.join(HERE,'shot-bbs-signedin.png'))
     pg.close()
 
+
+    # ---- round 2 adversarial ----
+    pg=b.new_page(viewport={'width':375,'height':700},has_touch=True,is_mobile=True)
+    errs=[]; pg.on('pageerror',lambda e:errs.append(str(e)))
+    pg.add_init_script(SIGNER_JS)
+    pg.goto(URL); pg.wait_for_timeout(600)
+    # crafted hostile localStorage: XSS img, fake envelope, oversized body
+    pg.evaluate("""()=>{
+      const evil={ann:[{no:900001,name:'<img src=x onerror=window.__xss=1>',subj:'<script>window.__xss=2</'+'script>',
+        body:'<svg onload=window.__xss=3>\\n>greentext <b>bold</b>\\n>>1071',
+        img:'x" onerror="window.__xss=4',ts:Date.now(),local:true,replies:[],
+        signed:true,envelope:{address:'0x7e5f4552091a69125d5dfcb7b8c2659029395bdf',
+          msg:'fake',sig:'0x'+'11'.repeat(65),bodyHash:'0x00'}}],
+        _nextNo:900002};
+      localStorage.setItem('modelnet-bbs-local-v1',JSON.stringify(evil));
+      localStorage.setItem('modelnet-bbs-session-v1',JSON.stringify(
+        {address:'0x7e5f4552091a69125d5dfcb7b8c2659029395bdf',msg:'forged',sig:'0x'+'22'.repeat(65),
+         exp:Date.now()+999999,chainId:1}));
+    }""")
+    pg.reload(); pg.wait_for_timeout(600)
+    pg.click('#icon-bbs'); pg.wait_for_timeout(2800)
+    check('xss not executed', pg.evaluate("window.__xss===undefined"))
+    txt=pg.inner_text('#bbs-body')
+    check('xss rendered as text', '<svg' in txt or 'greentext' in txt)
+    check('fake envelope stripped', 'SIGNED' not in txt)
+    check('forged session rejected', pg.is_visible('[data-bbs-act="signin"]'))
+    # compose XSS + long post
+    pg.click('[data-bbs-act="new"]'); pg.wait_for_timeout(300)
+    pg.fill('#bbs-f-name','"><svg onload=window.__xss=9>')
+    pg.fill('#bbs-f-subj','xss test')
+    pg.fill('#bbs-f-body','<img src=x onerror=window.__xss=10>\n>'+'A'*5000)
+    pg.click('[data-bbs-act="submit"]'); pg.wait_for_timeout(600)
+    check('compose xss inert', pg.evaluate("window.__xss===undefined"))
+    body_len=pg.evaluate("""()=>{const d=JSON.parse(localStorage.getItem('modelnet-bbs-local-v1'));
+      const t=(d.ann||[]).find(x=>x.subj==='xss test'); return t?t.body.length:-1;}""")
+    check('long post capped 4000', 0 < body_len <= 4000, str(body_len))
+    # quota: fill localStorage then post
+    pg.evaluate("""()=>{let i=0;for(const n of [100000,10000,1000,100,10]){try{while(true)localStorage.setItem('fill'+(i++),'x'.repeat(n));}catch(e){}}}""")
+    pg.click('[data-bbs-act="new"]'); pg.wait_for_timeout(300)
+    pg.fill('#bbs-f-subj','quota'); pg.fill('#bbs-f-body','should not save')
+    pg.click('[data-bbs-act="submit"]'); pg.wait_for_timeout(600)
+    check('quota dlg shown', 'storage is full' in pg.inner_text('#win-dialog').lower())
+    pg.click('#dlg-btns button'); pg.wait_for_timeout(200)
+    pg.evaluate("Object.keys(localStorage).filter(k=>k.startsWith('fill')).forEach(k=>localStorage.removeItem(k))")
+    # wallet rejection path
+    pg.evaluate("""()=>{window.ethereum.request=(a)=>Promise.reject(Object.assign(new Error('rejected'),{code:4001}));}""")
+    pg.click('[data-bbs-act="signin"]'); pg.wait_for_timeout(600)
+    check('wallet rejection dlg', 'rejected' in pg.inner_text('#win-dialog').lower())
+    pg.click('#dlg-btns button'); pg.wait_for_timeout(200)
+    check('adversarial no pageerrors', not errs, ';'.join(errs[:2]))
+    check('adversarial no h-overflow', not pg.evaluate("document.documentElement.scrollWidth>window.innerWidth+1"))
+    pg.screenshot(path=os.path.join(HERE,'shot-bbs-adversarial.png'))
+    pg.close()
     b.close()
 
 print(f"{sum(res)}/{len(res)}")

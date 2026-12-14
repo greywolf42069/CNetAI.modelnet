@@ -9504,8 +9504,55 @@ window.MODELNET_FILES = {
 
   /* ---------- local posts ---------- */
   var LS = "modelnet-bbs-local-v1";
-  function loadLocal() { try { return JSON.parse(localStorage.getItem(LS) || "{}"); } catch (e) { return {}; } }
-  function saveLocal(d) { try { localStorage.setItem(LS, JSON.stringify(d)); } catch (e) {} }
+  function cleanPost(p, depth) {
+    if (!p || typeof p !== "object") return null;
+    var img = typeof p.img === "string" &&
+      (/^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/.test(p.img) ||
+       /^[\w./-]+\.(png|jpg|jpeg|gif|webp)$/.test(p.img)) && p.img.length < 900000
+      ? p.img : null;
+    var env = null;
+    if (p.envelope && typeof p.envelope === "object" &&
+        typeof p.envelope.msg === "string" && p.envelope.msg.length < 2000 &&
+        /^0x[0-9a-fA-F]{40}$/.test(p.envelope.address || "") &&
+        /^0x[0-9a-fA-F]{130}$/.test(p.envelope.sig || "")) {
+      // envelope only counts if signature verifies AND body hash matches
+      var bh = "0x" + bytesToHex(keccak256(Array.from(
+        new TextEncoder().encode(String(p.body || "").slice(0, 4000)))));
+      if (p.envelope.bodyHash === bh &&
+          recoverAddress(p.envelope.msg, p.envelope.sig) === p.envelope.address.toLowerCase())
+        env = p.envelope;
+    }
+    return { no: Math.floor(Math.abs(+p.no)) || 900000,
+      name: String(p.name || "Anonymous").slice(0, 40),
+      subj: String(p.subj || "").slice(0, 80),
+      body: String(p.body || "").slice(0, 4000),
+      img: img, ts: Math.min(+p.ts || Date.now(), Date.now() + 864e5),
+      local: true, shadow: !!p.shadow,
+      seatBal: typeof p.seatBal === "string" ? p.seatBal.slice(0, 20) : null,
+      signed: !!env, envelope: env,
+      replies: depth > 0 ? [] : (Array.isArray(p.replies) ? p.replies.slice(0, 500)
+        .map(function (r) { return cleanPost(r, 1); }).filter(Boolean) : []) };
+  }
+  function loadLocal() {
+    try {
+      var d = JSON.parse(localStorage.getItem(LS) || "{}");
+      if (!d || typeof d !== "object" || Array.isArray(d)) return {};
+      BOARDS.forEach(function (b) {
+        if (Array.isArray(d[b[0]]))
+          d[b[0]] = d[b[0]].slice(0, 200).map(function (t) { return cleanPost(t, 0); }).filter(Boolean);
+        else delete d[b[0]];
+      });
+      if (Array.isArray(d._reports)) d._reports = d._reports.slice(-200);
+      else delete d._reports;
+      if (!d._suppressed || typeof d._suppressed !== "object") delete d._suppressed;
+      d._nextNo = Math.max(900000, Math.floor(+d._nextNo) || 900000);
+      return d;
+    } catch (e) { return {}; }
+  }
+  function saveLocal(d) {
+    try { localStorage.setItem(LS, JSON.stringify(d)); return true; }
+    catch (e) { return false; }
+  }
   var local = loadLocal(); // {board: [threads]} + local._reports, local._nextNo
   local._nextNo = local._nextNo || 900000;
 
@@ -9579,6 +9626,8 @@ window.MODELNET_FILES = {
       if (!ses || !ses.address || !ses.msg || !ses.sig) return null;
       if (ses.exp && Date.now() > ses.exp) { localStorage.removeItem(SES_LS); return null; }
       if (ses.chainId !== (CFG.chainId || 1)) return null;
+      if (!/\nNonce: [0-9a-f]{16,}/.test(ses.msg)) return null;
+      if (ses.msg.indexOf("Chain ID: " + (CFG.chainId || 1)) === -1) return null;
       // re-verify signature every load: stored session is never trusted blind
       if (recoverAddress(ses.msg, ses.sig) !== ses.address.toLowerCase()) {
         localStorage.removeItem(SES_LS); return null; }
@@ -9659,6 +9708,15 @@ window.MODELNET_FILES = {
     saveSession(null); state.seat = null; state.signPost = false; render();
   }
   state.session = loadSession();
+  if (window.ethereum && window.ethereum.on) {
+    window.ethereum.on("accountsChanged", function (accs) {
+      if (state.session && (!accs || !accs[0] ||
+          accs[0].toLowerCase() !== state.session.address)) signOut();
+    });
+    window.ethereum.on("chainChanged", function (cidHex) {
+      if (state.session && parseInt(cidHex, 16) !== (CFG.chainId || 1)) signOut();
+    });
+  }
 
   /* ---------- dial-up sequence ---------- */
   function dial() {
@@ -9843,6 +9901,7 @@ window.MODELNET_FILES = {
     else if (act === "report") {
       local._reports = local._reports || [];
       local._reports.push({ board: state.board, no: no, ts: Date.now() });
+      local._reports = local._reports.slice(-200);
       saveLocal(local);
       API.dlg("Report", "Post No." + no + " reported.\n\nStage 0: report saved on this device. Stage 1: reports go to board moderators — moderation is board-level, never protocol-level. The protocol cannot delete speech; a board can choose what it displays.");
     }
@@ -9886,7 +9945,10 @@ window.MODELNET_FILES = {
         (local[state.board] = local[state.board] || []).push(post);
         state.threadNo = post.no; state.view = "thread";
       }
-      saveLocal(local);
+      if (!saveLocal(local)) {
+        API.dlg("BBS", "Local storage is full — post not saved. Delete old local posts or use a smaller image. Nothing was transmitted (Stage 0).");
+        return;
+      }
       state.compose = false; state.replyTo = null;
       render();
     };
@@ -9921,9 +9983,23 @@ window.MODELNET_FILES = {
     var fileEl = $("bbs-f-img");
     var file = fileEl && fileEl.files && fileEl.files[0];
     if (file) {
-      if (file.size > 1500000) { API.dlg("BBS", "Image too large for local storage (1.5MB max in Stage 0)."); return; }
+      if (!/^image\/(png|jpeg|gif|webp)$/.test(file.type)) {
+        API.dlg("BBS", "That file type is not an image the board accepts (png/jpeg/gif/webp)."); return; }
+      if (file.size > 12000000) { API.dlg("BBS", "Image over 12MB — too large even to shrink locally."); return; }
       var rd = new FileReader();
-      rd.onload = function () { doSignThen(rd.result); };
+      rd.onload = function () {
+        var im = new Image();
+        im.onload = function () {
+          var scale = Math.min(1, 1024 / Math.max(im.width, im.height));
+          var cv = document.createElement("canvas");
+          cv.width = Math.max(1, Math.round(im.width * scale));
+          cv.height = Math.max(1, Math.round(im.height * scale));
+          cv.getContext("2d").drawImage(im, 0, 0, cv.width, cv.height);
+          doSignThen(cv.toDataURL("image/jpeg", 0.82));
+        };
+        im.onerror = function () { API.dlg("BBS", "Could not read that image."); };
+        im.src = rd.result;
+      };
       rd.readAsDataURL(file);
     } else doSignThen(null);
   }
