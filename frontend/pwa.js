@@ -7,7 +7,7 @@
     auction: "win-auction", wanted: "win-leaderboard", cellar: "win-game",
     disk: "win-explorer", manifesto: "win-manifesto", treasury: "win-treasury",
     addresses: "win-addresses", constitution: "win-constitution",
-    shard: "win-shard", trash: "win-trash"
+    shard: "win-shard", trash: "win-trash", bbs: "win-bbs"
   };
   function $(id) { return document.getElementById(id); }
   function openWin(id) {
