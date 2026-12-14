@@ -9300,6 +9300,85 @@ window.MODELNET_FILES = {
     return d.toLocaleDateString(undefined, { month: "2-digit", day: "2-digit", year: "2-digit" }) +
       " " + d.toLocaleTimeString(undefined, { hour12: false, hour: "2-digit", minute: "2-digit" }); }
 
+  /* ---------- crypto: keccak256 + secp256k1 ecrecover (zero-dep) ---------- */
+  var KECCAK_RC = [0x0000000000000001n,0x0000000000008082n,0x800000000000808an,0x8000000080008000n,0x000000000000808bn,0x0000000080000001n,0x8000000080008081n,0x8000000000008009n,0x000000000000008an,0x0000000000000088n,0x0000000080008009n,0x000000008000000an,0x000000008000808bn,0x800000000000008bn,0x8000000000008089n,0x8000000000008003n,0x8000000000008002n,0x8000000000000080n,0x000000000000800an,0x800000008000000an,0x8000000080008081n,0x8000000000008080n,0x0000000080000001n,0x8000000080008008n];
+  var KECCAK_R = [0,1,62,28,27,36,44,6,55,20,3,10,43,25,39,41,45,15,21,8,18,2,61,56,14];
+  var M64 = (1n << 64n) - 1n;
+  function rotl64(x, n) { n = BigInt(n); return n === 0n ? x : ((x << n) | (x >> (64n - n))) & M64; }
+  function keccak256(bytes) {
+    var rate = 136, st = new Array(25).fill(0n), i, x, y;
+    var padded = Array.from(bytes); padded.push(0x01);
+    while (padded.length % rate !== rate - 1) padded.push(0);
+    padded.push(0x80);
+    for (var off = 0; off < padded.length; off += rate) {
+      for (i = 0; i < rate; i++) st[(i / 8) | 0] ^= BigInt(padded[off + i]) << BigInt(8 * (i % 8));
+      for (var round = 0; round < 24; round++) {
+        var C = [], D = [];
+        for (x = 0; x < 5; x++) C[x] = st[x] ^ st[x + 5] ^ st[x + 10] ^ st[x + 15] ^ st[x + 20];
+        for (x = 0; x < 5; x++) D[x] = C[(x + 4) % 5] ^ rotl64(C[(x + 1) % 5], 1);
+        for (x = 0; x < 5; x++) for (y = 0; y < 5; y++) st[x + 5 * y] ^= D[x];
+        var B = new Array(25);
+        for (x = 0; x < 5; x++) for (y = 0; y < 5; y++)
+          B[y + 5 * ((2 * x + 3 * y) % 5)] = rotl64(st[x + 5 * y], KECCAK_R[x + 5 * y]);
+        for (x = 0; x < 5; x++) for (y = 0; y < 5; y++)
+          st[x + 5 * y] = B[x + 5 * y] ^ (~B[((x + 1) % 5) + 5 * y] & B[((x + 2) % 5) + 5 * y]) & M64;
+        st[0] ^= KECCAK_RC[round];
+      }
+    }
+    var out = [];
+    for (i = 0; i < 32; i++) out.push(Number((st[(i / 8) | 0] >> BigInt(8 * (i % 8))) & 0xffn));
+    return out;
+  }
+  var SECP_P = 0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2fn;
+  var SECP_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+  var SECP_G = [0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798n,
+                0x483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8n];
+  function modInv(a, m) { a = ((a % m) + m) % m; var e = m - 2n, r = 1n;
+    while (e) { if (e & 1n) r = r * a % m; a = a * a % m; e >>= 1n; } return r; }
+  function ecAdd(P, Q) { if (!P) return Q; if (!Q) return P;
+    var lam;
+    if (P[0] === Q[0]) { if ((P[1] + Q[1]) % SECP_P === 0n) return null;
+      lam = 3n * P[0] * P[0] % SECP_P * modInv(2n * P[1], SECP_P) % SECP_P; }
+    else lam = (Q[1] - P[1]) * modInv(Q[0] - P[0], SECP_P) % SECP_P;
+    var x = ((lam * lam - P[0] - Q[0]) % SECP_P + SECP_P) % SECP_P;
+    var y = ((lam * (P[0] - x) - P[1]) % SECP_P + SECP_P) % SECP_P;
+    return [x, y]; }
+  function ecMul(k, P) { var R = null; k = ((k % SECP_N) + SECP_N) % SECP_N;
+    while (k) { if (k & 1n) R = ecAdd(R, P); P = ecAdd(P, P); k >>= 1n; } return R; }
+  function bytesToHex(b) { return b.map(function (x) { return x.toString(16).padStart(2, "0"); }).join(""); }
+  function hexToBytes(h) { h = h.replace(/^0x/, ""); var o = [];
+    for (var i = 0; i < h.length; i += 2) o.push(parseInt(h.substr(i, 2), 16)); return o; }
+  function personalHash(msg) {
+    var mb = Array.from(new TextEncoder().encode(msg));
+    var pre = Array.from(new TextEncoder().encode("\x19Ethereum Signed Message:\n" + mb.length));
+    return keccak256(pre.concat(mb)); }
+  /* Recover signer address from personal_sign signature. Rejects malleable
+     high-s, bad v, out-of-range r/s. Returns lowercase 0x address or null. */
+  function recoverAddress(msg, sig) {
+    try {
+      var sb = hexToBytes(sig); if (sb.length !== 65) return null;
+      var r = BigInt("0x" + bytesToHex(sb.slice(0, 32)));
+      var s = BigInt("0x" + bytesToHex(sb.slice(32, 64)));
+      var v = sb[64]; if (v < 27) v += 27;
+      if (v !== 27 && v !== 28) return null;
+      if (r <= 0n || r >= SECP_N || s <= 0n || s > SECP_N / 2n) return null;
+      var x = r, alpha = (x * x % SECP_P * x + 7n) % SECP_P;
+      var beta = 1n, e = (SECP_P + 1n) / 4n, base = alpha;
+      while (e) { if (e & 1n) beta = beta * base % SECP_P; base = base * base % SECP_P; e >>= 1n; }
+      if (beta * beta % SECP_P !== alpha) return null;
+      var y = (beta & 1n) === BigInt(v - 27) ? beta : SECP_P - beta;
+      var R = [x, y];
+      var z = BigInt("0x" + bytesToHex(personalHash(msg)));
+      var rInv = modInv(r, SECP_N);
+      var Q = ecMul(rInv, ecAdd(ecMul(s, R), ecMul(SECP_N - (z % SECP_N), SECP_G)));
+      if (!Q) return null;
+      var pub = hexToBytes(Q[0].toString(16).padStart(64, "0") + Q[1].toString(16).padStart(64, "0"));
+      return "0x" + bytesToHex(keccak256(pub).slice(12));
+    } catch (err) { return null; }
+  }
+  window.ModelNetBBS = { recoverAddress: recoverAddress,
+    keccak256Hex: function (s) { return bytesToHex(keccak256(Array.from(new TextEncoder().encode(s)))); } };
+
   /* ---------- styles ---------- */
   var css = document.createElement("style");
   css.textContent = [
@@ -9348,6 +9427,29 @@ window.MODELNET_FILES = {
     "#win-bbs.ansi .bbs-meta{color:#b388ff}#win-bbs.ansi .bbs-meta .name{color:#7CFC9a}",
     "#win-bbs.ansi .bbs-meta .subj{color:#ff8aff}",
     "#win-bbs.ansi .bbs-bar,#win-bbs.ansi .bbs-form,#win-bbs.ansi .bbs-gov{background:#160033;color:#e9d5ff}",
+    ".bbs-head .bbs-boardname{font-size:15px;font-weight:bold;color:#ffd54f;letter-spacing:1px;margin-top:2px}",
+    ".bbs-thread{box-shadow:2px 2px 0 #c5a8ec}",
+    ".bbs-post{overflow-wrap:anywhere}",
+    ".bbs-green{color:#3d7a1e}",
+    ".bbs-quote{color:#7b1fa2}",
+    ".bbs-empty{text-align:center;padding:28px 12px;color:#5e35b1;font-size:13px}",
+    ".bbs-empty .big{font-size:28px;display:block;margin-bottom:6px}",
+    ".bbs-form{box-shadow:2px 2px 0 #b39ddb}",
+    ".bbs-form input:focus,.bbs-form textarea:focus{outline:2px solid #7b1fa2;outline-offset:-1px}",
+    ".bbs-form .row{display:flex;gap:8px;flex-wrap:wrap}.bbs-form .row>div{flex:1;min-width:140px}",
+    ".bbs-count{font-size:10px;color:#5e35b1;text-align:right}",
+    ".bbs-cat:hover{border-color:#7b1fa2;background:#e9defc}",
+    ".bbs-cat .meta{color:#5e35b1}.bbs-cat .prev{color:#333;overflow:hidden}",
+    ".bbs-imgwrap{float:left;margin:2px 10px 4px 0;text-align:center}",
+    ".bbs-imgwrap .cap{font-size:10px;color:#5e35b1;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
+    ".bbs-imgwrap.big{float:none}.bbs-imgwrap.big .cap{max-width:100%}",
+    ".bbs-session{font-size:11px;background:#2a0850;color:#e9d5ff;border:1px solid #b388ff;padding:2px 6px}",
+    ".bbs-bar button{min-height:26px}",
+    "#bbs-tray{cursor:pointer;padding:2px 6px;font-size:12px;border:1px inset #999;background:#c0c0c0;margin-right:4px}",
+    "#win-bbs.ansi .bbs-green{color:#7CFC9a}#win-bbs.ansi .bbs-stage{background:#332600;color:#ffd54f}",
+    "#win-bbs.ansi .bbs-head{background:#160033}#win-bbs.ansi .bbs-boards{background:#160033}",
+    "#win-bbs.ansi .bbs-boards button{color:#e9d5ff}#win-bbs.ansi .bbs-boards button.on{background:#7b1fa2}",
+    "@media(max-width:700px){.bbs-head h2{font-size:16px}.bbs-bar{gap:4px}.bbs-bar .win95-btn{padding:4px 6px;font-size:11px}.bbs-form .row{flex-direction:column}.bbs-bar>b{display:none}.bbs-bar .sp{display:none}}",
     "@media(max-width:700px){.bbs-main{max-height:58vh}.bbs-img{max-width:120px;max-height:120px}.bbs-reply{margin-left:8px}}"
   ].join("\n");
   document.head.appendChild(css);
@@ -9463,10 +9565,100 @@ window.MODELNET_FILES = {
 
   /* ---------- state ---------- */
   var state = { board: "ann", view: "index", threadNo: null, connected: false,
-    compose: false, replyTo: null, seat: null, signPost: false };
+    compose: false, replyTo: null, seat: null, signPost: false, session: null };
   // seat: null=unknown, {addr,bal} after check; pre-launch graceful
 
   function boardName(k) { for (var i = 0; i < BOARDS.length; i++) if (BOARDS[i][0] === k) return BOARDS[i]; return BOARDS[0]; }
+
+  /* ---------- wallet sign-in (SIWE-style, no backend) ---------- */
+  var SES_LS = "modelnet-bbs-session-v1";
+  function shortAddr(a) { return a ? a.slice(0, 6) + "…" + a.slice(-4) : ""; }
+  function loadSession() {
+    try {
+      var ses = JSON.parse(localStorage.getItem(SES_LS) || "null");
+      if (!ses || !ses.address || !ses.msg || !ses.sig) return null;
+      if (ses.exp && Date.now() > ses.exp) { localStorage.removeItem(SES_LS); return null; }
+      if (ses.chainId !== (CFG.chainId || 1)) return null;
+      // re-verify signature every load: stored session is never trusted blind
+      if (recoverAddress(ses.msg, ses.sig) !== ses.address.toLowerCase()) {
+        localStorage.removeItem(SES_LS); return null; }
+      return ses;
+    } catch (e) { return null; }
+  }
+  function saveSession(ses) {
+    try { ses ? localStorage.setItem(SES_LS, JSON.stringify(ses))
+              : localStorage.removeItem(SES_LS); } catch (e) {}
+    state.session = ses; updateTray();
+  }
+  function updateTray() {
+    var tray = $("bbs-tray");
+    if (!tray) {
+      tray = document.createElement("span"); tray.id = "bbs-tray";
+      tray.title = "BBS sign-in";
+      tray.addEventListener("click", function () { openBBS(); });
+      var right = $("taskbar-right"), clock = $("taskbar-clock");
+      if (right) right.insertBefore(tray, clock || null);
+    }
+    tray.textContent = state.session ? "🟣 " + shortAddr(state.session.address) : "💬 anon";
+    tray.title = state.session
+      ? "BBS signed in as " + state.session.address + " — click to open BBS"
+      : "BBS: anonymous — click to open and sign in with wallet";
+  }
+  function siweMessage(addr, nonce, issued, exp) {
+    return location.host + " wants you to sign in with your Ethereum account:\n" + addr +
+      "\n\nSign in to the ModelNet State BBS. This signature proves wallet ownership only — " +
+      "it moves no funds, grants no approval, and creates no account." +
+      "\n\nURI: " + location.origin + location.pathname +
+      "\nVersion: 1\nChain ID: " + (CFG.chainId || 1) +
+      "\nNonce: " + nonce + "\nIssued At: " + issued + "\nExpiration Time: " + exp;
+  }
+  function signIn() {
+    if (!window.ethereum) {
+      API.dlg("Sign in", "No wallet detected. The board works anonymously — sign-in only proves an address for your seat badge and signed posts.");
+      return;
+    }
+    var addr;
+    window.ethereum.request({ method: "eth_requestAccounts" }).then(function (accs) {
+      addr = accs && accs[0]; if (!addr) throw new Error("no account");
+      return window.ethereum.request({ method: "eth_chainId" });
+    }).then(function (cidHex) {
+      var cid = parseInt(cidHex, 16), want = CFG.chainId || 1;
+      if (cid !== want) {
+        return window.ethereum.request({ method: "wallet_switchEthereumChain",
+          params: [{ chainId: "0x" + want.toString(16) }] }).then(function () { return true; },
+          function () { throw new Error("wrong-chain"); });
+      }
+      return true;
+    }).then(function () {
+      var nonce = Array.from(crypto.getRandomValues(new Uint8Array(12)))
+        .map(function (b) { return b.toString(16).padStart(2, "0"); }).join("");
+      var now = new Date(), exp = new Date(now.getTime() + 7 * 864e5);
+      var msg = siweMessage(addr, nonce, now.toISOString(), exp.toISOString());
+      var hex = "0x" + Array.from(new TextEncoder().encode(msg))
+        .map(function (b) { return b.toString(16).padStart(2, "0"); }).join("");
+      return window.ethereum.request({ method: "personal_sign", params: [hex, addr] })
+        .then(function (sig) { return { msg: msg, sig: sig, exp: exp.getTime() }; });
+    }).then(function (r) {
+      if (recoverAddress(r.msg, r.sig) !== addr.toLowerCase()) {
+        API.dlg("Sign in", "Signature did not verify against the connected account. Nothing was stored.");
+        return;
+      }
+      saveSession({ address: addr.toLowerCase(), msg: r.msg, sig: r.sig,
+        exp: r.exp, chainId: CFG.chainId || 1 });
+      state.signPost = true;
+      checkSeat(true);
+      render();
+    }).catch(function (err) {
+      API.dlg("Sign in", err && err.message === "wrong-chain"
+        ? "Wrong network — sign-in needs " + (CFG.chainName || "Ethereum Mainnet") +
+          " (chain " + (CFG.chainId || 1) + "). Switch in your wallet and try again. Nothing was signed."
+        : "Sign-in rejected or failed. Nothing was signed or stored; anonymous posting still works.");
+    });
+  }
+  function signOut() {
+    saveSession(null); state.seat = null; state.signPost = false; render();
+  }
+  state.session = loadSession();
 
   /* ---------- dial-up sequence ---------- */
   function dial() {
@@ -9478,9 +9670,9 @@ window.MODELNET_FILES = {
     body.innerHTML = '<div class="bbs-dial" id="bbs-dial"></div>';
     var el = $("bbs-dial"), i = 0;
     (function next() {
-      if (i < lines.length) { el.textContent += lines[i++] + "\n"; setTimeout(next, i < 3 ? 420 : 200); return; }
+      if (i < lines.length) { el.textContent += lines[i++] + "\n"; setTimeout(next, i < 3 ? 300 : 130); return; }
       el.innerHTML += '<span class="warn">STAGE 0: seeded boards, local posts only. Relay comes with Stage 1.</span>\n<span class="ok">Welcome, citizen.</span>';
-      setTimeout(function () { state.connected = true; render(); }, 650);
+      setTimeout(function () { state.connected = true; render(); }, 450);
     })();
   }
 
@@ -9490,14 +9682,14 @@ window.MODELNET_FILES = {
     if (p.badge) h += '<span class="bbs-badge">' + esc(p.badge) + "</span>";
     if (p.local) h += '<span class="bbs-badge bbs-local">LOCAL</span>';
     if (p.seatBal) h += '<span class="bbs-badge">SEAT ' + esc(p.seatBal) + " MNST</span>";
-    if (p.signed) h += '<span class="bbs-badge">SIGNED</span>';
+    if (p.signed) h += '<span class="bbs-badge" title="' + esc(p.envelope ? p.envelope.address : "") + '">SIGNED ' + esc(p.envelope ? shortAddr(p.envelope.address) : "") + "</span>";
     return h;
   }
   function postHtml(p, isOp) {
     var img = p.img ? '<img class="bbs-img" src="' + esc(p.img) + '" alt="" data-bbs-img>' : "";
     var txt = esc(p.body).replace(/\n/g, "<br>")
-      .replace(/&gt;&gt;(\d+)/g, '<a href="#" data-bbs-quote="$1">&gt;&gt;$1</a>')
-      .replace(/(^|<br>)&gt;([^<]*)/g, '$1<span style="color:#789922">&gt;$2</span>');
+      .replace(/&gt;&gt;(\d+)/g, '<a href="#" class="bbs-quote" data-bbs-quote="$1">&gt;&gt;$1</a>')
+      .replace(/(^|<br>)&gt;([^<]*)/g, '$1<span class="bbs-green">&gt;$2</span>');
     return img + '<div class="bbs-meta">' +
       (p.subj ? '<span class="subj">' + esc(p.subj) + "</span> " : "") +
       '<span class="name">' + esc(p.name) + "</span>" + badgeHtml(p) + " " + fmtTime(p.ts) +
@@ -9526,9 +9718,10 @@ window.MODELNET_FILES = {
       '<label>Name (blank = Anonymous)</label><input type="text" id="bbs-f-name" maxlength="40" placeholder="Anonymous">' +
       (isReply ? "" : '<label>Subject</label><input type="text" id="bbs-f-subj" maxlength="80">') +
       '<label>Comment</label><textarea id="bbs-f-body" rows="4" maxlength="4000"></textarea>' +
+      '<div class="bbs-count"><span id="bbs-f-count">0</span>/4000</div>' +
       '<label>Image (optional, stays on your device in Stage 0)</label><input type="file" id="bbs-f-img" accept="image/*">' +
       '<label style="font-weight:normal"><input type="checkbox" id="bbs-f-sign"' + (state.signPost ? " checked" : "") +
-      "> Sign message to post (wallet signature = your identity; design preview — Stage 0 stores locally)</label>" +
+      "> Sign this post" + (state.session ? " as " + esc(shortAddr(state.session.address)) : " with wallet") + " (signature travels with the post envelope; Stage 1 relay verifies it)</label>" +
       '<div style="margin-top:6px"><button class="win95-btn win95-btn-primary" data-bbs-act="submit">Post</button> ' +
       '<button class="win95-btn" data-bbs-act="cancel-compose">Cancel</button> ' +
       '<span class="hint">Saved to this device only, labeled LOCAL. Nothing is transmitted.</span></div></div>';
@@ -9536,7 +9729,8 @@ window.MODELNET_FILES = {
   function render() {
     var b = boardName(state.board);
     var h = '<div class="bbs-head"><h2>ModelNet State BBS</h2>' +
-      '<div class="bbs-sub">the nation\'s bulletin board — anonymous by default, citizens by stake</div></div>';
+      '<div class="bbs-sub">the nation\'s bulletin board — anonymous by default, citizens by stake</div>' +
+      '<div class="bbs-boardname">' + b[1] + ' — ' + esc(b[2]) + '</div></div>';
     h += '<div class="bbs-boards">' + BOARDS.map(function (x) {
       return '<button data-bbs-board="' + x[0] + '"' + (x[0] === state.board ? ' class="on"' : "") + ">" + x[1] + "</button>";
     }).join("") + "</div>";
@@ -9544,7 +9738,12 @@ window.MODELNET_FILES = {
       '<button class="win95-btn" data-bbs-act="new">New Thread</button>' +
       '<button class="win95-btn" data-bbs-act="catalog">' + (state.view === "catalog" ? "Index" : "Catalog") + "</button>" +
       '<button class="win95-btn" data-bbs-act="ansi">ANSI</button>' +
-      '<button class="win95-btn" data-bbs-act="seat">' + (state.seat ? "Seat ✓" : "Seat Badge") + "</button></div>";
+      '<button class="win95-btn" data-bbs-act="seat">' + (state.seat ? "Seat ✓" : "Seat Badge") + "</button>" +
+      (state.session
+        ? '<span class="bbs-session" title="' + esc(state.session.address) + '">🟣 ' + esc(shortAddr(state.session.address)) + '</span>' +
+          '<button class="win95-btn" data-bbs-act="signout">Sign Out</button>'
+        : '<button class="win95-btn win95-btn-primary" data-bbs-act="signin">Sign in with wallet</button>') +
+      "</div>";
     h += '<div class="bbs-stage">STAGE 0 — seeded boards + local compose. No live relay yet; ' +
       "signed Gossipsub posting is Stage 1 (design public). Your posts never leave this device.</div>";
     h += '<div class="bbs-main">' + govBox() + composeHtml();
@@ -9554,8 +9753,8 @@ window.MODELNET_FILES = {
         return '<div class="bbs-cat" data-bbs-open="' + t.no + '">' +
           (t.img ? '<img src="' + esc(t.img) + '" alt="">' : '<img src="pwa/icon-192.png" alt="">') +
           '<div class="t">' + esc(t.subj || "(no subject)") + "</div>" +
-          "<div>R: " + t.replies.length + " · No." + t.no + "</div>" +
-          "<div>" + esc(t.body.slice(0, 80)) + "</div></div>";
+          "<div class=\"meta\">R: " + t.replies.length + " · No." + t.no + "</div>" +
+          "<div class=\"prev\">" + esc(t.body.slice(0, 80)) + "</div></div>";
       }).join("") + "</div>";
     } else if (state.view === "thread") {
       var t = list.filter(function (x) { return x.no === state.threadNo; })[0];
@@ -9574,7 +9773,7 @@ window.MODELNET_FILES = {
             return '<div class="bbs-reply">' + postHtml(r, false) + actionsHtml(r, false) + "</div>";
           }).join("") + "</div>";
       }).join("");
-      if (!list.length) h += '<div class="bbs-thread">No threads yet. Found one.</div>';
+      if (!list.length) h += '<div class="bbs-empty"><span class="big">🟣</span>No threads on ' + b[1] + ' yet.<br>Found one, citizen.</div>';
     }
     h += "</div>";
     body.innerHTML = h;
@@ -9583,19 +9782,20 @@ window.MODELNET_FILES = {
   }
 
   /* ---------- seat badge (wallet balance read, graceful pre-launch) ---------- */
-  function checkSeat() {
+  function checkSeat(quiet) {
     var mnst = CFG.contracts && CFG.contracts.MNST;
     var zero = !mnst || /^0x0+$/.test(mnst);
     if (!window.ethereum) {
-      API.dlg("Seat Badge", "No wallet detected. Posting stays anonymous — citizenship badge needs a wallet holding MNST. The board works fine without one.");
+      if (!quiet) API.dlg("Seat Badge", "No wallet detected. Posting stays anonymous — citizenship badge needs a wallet holding MNST. The board works fine without one.");
       return;
     }
-    window.ethereum.request({ method: "eth_requestAccounts" }).then(function (accs) {
+    (state.session ? Promise.resolve([state.session.address])
+      : window.ethereum.request({ method: "eth_requestAccounts" })).then(function (accs) {
       var addr = accs && accs[0];
       if (!addr) throw new Error("no account");
       if (zero || !CFG.launched) {
         state.seat = { addr: addr, bal: "0 (pre-launch)" };
-        API.dlg("Seat Badge", "Wallet connected: " + addr.slice(0, 6) + "…" + addr.slice(-4) +
+        if (!quiet) API.dlg("Seat Badge", "Wallet connected: " + addr.slice(0, 6) + "…" + addr.slice(-4) +
           "\n\nPre-launch: no MNST contract exists yet, so no seat balance to read. Badge activates at founding (Dec 25) from the canonical MNST address in config.js. Anything trading before then is fake.");
         render(); return;
       }
@@ -9634,6 +9834,8 @@ window.MODELNET_FILES = {
     else if (act === "catalog") { state.view = state.view === "catalog" ? "index" : "catalog"; render(); }
     else if (act === "ansi") { win.classList.toggle("ansi"); }
     else if (act === "seat") checkSeat();
+    else if (act === "signin") signIn();
+    else if (act === "signout") signOut();
     else if (act === "open") { state.threadNo = no; state.view = "thread"; openCompose(no, ""); }
     else if (act === "quote") openCompose(state.view === "thread" ? state.threadNo : no, ">>" + no + "\n");
     else if (act === "back") { state.view = "index"; state.compose = false; render(); }
@@ -9662,11 +9864,11 @@ window.MODELNET_FILES = {
     var subj = subjEl ? subjEl.value.trim() : "";
     var sign = $("bbs-f-sign") && $("bbs-f-sign").checked;
     if (!text) { API.dlg("BBS", "Comment required. Even citizens must say something."); return; }
-    var finish = function (imgData, signed) {
+    var finish = function (imgData, envelope) {
       var post = { no: local._nextNo++, name: name, subj: subj, body: text,
         img: imgData || null, ts: Date.now(), replies: [], local: true,
         seatBal: state.seat && !/pre-launch/.test(state.seat.bal) ? state.seat.bal : null,
-        signed: !!signed };
+        signed: !!envelope, envelope: envelope || null };
       if (state.replyTo != null) {
         // reply: attach to local copy of thread (seed threads get a local shadow)
         var list = local[state.board] = local[state.board] || [];
@@ -9689,18 +9891,32 @@ window.MODELNET_FILES = {
       render();
     };
     var doSignThen = function (imgData) {
-      if (!sign) return finish(imgData, false);
+      if (!sign) return finish(imgData, null);
       if (!window.ethereum) {
-        API.dlg("Sign to post", "No wallet detected — posting unsigned, locally. Stage 1 identity is a wallet signature over the post hash; no account, no password.");
-        return finish(imgData, false);
+        API.dlg("Sign to post", "No wallet detected — posting unsigned, locally. Stage 1 identity is a wallet signature over the post envelope; no account, no password.");
+        return finish(imgData, null);
       }
-      window.ethereum.request({ method: "eth_requestAccounts" }).then(function (accs) {
-        var msg = "ModelNet BBS post\nboard: /" + state.board + "/\n" + text;
+      var addrP = state.session ? Promise.resolve(state.session.address)
+        : window.ethereum.request({ method: "eth_requestAccounts" }).then(function (a) { return a[0]; });
+      addrP.then(function (addr) {
+        var nonce = Array.from(crypto.getRandomValues(new Uint8Array(8)))
+          .map(function (b) { return b.toString(16).padStart(2, "0"); }).join("");
+        var bodyHash = "0x" + bytesToHex(keccak256(Array.from(new TextEncoder().encode(text))));
+        var msg = "ModelNet BBS post\nBoard: /" + state.board + "/\nThread: " +
+          (state.replyTo != null ? state.replyTo : "new") + "\nSubject: " + subj +
+          "\nBody-Hash: " + bodyHash + "\nNonce: " + nonce +
+          "\nIssued At: " + new Date().toISOString();
         var hex = "0x" + Array.from(new TextEncoder().encode(msg))
           .map(function (b) { return b.toString(16).padStart(2, "0"); }).join("");
-        return window.ethereum.request({ method: "personal_sign", params: [hex, accs[0]] });
-      }).then(function () { finish(imgData, true); })
-        .catch(function () { API.dlg("Sign to post", "Signature rejected — nothing posted."); });
+        return window.ethereum.request({ method: "personal_sign", params: [hex, addr] })
+          .then(function (sig) {
+            if (recoverAddress(msg, sig) !== addr.toLowerCase())
+              throw new Error("verify-failed");
+            return { address: addr.toLowerCase(), msg: msg, sig: sig,
+              board: state.board, bodyHash: bodyHash, nonce: nonce };
+          });
+      }).then(function (env) { finish(imgData, env); })
+        .catch(function () { API.dlg("Sign to post", "Signature rejected or did not verify — nothing posted."); });
     };
     var fileEl = $("bbs-f-img");
     var file = fileEl && fileEl.files && fileEl.files[0];
@@ -9737,6 +9953,10 @@ window.MODELNET_FILES = {
     if (!state.connected) dial(); else render();
   }
   API.openBBS = openBBS;
+  updateTray();
+  body.addEventListener('input', function (e) {
+    if (e.target.id === 'bbs-f-body') { var c = $('bbs-f-count');
+      if (c) c.textContent = e.target.value.length; } });
   // if opened generically (deep link / start menu), still run dial-up once
   setInterval(function () {
     if (!win.hidden && !state.connected && !body.innerHTML) dial();
