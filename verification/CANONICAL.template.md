@@ -7,9 +7,11 @@
      trading under the ModelNet name before the addresses below hold code
      is fake. -->
 
-**Nothing is deployed yet.** Stage 0 launch: 2026-12-25. This file is the
-single source of truth for what will be deployed, where, and how to check
-it yourself.
+**PRE-DEPLOY COMMITMENT — nothing is deployed yet.** Genesis (auction
+opens): {{GENESIS}} (2026-12-25 18:00 UTC / 12:00 CST). Deploy is before
+genesis; buys are gated by the auction startTime constant on-chain, not by
+any frontend. This file is the single source of truth for what will be
+deployed, where, and how to check it yourself.
 
 ## Verification doctrine — read this first
 
@@ -47,6 +49,14 @@ or `verification/render_canonical.py`.
 - Start nonce: `{{START_NONCE}}`
 - Founder multisig (FeeRouter founder + vesting beneficiary): `{{MULTISIG}}`
 - MDINU treasury accumulator: `{{MDINU_TREASURY}}`
+- Genesis / auction startTime: `{{GENESIS}}` (2026-12-25 18:00 UTC / 12:00 CST)
+- Founder fee decay bounds (Dec-25 18:00 UTC anniversaries
+  2028/2031/2036/2051, 40/25/15/10/5%): `1861380000, 1955988000,
+  2113840800, 2587140000`
+- Plan hash: `{{PLAN_HASH}}` (deploy/deploy.py --plan; binds deployer,
+  nonce map, ext addresses, constants, init-code hashes)
+- Frontend config SHA-256: `{{CONFIG_HASH}}` (filled at flip; verify the
+  config you loaded hashes to this before sending any transaction)
 
 {{NONCE_TABLE}}
 
@@ -90,3 +100,9 @@ Expected: `PASS: N contracts reproduce byte-identical`. Any FAIL line
 means the published source does not produce the published bytecode —
 treat the deployment as unverified and say so publicly. Rehearsal
 evidence: `verification/REHEARSAL.md`.
+
+## Approval doctrine
+
+Buy/sponsor: no approval, ever. Staking: exactly one approval, exact
+amount, to the staking contract listed above. We never ask for a message
+signature, permit, or unlimited approval. We never DM first.

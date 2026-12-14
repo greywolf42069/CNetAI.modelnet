@@ -1,0 +1,56 @@
+{
+  "schema": "modelnet-leaderboard/1",
+  "generatedAtUtc": "2026-12-14T01:10:10Z",
+  "chainId": 11155111,
+  "sponsorVaults": [
+    "0x1111111111111111111111111111111111111111"
+  ],
+  "fromBlock": 0,
+  "toBlock": 105,
+  "preLaunch": false,
+  "rows": [
+    {
+      "model": "ipfs://model-a-v2",
+      "sizeGb": 0,
+      "escrowEth": 3.395,
+      "sponsors": 2,
+      "status": "ESCROWED",
+      "artifactId": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "escrowWei": "3395000000000000000",
+      "feesWei": "105000000000000000",
+      "feesEth": 0.105,
+      "sponsorsEver": 2,
+      "manifestURI": "ipfs://model-a-v2",
+      "deposits": 3,
+      "withdrawals": 0,
+      "firstBlock": 100,
+      "lastBlock": 103
+    },
+    {
+      "model": "WizardLM-2 8x22B",
+      "sizeGb": 0,
+      "escrowEth": 0.00485,
+      "sponsors": 1,
+      "status": "ESCROWED",
+      "artifactId": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "escrowWei": "4850000000000000",
+      "feesWei": "150000000000000",
+      "feesEth": 0.00015,
+      "sponsorsEver": 1,
+      "manifestURI": "WizardLM-2 8x22B",
+      "deposits": 1,
+      "withdrawals": 0,
+      "firstBlock": 105,
+      "lastBlock": 105
+    }
+  ],
+  "source": "fixture:logs.fixture.json",
+  "eventsIndexed": 6,
+  "totals": {
+    "artifacts": 2,
+    "escrowWei": "3399850000000000000",
+    "escrowEth": 3.39985,
+    "feesWei": "105150000000000000",
+    "sponsors": 3
+  }
+}

@@ -60,7 +60,8 @@
       .filter(function (s) { return s; });
     if (!parts.length) return;
     setTimeout(function () {
-      osConfirm("Shared to ModelNet State", parts.join("\n"), "Open 1071 Disk",
+      osConfirm("Shared to ModelNet State",
+        "Untrusted shared text:\n" + parts.join("\n"), "Open 1071 Disk",
         function () { openWin("win-explorer"); });
     }, 450);
   }
@@ -119,24 +120,31 @@
     if (location.protocol !== "https:" &&
         !/^(localhost|127\.0\.0\.1)$/.test(location.hostname)) return;
     navigator.serviceWorker.register("./sw.js").then(function (reg) {
+      function updateReady(worker) {
+        // F6: a waiting update blocks TRANSACTIONS (app.js preflight /
+        // doSend read this flag), never browsing. Deferring with
+        // "Later" keeps the block until restart — shell and config
+        // generations must not mix mid-send.
+        window.MODELNET_UPDATE_WAITING = true;
+        try {
+          window.dispatchEvent(new CustomEvent("modelnet:update-waiting"));
+        } catch (e) { /* flag above is the contract */ }
+        osConfirm("ModelNet95 Update",
+          "A new version of the state terminal is ready. Restart to apply? " +
+          "Browsing still works, but transactions are paused until you restart.",
+          "Restart", function () {
+            worker.postMessage({ type: "SKIP_WAITING" });
+          });
+      }
       function watch(worker) {
         if (!worker) return;
         worker.addEventListener("statechange", function () {
-          if (worker.state === "installed" && navigator.serviceWorker.controller) {
-            osConfirm("ModelNet95 Update",
-              "A new version of the state terminal is ready. Restart to apply?",
-              "Restart", function () {
-                worker.postMessage({ type: "SKIP_WAITING" });
-              });
-          }
+          if (worker.state === "installed" && navigator.serviceWorker.controller)
+            updateReady(worker);
         });
       }
-      if (reg.waiting && navigator.serviceWorker.controller) {
-        var w = reg.waiting;
-        osConfirm("ModelNet95 Update",
-          "A new version of the state terminal is ready. Restart to apply?",
-          "Restart", function () { w.postMessage({ type: "SKIP_WAITING" }); });
-      }
+      if (reg.waiting && navigator.serviceWorker.controller)
+        updateReady(reg.waiting);
       reg.addEventListener("updatefound", function () { watch(reg.installing); });
       setInterval(function () { reg.update().catch(function () {}); }, 60 * 60 * 1000);
     }).catch(function () { /* SW is enhancement, never a boot dependency */ });

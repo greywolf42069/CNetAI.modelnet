@@ -49,6 +49,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--deployer"); ap.add_argument("--start-nonce", type=int)
     ap.add_argument("--multisig"); ap.add_argument("--mdinu-treasury")
+    ap.add_argument("--mdinu-same-as-multisig", action="store_true",
+                    help="explicit opt-in: mdinu treasury IS the multisig")
+    ap.add_argument("--plan-hash", help="from deploy/deploy.py --plan")
+    ap.add_argument("--config-hash", help="frontend config sha256 (at flip)")
     ap.add_argument("--out", help="default: stdout")
     args = ap.parse_args()
     if bool(args.deployer) != (args.start_nonce is not None):
@@ -71,6 +75,9 @@ def main():
     init_hash = {}
     if addresses and args.multisig:
         dep = load_deploy()
+        if not args.mdinu_treasury and not args.mdinu_same_as_multisig:
+            ap.error("--mdinu-treasury required with --multisig, or pass "
+                     "--mdinu-same-as-multisig explicitly (no silent default)")
         ext = {"multisig": args.multisig.lower(),
                "mdinu_treasury": (args.mdinu_treasury or args.multisig).lower(),
                "factory": dep.UNISWAP_FACTORY.lower(),
@@ -128,7 +135,12 @@ def main():
                        str(args.start_nonce) if args.start_nonce is not None else PLACEHOLDER)
               .replace("{{MULTISIG}}", args.multisig or PLACEHOLDER)
               .replace("{{MDINU_TREASURY}}",
-                       args.mdinu_treasury or (args.multisig or PLACEHOLDER))
+                       args.mdinu_treasury or
+                       (args.multisig if args.mdinu_same_as_multisig
+                        else PLACEHOLDER))
+              .replace("{{GENESIS}}", "1798221600")
+              .replace("{{PLAN_HASH}}", args.plan_hash or PLACEHOLDER)
+              .replace("{{CONFIG_HASH}}", args.config_hash or "TBD-AT-FLIP")
               .replace("{{ASSET_URL}}", comp["asset_url"])
               .replace("{{ASSET_SHA256}}", comp["asset_sha256"])
               .replace("{{BINARY_SHA256}}", comp["binary_sha256_linux_x86_64"])

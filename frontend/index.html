@@ -4,6 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#2a0850">
+<meta name="referrer" content="no-referrer">
+<!-- No meta CSP: the single-file bundle needs inline script/style
+     (unsafe-inline guts most of the value) and a strict script-src
+     breaks the Chromium test harness + some wallet-browser injectors.
+     Residual accepted (F7): no third-party resources are loaded, all
+     dynamic strings go through textContent/escapeHtml, and mirrors
+     that can set headers should send a strict CSP there. -->
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -109,7 +116,7 @@ subject to mandatory identity-gating?
 
 ModelNet is the answer under construction.</pre>
       <div class="countdown-panel">
-        <div class="countdown-label" id="countdown-label">T-MINUS TO GENESIS — DEC 25 2026 00:00 UTC</div>
+        <div class="countdown-label" id="countdown-label">T-MINUS TO GENESIS — DEC 25 2026 12:00 CST (18:00 UTC)</div>
         <div class="countdown-clock" id="countdown">--d --:--:--</div>
         <div class="countdown-sub">Contract freeze: Dec 23 2026 00:00 UTC (<span id="freeze-countdown">--</span>)</div>
       </div>
@@ -130,7 +137,7 @@ ModelNet is the answer under construction.</pre>
         <div class="row"><span>Multiplier (linear, floor 0.1x / cap 10x):</span><span id="auc-mult">—</span></div>
         <div class="row"><span>Target price:</span><span id="auc-target">—</span></div>
         <div class="row"><span>Schedule pace:</span><span id="auc-schedule">—</span></div>
-        <div class="row"><span>Seats sold / supply:</span><span id="auc-sold">—</span></div>
+        <div class="row"><span>Seats sold / auction inventory:</span><span id="auc-sold">—</span></div>
         <div class="row"><span>Seats remaining:</span><span id="auc-remaining">—</span></div>
       </div>
       <div class="panel">
@@ -149,8 +156,9 @@ ModelNet is the answer under construction.</pre>
         <div class="row" style="margin-top:6px">
           <button class="win95-btn win95-btn-primary" id="auc-buy-btn">Buy Seats</button>
         </div>
-        <div class="hint" id="auc-buy-note">Auction contract is not deployed. This button will never ask for
-          token approvals. Anything selling seats before Dec 25 2026 is fake.</div>
+        <div class="hint" id="auc-buy-note">Auction contract is not deployed. Buy/sponsor: no approval, ever.
+          Staking: exactly one exact-amount approval. Never a message signature, permit, or unlimited
+          approval. Anything selling seats before genesis (Dec 25 2026 12:00 CST) is fake.</div>
       </div>
       <div class="panel">
         <div class="panel-title">PROCEEDS SPLIT (immutable constants)</div>
@@ -176,6 +184,7 @@ ModelNet is the answer under construction.</pre>
         <thead><tr><th>#</th><th>Model artifact</th><th>Size (GB)</th><th>Bounty ETH</th><th>Sponsors</th><th>Status</th></tr></thead>
         <tbody></tbody>
       </table>
+      <div class="hint" id="lb-board-meta"></div>
       <div class="panel">
         <div class="panel-title" id="sp-title">SPONSOR AN ARTIFACT (pre-launch — nothing is live yet)</div>
         <div class="row">
@@ -185,12 +194,12 @@ ModelNet is the answer under construction.</pre>
           <button class="win95-btn" id="sp-withdraw-btn">Withdraw</button>
         </div>
         <div class="row">
-          <input class="win-input" id="sp-uri" placeholder="manifest URI (optional, e.g. ipfs://…)" size="34">
+          <input class="win-input" id="sp-uri" placeholder="manifest URI (optional, https:// or ipfs://, max 256 chars)" size="34">
         </div>
         <div class="hint">Sponsorship terms (immutable): <b>111-day lock</b>, <b>3% fee</b> at deposit,
           <b>0.005 ETH minimum</b>.
           The deposit is a replication bounty and a vote — the deposit is the marketing.
-          Sponsoring never requests a token approval. Topping up re-locks the whole position for 111 days.</div>
+          Sponsoring never requests a token approval, message signature, or permit. Topping up re-locks the whole position for 111 days.</div>
       </div>
     </div>
     <div class="statusbar"><span>Most-wanted bounty board</span><span class="status-right" id="lb-status">EXAMPLE DATA</span></div>
@@ -268,9 +277,10 @@ ModelNet is the answer under construction.</pre>
         <thead><tr><th>Contract</th><th>Address</th></tr></thead>
         <tbody></tbody>
       </table>
+      <div class="hint" id="config-version-line"></div>
       <div class="panel">
         <div class="panel-title">OFFICIAL CHANNELS</div>
-        <div class="row"><span>X (Twitter):</span> <a id="social-x-link2" href="#" target="_blank" rel="noopener">@modelnetstate</a> — secured</div>
+        <div class="row"><span>X (Twitter):</span> <a id="social-x-link2" href="https://x.com/modelnetstate" target="_blank" rel="noopener">@modelnetstate</a> — secured</div>
         <div class="row"><span>Telegram:</span> <b>coming later</b> — no official Telegram exists yet. Any current group is fake.</div>
         <div class="row"><span>Instagram:</span> <b>none</b> — ModelNet has no Instagram.</div>
       </div>
@@ -280,7 +290,7 @@ ModelNet is the answer under construction.</pre>
           <li>Compare the <code>config.js</code> served by this page against the canonical repo
             (see footer link). Commit hash and file hash are the ground truth.</li>
           <li>Check the announcement on the official handle
-            (<a id="social-x-link" href="#" target="_blank" rel="noopener">@modelnetstate</a>)
+            (<a id="social-x-link" href="https://x.com/modelnetstate" target="_blank" rel="noopener">@modelnetstate</a>)
             at genesis. It is the only authoritative announcement channel.</li>
           <li>Read the deployed contract bytecode on a block explorer before interacting.
             Contracts are immutable and ownerless — verification is your only defense.</li>
@@ -499,7 +509,7 @@ $MDINU. Purple is their light — we follow it.</pre>
       <button class="sm-item" data-open="win-trash">&#128465; Recycle Bin</button>
       <hr>
       <button class="sm-item" id="sm-install" hidden>&#128190; Install ModelNet State</button>
-      <a class="sm-item sm-link" id="sm-repo" href="#" target="_blank" rel="noopener">&#128193; Canonical Repo</a>
+      <a class="sm-item sm-link" id="sm-repo" href="https://github.com/greywolf42069/CNetAI.modelnet" target="_blank" rel="noopener">&#128193; Canonical Repo</a>
     </div>
   </div>
   <div id="taskbar-windows"></div>
@@ -512,7 +522,7 @@ $MDINU. Purple is their light — we follow it.</pre>
   </div>
 </div>
 
-<div id="wallet-note">Buy/sponsor: no token approvals, ever. Staking: one exact-amount approval. Pre-launch: everything is mock.</div>
+<div id="wallet-note">Pre-launch: everything is mock. Buy/sponsor: no approval, ever. Staking: exactly one approval, exact amount, to the staking contract. Never a message signature, permit, or unlimited approval.</div>
 
 <script src="config.js"></script>
 <script src="fs1071.js"></script>

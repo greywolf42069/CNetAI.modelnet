@@ -1,0 +1,4 @@
+# Ceremony runtime state: journal + lockfile must not dirty the freeze tree.
+journal-*.jsonl
+.deploy.lock
+__pycache__/

@@ -11,9 +11,13 @@
  * That unregisters itself, wipes caches, and reloads clients clean.
  */
 "use strict";
-var VERSION = "modelnet-v4";
+var VERSION = "modelnet-v5";
 var SHELL_CACHE = VERSION + "-shell";
 var STATIC_CACHE = VERSION + "-static";
+/* Config/board cache deliberately survives shell version bumps: the
+ * offline copy + its timestamp are what the >1h tx age guard reads.
+ * Deleting it on every SW update would erase the age evidence (F6). */
+var CONFIG_CACHE = "modelnet-config-v1";
 var SHELL = [
   "./",
   "./index.html",
@@ -52,17 +56,66 @@ self.addEventListener("activate", function (e) {
   e.waitUntil(
     caches.keys().then(function (keys) {
       return Promise.all(keys.filter(function (k) {
-        return k !== SHELL_CACHE && k !== STATIC_CACHE;
+        return k !== SHELL_CACHE && k !== STATIC_CACHE && k !== CONFIG_CACHE;
       }).map(function (k) { return caches.delete(k); }));
     }).then(function () { return self.clients.claim(); })
   );
 });
 
 self.addEventListener("message", function (e) {
-  if (e.data && e.data.type === "SKIP_WAITING") self.skipWaiting();
+  if (!e.data) return;
+  if (e.data.type === "SKIP_WAITING") self.skipWaiting();
+  if (e.data.type === "GET_VERSION" && e.ports && e.ports[0])
+    e.ports[0].postMessage({ type: "VERSION", version: VERSION });
 });
 
 function isConfig(url) { return /\/config\.js$/.test(url.pathname); }
+function isBoard(url) { return /\/leaderboard\.json$/.test(url.pathname); }
+
+/* Stamp a response copy with when it was fetched from the network.
+ * Only res.ok responses are ever cached (F6): a 404 / SPA-fallback
+ * page must never become the offline "config". */
+function stampedCopy(res) {
+  var headers = new Headers(res.headers);
+  headers.set("x-modelnet-cached-at", String(Date.now()));
+  return res.clone().text().then(function (body) {
+    return new Response(body, { status: res.status, headers: headers });
+  });
+}
+function cacheStamped(req, res) {
+  return stampedCopy(res).then(function (copy) {
+    return caches.open(CONFIG_CACHE).then(function (c) { return c.put(req, copy); });
+  }).catch(function () { /* cache is best-effort */ });
+}
+/* Offline config fallback: serve the stamped copy with an appended
+ * marker so app.js knows its age and refuses txs past 1h (F6).
+ * An unstamped legacy copy is marked epoch 0 = infinitely old. */
+function offlineConfig(req) {
+  return caches.open(CONFIG_CACHE).then(function (c) { return c.match(req); })
+    .then(function (hit) {
+      if (!hit) return caches.match(req);
+      var at = parseInt(hit.headers.get("x-modelnet-cached-at") || "0", 10) || 0;
+      return hit.text().then(function (body) {
+        return new Response(
+          body + "\n;window.MODELNET_CONFIG&&(window.MODELNET_CONFIG.__offlineCachedAt=" + at + ");\n",
+          { status: 200, headers: { "content-type": "text/javascript; charset=utf-8",
+                                     "x-modelnet-cached-at": String(at) } });
+      });
+    }).then(function (res) {
+      return res || new Response(
+        "window.MODELNET_CONFIG=null;/* config unreachable and no offline copy */",
+        { status: 200, headers: { "content-type": "text/javascript; charset=utf-8" } });
+    });
+}
+function offlineBoard(req) {
+  return caches.open(CONFIG_CACHE).then(function (c) { return c.match(req); })
+    .then(function (hit) {
+      return hit || new Response(JSON.stringify(
+        { schema: "modelnet-leaderboard/1", preLaunch: true, rows: [],
+          source: "offline, no cached board" }),
+        { status: 200, headers: { "content-type": "application/json" } });
+    });
+}
 
 self.addEventListener("fetch", function (e) {
   var req = e.request;
@@ -70,14 +123,26 @@ self.addEventListener("fetch", function (e) {
   var url = new URL(req.url);
   if (url.origin !== self.location.origin) return; // RPC etc: untouched
 
-  /* config.js: network-first, no-store, cache only as last-resort offline copy */
+  /* config.js: network-first, no-store; cache ONLY res.ok, stamped,
+   * as last-resort offline copy with age marker (F6). */
   if (isConfig(url)) {
     e.respondWith(
       fetch(req, { cache: "no-store" }).then(function (res) {
-        var copy = res.clone();
-        caches.open(STATIC_CACHE).then(function (c) { c.put(req, copy); });
+        if (res && res.ok) e.waitUntil(cacheStamped(req, res));
         return res;
-      }).catch(function () { return caches.match(req); })
+      }).catch(function () { return offlineConfig(req); })
+    );
+    return;
+  }
+
+  /* leaderboard.json: same discipline — network-first, ok-only stamped
+   * cache, honest pre-launch empty board offline with no copy. */
+  if (isBoard(url)) {
+    e.respondWith(
+      fetch(req, { cache: "no-store" }).then(function (res) {
+        if (res && res.ok) e.waitUntil(cacheStamped(req, res));
+        return res;
+      }).catch(function () { return offlineBoard(req); })
     );
     return;
   }
@@ -86,8 +151,10 @@ self.addEventListener("fetch", function (e) {
   if (req.mode === "navigate") {
     e.respondWith(
       fetch(req).then(function (res) {
-        var copy = res.clone();
-        caches.open(SHELL_CACHE).then(function (c) { c.put("./index.html", copy); });
+        if (res && res.ok) {
+          var copy = res.clone();
+          caches.open(SHELL_CACHE).then(function (c) { c.put("./index.html", copy); });
+        }
         return res;
       }).catch(function () {
         return caches.match("./index.html").then(function (hit) {

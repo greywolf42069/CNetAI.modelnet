@@ -1,0 +1,19 @@
+{
+  "schema": "modelnet-leaderboard/1",
+  "generatedAtUtc": "2026-12-14T01:10:10Z",
+  "chainId": 1,
+  "sponsorVaults": [],
+  "fromBlock": 0,
+  "toBlock": null,
+  "preLaunch": true,
+  "rows": [],
+  "source": "pre-launch (no vault configured)",
+  "eventsIndexed": 0,
+  "totals": {
+    "artifacts": 0,
+    "escrowWei": "0",
+    "escrowEth": 0,
+    "feesWei": "0",
+    "sponsors": 0
+  }
+}

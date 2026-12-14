@@ -1,6 +1,12 @@
 /* ModelNet 95 — app.js
  * Vanilla JS. Zero dependencies. All deployment values read from
- * window.MODELNET_CONFIG (config.js). Never requests token approvals.
+ * window.MODELNET_CONFIG (config.js).
+ *
+ * Approval doctrine (precise — F3): buy/sponsor request NO approval,
+ * ever. Staking requests exactly one approval: exact amount, to the
+ * staking contract in config.js / CANONICAL.md. This page never asks
+ * for a message signature, a permit, or an unlimited approval. If a
+ * page claiming to be ModelNet asks for any of those, it is fake.
  *
  * UX contract: every clickable does something visible. Single click opens.
  * Nothing is dead-disabled pre-launch; actions explain themselves in a
@@ -13,16 +19,149 @@
   if (!CFG) { document.body.innerHTML = "<h1 style='color:#fff;padding:40px'>config.js missing or invalid — do not trust this deployment.</h1>"; return; }
 
   var ZERO = "0x0000000000000000000000000000000000000000";
+  // Terminal shell version. config.js minAppVersion is the handshake:
+  // shell < minAppVersion browses but refuses to send (F6). Keep in
+  // step with sw.js VERSION (modelnet-v5) on shell-changing deploys.
+  var APP_VERSION = 5;
+  var CANONICAL_REPO = "https://github.com/greywolf42069/CNetAI.modelnet";
+  var CANONICAL_X = "https://x.com/modelnetstate";
+  var DOCTRINE = CFG.approvalDoctrine ||
+    "Buy/sponsor: no approval, ever. Staking: exactly one approval, exact amount, to the staking contract. Never a message signature, permit, or unlimited approval.";
   function $(id) { return document.getElementById(id); }
-  function isZero(a) { return !a || a.toLowerCase() === ZERO; }
-  function launched() { return CFG.launched === true && Date.now() >= Date.parse(CFG.launchTimestampUtc); }
+  function isZero(a) { return !a || String(a).toLowerCase() === ZERO; }
+  function genesisMs() { return Date.parse(CFG.launchTimestampUtc); }
+  function launched() {
+    var g = genesisMs();
+    return CFG.launched === true && isFinite(g) && Date.now() >= g;
+  }
+  // Offline-config age (F6): sw.js stamps the cached config copy and
+  // appends __offlineCachedAt when it serves that copy offline. A fresh
+  // network config has no stamp (age 0). Txs refuse on config >1h old.
+  function configAgeMs() {
+    return CFG.__offlineCachedAt ? Math.max(0, Date.now() - CFG.__offlineCachedAt) : 0;
+  }
+  function shellOutdated() {
+    return typeof CFG.minAppVersion === "number" && APP_VERSION < CFG.minAppVersion;
+  }
+  function updateWaiting() { return window.MODELNET_UPDATE_WAITING === true; }
   // guarded wiring — a missing node can never kill init
   function on(id, ev, fn) { var el = $(id); if (el) el.addEventListener(ev, fn); }
   function step(name, fn) { try { fn(); } catch (e) { if (window.console) console.error("boot step failed: " + name, e); } }
 
+
+  /* ================= CONFIG BOOT VALIDATION (F7) =================
+   * All-or-nothing: either pre-launch (every contract zero,
+   * launched:false) or deployed (every required contract nonzero,
+   * distinct, well-formed; AMM pair may lag until the seeder fills it).
+   * A half-filled / substituted config refuses txs — browsing stays up
+   * so the inconsistency is visible instead of silently trusted. */
+  var REQUIRED_CONTRACTS = ["MNST", "VRGDA_AUCTION", "SPONSOR_VAULT",
+    "FEE_SPLITTER", "BOUNTY_RESERVE", "SEAT_STAKING", "FOUNDER_VESTING",
+    "LIQUIDITY_SEEDER"]; // AMM intentionally optional (post-seed pair)
+  function isAddr(a) { return typeof a === "string" && /^0x[0-9a-fA-F]{40}$/.test(a); }
+  function checksumOk(a) {
+    // EIP-55: all-lower / all-upper carry no checksum and are accepted;
+    // mixed case must match the checksum exactly.
+    var hex = a.slice(2);
+    if (hex === hex.toLowerCase() || hex === hex.toUpperCase()) return true;
+    var lower = hex.toLowerCase();
+    var hash = keccak256Hex(Array.from(new TextEncoder().encode(lower)));
+    for (var i = 0; i < 40; i++) {
+      var c = lower[i];
+      if (c >= "a" && c <= "f") {
+        var shouldUpper = parseInt(hash[i], 16) >= 8;
+        if (shouldUpper !== (hex[i] === hex[i].toUpperCase())) return false;
+      }
+    }
+    return true;
+  }
+  var CONFIG_ERRORS = (function validateConfig() {
+    var errs = [];
+    if (!isFinite(genesisMs())) errs.push("launchTimestampUtc does not parse");
+    if (!Number.isInteger(CFG.chainId) || CFG.chainId <= 0)
+      errs.push("chainId is not a positive integer");
+    if (CFG.configVersion != null &&
+        (!Number.isInteger(CFG.configVersion) || CFG.configVersion < 1))
+      errs.push("configVersion is not a positive integer");
+    if (CFG.minAppVersion != null &&
+        (!Number.isInteger(CFG.minAppVersion) || CFG.minAppVersion < 1))
+      errs.push("minAppVersion is not a positive integer");
+    var eps = CFG.rpcEndpoints;
+    if (!Array.isArray(eps) || !eps.length) errs.push("rpcEndpoints is empty");
+    else eps.forEach(function (u) {
+      var ok = typeof u === "string" &&
+        (/^https:\/\//.test(u) || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/.test(u));
+      if (!ok) errs.push("rpc endpoint is not https (or local http): " + u);
+    });
+    var lb = CFG.leaderboardUrl || (CFG.indexer && CFG.indexer.leaderboardUrl);
+    if (lb != null && !(/^(https:\/\/|\/|\.\/)?[A-Za-z0-9._~\/-]+$/.test(lb) &&
+        !/^(javascript|data):/i.test(lb)))
+      errs.push("leaderboardUrl has a disallowed scheme");
+    var contracts = CFG.contracts || {};
+    var seen = {}, nonzero = 0;
+    Object.keys(contracts).forEach(function (k) {
+      var a = contracts[k];
+      if (!isAddr(a)) { errs.push(k + " is not a 20-byte address"); return; }
+      if (!checksumOk(a)) errs.push(k + " fails its EIP-55 checksum");
+      if (!isZero(a)) {
+        nonzero++;
+        var key = a.toLowerCase();
+        if (seen[key]) errs.push(k + " duplicates " + seen[key]);
+        seen[key] = k;
+      }
+    });
+    var missing = REQUIRED_CONTRACTS.filter(function (k) { return isZero(contracts[k]); });
+    if (nonzero === 0) {
+      if (CFG.launched === true)
+        errs.push("launched:true but every contract address is zero");
+    } else if (missing.length) {
+      errs.push("partial deployment config — still zero: " + missing.join(", "));
+    }
+    return errs;
+  })();
+  // Why txs are currently refused for config/shell reasons, or null.
+  // Browsing is never blocked by any of these (F6).
+  function txConfigBlock() {
+    if (CONFIG_ERRORS.length)
+      return { title: "Config inconsistent — transactions refused",
+        msg: "This page's config.js failed validation, so nothing will be sent:\n\n- " +
+          CONFIG_ERRORS.join("\n- ") +
+          "\n\nVerify config.js against the canonical repo before trusting this deployment." };
+    if (shellOutdated())
+      return { title: "Terminal outdated — restart",
+        msg: "This terminal shell (v" + APP_VERSION + ") is older than config.js requires " +
+          "(minAppVersion " + CFG.minAppVersion + "). Browsing still works; transactions are " +
+          "paused so a stale shell never signs against a newer config.\n\nRestart / reload the " +
+          "terminal to update, then try again." };
+    if (updateWaiting())
+      return { title: "Update waiting — restart to transact",
+        msg: "A new version of the state terminal is downloaded and waiting. Browsing still " +
+          "works; transactions are paused until you restart so shell and config never mix " +
+          "generations mid-send.\n\nRestart the terminal, then try again." };
+    if (configAgeMs() > 60 * 60 * 1000)
+      return { title: "Offline config too old — transactions refused",
+        msg: "You are offline and this page is running on a cached config.js from over an " +
+          "hour ago. Addresses or launch state may have changed since.\n\nReconnect so a fresh " +
+          "config loads, then try again. Browsing still works." };
+    return null;
+  }
+  function configVersionLine() {
+    var src = CFG.__offlineCachedAt
+      ? "offline cached config (" + Math.round(configAgeMs() / 60000) + " min old)"
+      : (location.protocol === "file:"
+          ? "single-file bundle — config frozen at build time, verify before trusting"
+          : "fresh config");
+    return "Terminal v" + APP_VERSION + " · config v" + (CFG.configVersion || "?") +
+      " · genesis " + CFG.launchTimestampUtc +
+      (CFG.launchTimestampUtc === "2026-12-25T18:00:00Z" ? " (Dec 25 2026 12:00 CST)" : "") +
+      " · chain " + CFG.chainId + " · " + src +
+      (CONFIG_ERRORS.length ? " · CONFIG INCONSISTENT: " + CONFIG_ERRORS.join("; ") : "");
+  }
+
   /* ================= WIN95 DIALOG ================= */
   // dlg(title, msg) = plain OK. dlg(title, msg, [{label, fn, primary}])
   // = confirm/action dialog. Buttons are rebuilt every call.
+  var suppressDlgCloseHook = false;
   function dlg(title, msg, buttons) {
     var d = $("win-dialog");
     if (!d) { return; }
@@ -36,7 +175,9 @@
         btn.className = "win95-btn" + (b.primary ? " win95-btn-primary" : "");
         btn.textContent = b.label;
         btn.addEventListener("click", function () {
+          suppressDlgCloseHook = true;
           closeWindow(d);
+          suppressDlgCloseHook = false;
           if (b.fn) b.fn();
         });
         holder.appendChild(btn);
@@ -45,8 +186,16 @@
     openWindow("win-dialog");
   }
   function closeDlg() { var d = $("win-dialog"); if (d) closeWindow(d); }
+  // F9: closing the dialog via its X during a pre-send stage cancels the
+  // tx flow (handleTxDialogClosed is defined with the tx engine below;
+  // function declarations hoist). Button clicks are suppressed above —
+  // they carry their own semantics. Pending/waiting stages treat X as
+  // "hide" only, so a receipt result dialog can still appear.
+  function onDialogClosed() {
+    if (!suppressDlgCloseHook) handleTxDialogClosed();
+  }
   var liveAuctionState = { sold: null, remaining: null, spotWei: null, rpcDown: false };
-  var PRELAUNCH_MSG = "PRE-LAUNCH — nothing is for sale until Dec 25, 2026. Anything trading before then is fake.";
+  var PRELAUNCH_MSG = "PRE-LAUNCH — nothing is for sale until genesis, Dec 25, 2026 12:00 CST (18:00 UTC). Anything trading before then is fake.";
 
   /* ================= DESKTOP / WINDOW MANAGER ================= */
   var zTop = 10;
@@ -124,7 +273,10 @@
       var bc = win.querySelector(".tb-close");
       var bm = win.querySelector(".tb-min");
       var bx = win.querySelector(".tb-max");
-      if (bc) bc.addEventListener("click", function (e) { e.stopPropagation(); closeWindow(win); });
+      if (bc) bc.addEventListener("click", function (e) {
+        e.stopPropagation(); closeWindow(win);
+        if (win.id === "win-dialog") onDialogClosed();
+      });
       if (bm) bm.addEventListener("click", function (e) { e.stopPropagation(); minimizeWindow(win); });
       if (bx) bx.addEventListener("click", function (e) { e.stopPropagation(); toggleMaximize(win); });
       win.addEventListener("mousedown", function () { focusWindow(win); });
@@ -248,6 +400,7 @@
 
   /* Shell API for desktop95 modules (ctxmenu/controlpanel/shell95) */
   window.ModelNet95 = {
+    appVersion: APP_VERSION,
     openWindow: openWindow, closeWindow: closeWindow,
     minimizeWindow: minimizeWindow, restoreWindow: restoreWindow,
     focusWindow: focusWindow, toggleMaximize: toggleMaximize,
@@ -297,13 +450,18 @@
       ? "LIVE — balances are read from the contracts in config.js. Verify addresses in Canonical Addresses."
       : "PRE-LAUNCH — treasury contracts not deployed. No balances exist.";
     var wn = $("wallet-note");
-    if (wn) wn.textContent = live
-      ? "LIVE. Buy/sponsor: no token approvals, ever. Staking: one exact-amount approval. Verify addresses before signing."
-      : "Buy/sponsor: no token approvals, ever. Staking: one exact-amount approval. Pre-launch: everything is mock.";
+    if (wn) wn.textContent = (live ? "LIVE. " : "Pre-launch: everything is mock. ") +
+      DOCTRINE + " Terminal v" + APP_VERSION + " · config v" + (CFG.configVersion || "?") + ".";
     var cl = $("countdown-label");
-    if (cl) cl.textContent = live ? "GENESIS — MODELNET STATE IS LIVE" : "T-MINUS TO GENESIS — DEC 25 2026 00:00 UTC";
+    if (cl) cl.textContent = live ? "GENESIS — MODELNET STATE IS LIVE"
+      : "T-MINUS TO GENESIS — DEC 25 2026 12:00 CST (18:00 UTC)";
+    // F8: a page left open across genesis must not keep pre-launch seed
+    // rows / TBD addresses under the LIVE banner — re-render both, and
+    // pull the indexer board the moment we flip live.
+    renderLeaderboard();
+    renderAddresses();
     updateAuction();
-    if (live) { pollChain(); refreshStake(); }
+    if (live) { pollChain(); refreshStake(); fetchLeaderboard(); }
   }
 
   step("countdown", function () {
@@ -315,7 +473,9 @@
       var diff = launch - now;
       var cd = $("countdown"), fc = $("freeze-countdown");
       if (cd) {
-        if (diff <= 0) {
+        if (!isFinite(launch)) {
+          cd.textContent = "CONFIG ERROR — INVALID GENESIS TIMESTAMP";
+        } else if (diff <= 0) {
           cd.textContent = launched() ? "LIVE" : "GENESIS — AWAITING CANONICAL DEPLOY";
         } else {
           var s = Math.floor(diff / 1000);
@@ -393,15 +553,28 @@
     var live = launched() && !isZero(CFG.contracts.VRGDA_AUCTION);
     var sold = live && liveAuctionState.sold != null ? liveAuctionState.sold : CFG.mockSold;
     var days = live ? daysSinceLaunch() : 0; // pre-launch display: t=0, behind-nothing
+    // F8: once live, headline price is the contract's spotPrice()
+    // (spotWei), not a local estimate that can disagree with the quote.
+    // Local math is only the pre-launch mock / RPC-down fallback.
     var spot = spotPrice(sold, days);
     var mult = multiplierAt(sold, days);
+    if (live && liveAuctionState.spotWei != null) {
+      spot = Number(liveAuctionState.spotWei) / 1e18;
+      mult = spot / a.targetPriceEth;
+    }
 
     set("auc-price", spot.toFixed(4) + " ETH");
     set("auc-mult", mult.toFixed(3) + "x");
     set("auc-target", a.targetPriceEth.toFixed(3) + " ETH/MNST");
     set("auc-schedule", "~" + a.emissionPerDay + " MNST/day" + (live ? ", day " + days.toFixed(1) : " (not started)"));
-    set("auc-sold", sold + " / " + a.supply);
-    set("auc-remaining", live && liveAuctionState.remaining != null ? liveAuctionState.remaining : (a.supply - sold));
+    // Denominator is auction inventory (742), not total supply (1071):
+    // founder vesting + seeder carve were never for sale here.
+    set("auc-sold", sold + " / " + a.auctionInventory);
+    var soldRow = $("auc-sold");
+    if (soldRow && soldRow.parentNode && soldRow.parentNode.firstChild)
+      soldRow.parentNode.firstChild.textContent = "Seats sold / auction inventory:";
+    set("auc-remaining", live && liveAuctionState.remaining != null
+      ? liveAuctionState.remaining : Math.max(0, a.auctionInventory - sold));
     var mockTag = $("auction-mock-tag");
     if (mockTag) mockTag.style.display = live ? "none" : "";
     set("auc-status", live ? "LIVE" : "PRE-LAUNCH");
@@ -415,8 +588,8 @@
     var note = $("auc-buy-note");
     if (note) {
       note.textContent = live
-        ? "Sends ETH to the immutable auction contract in config.js. Excess over the exact cost is refunded by the contract. No token approval is requested."
-        : "Auction contract is not deployed. This button will never ask for token approvals. Anything selling seats before Dec 25 2026 is fake.";
+        ? "Sends ETH to the immutable auction contract in config.js. Excess over the exact cost is refunded by the contract. " + DOCTRINE
+        : "Auction contract is not deployed. " + DOCTRINE + " Anything selling seats before genesis (Dec 25 2026 12:00 CST) is fake.";
     }
     refreshQuote();
   }
@@ -426,12 +599,14 @@
     if (!qtyEl) return;
     var q = parseFloat(qtyEl.value);
     var a = CFG.auction;
-    if (!q || q < 1) { set("auc-quote", "—"); set("auc-quote-naive", "—"); return; }
+    if (!q || !(q > 0)) { set("auc-quote", "—"); set("auc-quote-naive", "—"); return; }
     var live = launched() && !isZero(CFG.contracts.VRGDA_AUCTION);
     var sold = live && liveAuctionState.sold != null ? liveAuctionState.sold : CFG.mockSold;
     var days = live ? daysSinceLaunch() : 0;
-    if (sold + q > a.supply) {
-      set("auc-quote", "exceeds remaining supply");
+    var inventory = live && liveAuctionState.remaining != null
+      ? sold + liveAuctionState.remaining : a.auctionInventory;
+    if (sold + q > inventory) {
+      set("auc-quote", "exceeds remaining auction inventory");
       set("auc-quote-naive", "—");
       return;
     }
@@ -461,38 +636,122 @@
     });
     on("auc-qty-minus", "click", function () {
       var q = $("auc-qty");
-      q.value = Math.max(1, (parseInt(q.value, 10) || 1) - 1);
+      q.value = Math.max(0, (parseFloat(q.value) || 0) - 1);
       refreshQuote(); flashQuote();
     });
   });
 
-  /* ================= LEADERBOARD ================= */
-  step("leaderboard", function () {
-    function renderLeaderboard() {
+  /* ================= LEADERBOARD + INDEXER ADAPTER =================
+   * Pre-launch: config seed WANTED rows under the PRE-LAUNCH banner.
+   * Live: rows come ONLY from the indexer board (indexer/generate.py,
+   * schema modelnet-leaderboard/1) fetched from CFG.leaderboardUrl,
+   * shape-validated row by row. Any failure — unreachable, wrong
+   * schema/chain, preLaunch board, malformed rows — falls back to the
+   * honest empty board, never to seed rows under a LIVE banner. */
+  var liveBoard = null;      // validated rows[] once fetched live
+  var liveBoardMeta = null;  // {generatedAtUtc, toBlock, stale}
+  function boardMetaEl() {
+    var el = $("lb-board-meta");
+    if (!el) {
       var tbl = $("lb-table");
-      if (!tbl) return;
-      var tbody = tbl.querySelector("tbody");
-      tbody.innerHTML = "";
-      if (!launched() || CFG.seedExamples) {
-        CFG.leaderboard.forEach(function (r, i) {
-          var tr = document.createElement("tr");
-          tr.innerHTML = "<td>" + (i + 1) + "</td><td>" + escapeHtml(r.model) + "</td><td>" +
-            (r.sizeGb > 0 ? r.sizeGb.toFixed(1) : "—") + "</td><td>" + r.escrowEth.toFixed(3) + "</td><td>" + r.sponsors +
-            "</td><td>" + escapeHtml(r.status) + "</td>";
-          tbody.appendChild(tr);
-        });
-      }
-      if (!tbody.children.length) {
-        // honest empty state: live, but no vaults indexed yet.
-        var tr2 = document.createElement("tr");
-        tr2.innerHTML = "<td colspan='6' style='text-align:center;padding:10px'>" +
-          "NO VAULTS YET — THE BOARD IS EMPTY. SPONSOR THE FIRST ARTIFACT BELOW.</td>";
-        tbody.appendChild(tr2);
-      }
-      // post-launch: rows would be built from chain events. Never fabricated here.
+      if (!tbl || !tbl.parentNode) return null;
+      el = document.createElement("div");
+      el.id = "lb-board-meta"; el.className = "hint";
+      tbl.parentNode.insertBefore(el, tbl.nextSibling);
     }
+    return el;
+  }
+  function validBoardRow(r) {
+    return r && typeof r.model === "string" && r.model.length > 0 &&
+      r.model.length <= 200 &&
+      typeof r.sizeGb === "number" && isFinite(r.sizeGb) && r.sizeGb >= 0 &&
+      typeof r.escrowEth === "number" && isFinite(r.escrowEth) && r.escrowEth >= 0 &&
+      Number.isInteger(r.sponsors) && r.sponsors >= 0 &&
+      typeof r.status === "string" && r.status.length <= 40;
+  }
+  function renderLeaderboard() {
+    var tbl = $("lb-table");
+    if (!tbl) return;
+    var tbody = tbl.querySelector("tbody");
+    if (!tbody) return;
+    tbody.innerHTML = "";
+    var rows = null;
+    if (launched()) rows = liveBoard || [];
+    else if (!launched() || CFG.seedExamples) rows = CFG.leaderboard || [];
+    (rows || []).forEach(function (r, i) {
+      if (!validBoardRow(r)) return;
+      var tr = document.createElement("tr");
+      tr.innerHTML = "<td>" + (i + 1) + "</td><td>" + escapeHtml(r.model) + "</td><td>" +
+        (r.sizeGb > 0 ? r.sizeGb.toFixed(1) : "—") + "</td><td>" + r.escrowEth.toFixed(3) + "</td><td>" + r.sponsors +
+        "</td><td>" + escapeHtml(r.status) + "</td>";
+      tbody.appendChild(tr);
+    });
+    if (!tbody.children.length) {
+      var tr2 = document.createElement("tr");
+      tr2.innerHTML = "<td colspan='6' style='text-align:center;padding:10px'>" +
+        (launched()
+          ? "NO VAULTS YET — THE BOARD IS EMPTY. SPONSOR THE FIRST ARTIFACT BELOW."
+          : "BOARD EMPTY.") + "</td>";
+      tbody.appendChild(tr2);
+    }
+    var meta = boardMetaEl();
+    if (meta) {
+      if (!launched()) {
+        meta.textContent = "Pre-launch WANTED board — no ETH escrowed yet. " +
+          "Indexer rows replace this at genesis.";
+      } else if (liveBoardMeta) {
+        meta.textContent = "Indexer board · generated " + (liveBoardMeta.generatedAtUtc || "?") +
+          " · to block " + (liveBoardMeta.toBlock == null ? "?" : liveBoardMeta.toBlock) +
+          " · " + (liveBoard ? liveBoard.length : 0) + " row(s)" +
+          (liveBoardMeta.stale ? " · STALE — refresh failed, showing last good board" : "");
+      } else {
+        meta.textContent = "Indexer board unavailable — showing the honest empty board. " +
+          "Nothing here is fabricated.";
+      }
+    }
+  }
+  function fetchLeaderboard() {
+    if (!launched()) return Promise.resolve(false);
+    var url = CFG.leaderboardUrl || (CFG.indexer && CFG.indexer.leaderboardUrl);
+    if (!url || typeof fetch !== "function") return Promise.resolve(false);
+    var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 5000) : null;
+    return fetch(url, { cache: "no-cache", signal: ctrl ? ctrl.signal : undefined })
+      .then(function (r) {
+        if (timer) clearTimeout(timer);
+        if (!r.ok) throw new Error("leaderboard HTTP " + r.status);
+        return r.json();
+      })
+      .then(function (board) {
+        var schema = (CFG.indexer && CFG.indexer.schema) || "modelnet-leaderboard/1";
+        if (!board || board.preLaunch === true || !Array.isArray(board.rows) ||
+            (board.schema && board.schema !== schema) ||
+            (board.chainId != null && board.chainId !== CFG.chainId)) {
+          throw new Error("leaderboard board rejected (preLaunch/schema/chain/shape)");
+        }
+        var rows = board.rows.slice(0, 100).filter(validBoardRow);
+        if (board.rows.length && !rows.length)
+          throw new Error("leaderboard rows all malformed");
+        liveBoard = rows;
+        liveBoardMeta = { generatedAtUtc: board.generatedAtUtc,
+          toBlock: board.toBlock, stale: false };
+        renderLeaderboard();
+        return true;
+      })
+      .catch(function () {
+        if (timer) clearTimeout(timer);
+        // Keep the last good board but label it stale; with none, the
+        // honest empty state stands. Never seed rows, never fabricate.
+        if (liveBoardMeta) liveBoardMeta.stale = true;
+        renderLeaderboard();
+        return false;
+      });
+  }
+  step("leaderboard", function () {
     renderLeaderboard();
-
+    if (launched()) fetchLeaderboard();
+    var secs = (CFG.indexer && CFG.indexer.refreshSeconds) || 300;
+    setInterval(function () { if (launched()) fetchLeaderboard(); }, secs * 1000);
     // sponsor/withdraw wired in the TX FLOWS section below.
   });
 
@@ -503,27 +762,35 @@
   }
 
   /* ================= CANONICAL ADDRESSES ================= */
-  step("addresses", function () {
-    function renderAddresses() {
-      var tbl = $("addr-table");
-      if (!tbl) return;
-      var tbody = tbl.querySelector("tbody");
-      tbody.innerHTML = "";
-      Object.keys(CFG.contracts).forEach(function (name) {
-        var addr = CFG.contracts[name];
-        var tr = document.createElement("tr");
-        var disp = isZero(addr) ? "TBD — pre-launch" : addr;
-        tr.innerHTML = "<td><b>" + escapeHtml(name) + "</b></td><td style='font-family:monospace;font-size:10px'>" +
-          escapeHtml(disp) + "</td>";
-        tbody.appendChild(tr);
-      });
-      var x1 = $("social-x-link"), x2 = $("social-x-link2"), repo = $("sm-repo");
-      if (x1) x1.href = CFG.socials.x;
-      if (x2) x2.href = CFG.socials.x;
-      if (repo) repo.href = CFG.canonicalRepo;
+  function renderAddresses() {
+    var tbl = $("addr-table");
+    if (!tbl) return;
+    var tbody = tbl.querySelector("tbody");
+    if (!tbody) return;
+    tbody.innerHTML = "";
+    Object.keys(CFG.contracts || {}).forEach(function (name) {
+      var addr = CFG.contracts[name];
+      var tr = document.createElement("tr");
+      var disp = isZero(addr) ? "TBD — pre-launch" : addr;
+      tr.innerHTML = "<td><b>" + escapeHtml(name) + "</b></td><td style='font-family:monospace;font-size:10px'>" +
+        escapeHtml(disp) + "</td>";
+      tbody.appendChild(tr);
+    });
+    // F7: verification links are pinned in the shell, NOT read from
+    // config — a clone's config must not choose where "verify" points.
+    var x1 = $("social-x-link"), x2 = $("social-x-link2"), repo = $("sm-repo");
+    if (x1) x1.href = CANONICAL_X;
+    if (x2) x2.href = CANONICAL_X;
+    if (repo) repo.href = CANONICAL_REPO;
+    var vl = $("config-version-line");
+    if (!vl && tbl.parentNode) {
+      vl = document.createElement("div");
+      vl.id = "config-version-line"; vl.className = "hint";
+      tbl.parentNode.insertBefore(vl, tbl.nextSibling);
     }
-    renderAddresses();
-  });
+    if (vl) vl.textContent = configVersionLine();
+  }
+  step("addresses", function () { renderAddresses(); });
 
   /* ================= WALLET (EIP-1193, read-only) ================= */
   var account = null, chainId = null;
@@ -576,50 +843,149 @@
 
     if (window.ethereum && window.ethereum.on) {
       window.ethereum.on("accountsChanged", function (accs) {
-        account = accs[0] || null; updateWalletUI(); updateAuction(); refreshStake();
+        account = accs[0] || null;
+        // F4: an account without a known chain must not pass preflight.
+        // Re-read the chain instead of leaving chainId null/stale.
+        window.ethereum.request({ method: "eth_chainId" }).then(function (cid) {
+          chainId = cid; updateWalletUI(); updateAuction(); refreshStake();
+        }).catch(function () {
+          chainId = null; updateWalletUI(); updateAuction(); refreshStake();
+        });
+        updateWalletUI(); updateAuction(); refreshStake();
       });
       window.ethereum.on("chainChanged", function (cid) {
-        chainId = cid; updateWalletUI();
+        // F4: refresh every panel — balances from the old chain must
+        // not keep showing under the new one.
+        chainId = cid; updateWalletUI(); updateAuction();
+        pollChain(); refreshStake(); renderAddresses();
       });
     }
     updateWalletUI();
   });
 
-  /* ================= READ-ONLY CHAIN HELPERS ================= */
-  // eth_call via config RPCs with fallback ordering, then wallet provider.
-  // Rejects only when every endpoint AND the wallet fail -> "RPC down".
-  function rpcCall(payload) {
-    var i = 0;
-    function attempt() {
-      if (i >= CFG.rpcEndpoints.length) {
-        if (window.ethereum) {
-          return window.ethereum.request({ method: "eth_call", params: [payload.params[0], payload.params[1]] })
-            .then(function (r) { return { result: r }; });
-        }
-        return Promise.reject(new Error("no RPC available"));
+  /* ================= READ-ONLY CHAIN HELPERS (F5) =================
+   * Ordinary reads: walk config endpoints, ANY failure (transport,
+   * HTTP, timeout, JSON-RPC error) retries the next endpoint; wallet
+   * provider is the last resort, called with the ORIGINAL method.
+   * Critical reads (buy quote, simulation, eth_getCode, allowance):
+   * quorum — every endpoint is asked; >=2 answers must agree exactly,
+   * success-vs-revert is disagreement, disagreement aborts. One
+   * answering endpoint degrades gracefully (single-endpoint local /
+   * anvil, or the rest transport-down) and is flagged single-source.
+   * Every fetch has an AbortController timeout (~5s, config-tunable).
+   */
+  function rpcTimeoutMs() {
+    var t = CFG.rpcTimeoutMs;
+    return (typeof t === "number" && t >= 500 && t <= 30000) ? t : 5000;
+  }
+  function fetchRpc(url, payload) {
+    var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, rpcTimeoutMs()) : null;
+    return fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: payload.method, params: payload.params }),
+      signal: ctrl ? ctrl.signal : undefined
+    }).then(function (r) {
+      if (timer) clearTimeout(timer);
+      if (!r.ok) throw new Error("RPC HTTP " + r.status + " from " + url);
+      return r.json();
+    }).then(function (j) {
+      if (!j || typeof j !== "object") throw new Error("RPC malformed reply from " + url);
+      if (j.error) {
+        var e = new Error(j.error.message || "RPC error");
+        e.rpcError = j.error; throw e;
       }
-      var url = CFG.rpcEndpoints[i++];
-      return fetch(url, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: payload.method, params: payload.params })
-      }).then(function (r) { return r.json(); }).then(function (j) {
-        if (j.error) { var e = new Error(j.error.message || "RPC error"); e.rpcError = j.error; throw e; }
-        return j;
-      }).catch(function (err) {
-        if (err && err.rpcError) throw err; // contract revert is an answer, not an outage
-        return attempt();
+      if (!("result" in j)) throw new Error("RPC reply without result from " + url);
+      return j.result;
+    }).catch(function (err) {
+      if (timer) clearTimeout(timer);
+      throw err;
+    });
+  }
+  function walletRpc(payload) {
+    if (!window.ethereum) return Promise.reject(new Error("no wallet provider"));
+    // F5 bugfix: forward payload.method — never hardcode eth_call
+    // (receipt fallback used to send eth_call [hash, undefined]).
+    return window.ethereum.request({ method: payload.method, params: payload.params });
+  }
+  function rpcCall(payload) {
+    var eps = (CFG.rpcEndpoints || []).slice();
+    var errors = [];
+    function attempt(i) {
+      if (i >= eps.length) {
+        return walletRpc(payload).then(function (r) { return { result: r }; })
+          .catch(function (werr) {
+            // Surface a contract revert only when every answering
+            // endpoint agreed it reverted; a lone rpcError among
+            // transport failures is an outage, not an answer.
+            var rpcErrs = errors.filter(function (e) { return e && e.rpcError; });
+            if (rpcErrs.length && rpcErrs.length === errors.length) throw rpcErrs[0];
+            throw werr && werr.message ? werr : new Error("no RPC available");
+          });
+      }
+      return fetchRpc(eps[i], payload)
+        .then(function (r) { return { result: r }; })
+        .catch(function (err) { errors.push(err); return attempt(i + 1); });
+    }
+    return attempt(0);
+  }
+  function rpcQuorum(payload) {
+    var eps = (CFG.rpcEndpoints || []).slice();
+    if (!eps.length) {
+      return walletRpc(payload).then(function (r) {
+        return { result: r, sources: 1, singleSource: true };
       });
     }
-    return attempt();
+    return Promise.all(eps.map(function (url) {
+      return fetchRpc(url, payload).then(
+        function (r) { return { ok: true, result: r }; },
+        function (err) { return { ok: false, err: err }; });
+    })).then(function (outcomes) {
+      var oks = outcomes.filter(function (o) { return o.ok; });
+      var rpcErrs = outcomes.filter(function (o) { return !o.ok && o.err && o.err.rpcError; });
+      function disagree(detail) {
+        var e = new Error("RPC endpoints disagree on " + payload.method + " (" + detail + ")");
+        e.rpcDisagreement = true; return e;
+      }
+      if (oks.length >= 2) {
+        var first = JSON.stringify(oks[0].result).toLowerCase();
+        for (var i = 1; i < oks.length; i++)
+          if (JSON.stringify(oks[i].result).toLowerCase() !== first)
+            throw disagree(oks.length + " answers, not identical");
+        // A JSON-RPC error from a minority endpoint is retryable noise
+        // once >=2 endpoints agree (F5); disagreement among successful
+        // answers above is what aborts.
+        return { result: oks[0].result, sources: oks.length, singleSource: false };
+      }
+      if (oks.length === 1) {
+        // Others errored / transport-down: graceful single-source,
+        // flagged in the confirm dialog. A lone revert never surfaces
+        // as "would fail" unless >=2 endpoints agree it reverted.
+        return { result: oks[0].result, sources: 1, singleSource: eps.length > 1 };
+      }
+      if (rpcErrs.length >= 2 || (rpcErrs.length === 1 && eps.length === 1))
+        throw rpcErrs[0].err; // agreed revert (or sole local endpoint)
+      if (rpcErrs.length === 1)
+        throw disagree("one endpoint reverted, the rest unreachable");
+      // All transport-down: wallet provider as last resort.
+      return walletRpc(payload).then(function (r) {
+        return { result: r, sources: 1, singleSource: true };
+      });
+    });
   }
-
   function ethCall(to, data, from, valueWei) {
     var call = { to: to, data: data };
     if (from) call.from = from;
     if (valueWei) call.value = "0x" + valueWei.toString(16);
     return rpcCall({ method: "eth_call", params: [call, "latest"] })
       .then(function (j) { return j.result; });
+  }
+  function ethCallQuorum(to, data, from, valueWei) {
+    var call = { to: to, data: data };
+    if (from) call.from = from;
+    if (valueWei) call.value = "0x" + valueWei.toString(16);
+    return rpcQuorum({ method: "eth_call", params: [call, "latest"] });
   }
 
   /* ---- ABI helpers (selectors verified against Huff dispatch tables) ---- */
@@ -640,7 +1006,9 @@
     allowance: "0xdd62ed3e",  // allowance(address,address)
     approve: "0x095ea7b3"     // approve(address,uint256)
   };
-  function word(v) { // BigInt -> 32-byte hex word
+  function word(v) { // BigInt -> 32-byte hex word (F11: range-checked)
+    if (typeof v !== "bigint" || v < 0n || v >= (1n << 256n))
+      throw new RangeError("word out of uint256 range: " + v);
     var h = v.toString(16);
     while (h.length < 64) h = "0" + h;
     return h;
@@ -650,6 +1018,7 @@
     if (typeof str !== "string") str = String(str == null ? "" : str);
     str = str.trim();
     if (!/^\d*(\.\d*)?$/.test(str) || str === "" || str === ".") return null;
+    if (str.length > 100) return null; // F11: unbounded digits refused
     var parts = str.split("."), whole = parts[0] || "0", frac = (parts[1] || "");
     if (frac.length > decimals) return null;
     while (frac.length < decimals) frac += "0";
@@ -757,8 +1126,57 @@
   }
   function isUserReject(err) { return err && (err.code === 4001 || /reject|denied/i.test(err.message || "")); }
 
+  /* ---- tx-flow mutex + generation token (F9) ----
+   * One flow at a time, from first async read to final receipt.
+   * Every async callback checks its generation: a cancelled or
+   * superseded flow can never reopen the dialog or send. Cancel
+   * during pre-send stages (quote / allowance / simulation / confirm)
+   * is real: it invalidates the generation and frees the mutex. */
+  var txFlow = { active: false, gen: 0, stage: null };
+  function beginFlow() {
+    if (txFlow.active) {
+      // Never overwrite the active flow's own dialog. Only speak up
+      // when its dialog may be hidden (pending / waiting stages).
+      if (txFlow.stage === "pending" || txFlow.stage === "waiting-wallet")
+        dlg("Transaction already in progress",
+          "Another transaction is already in flight. Wait for its result — " +
+          "this terminal never runs two sends at once.");
+      return null;
+    }
+    txFlow.active = true;
+    txFlow.stage = "starting";
+    return ++txFlow.gen;
+  }
+  function endFlow(gen) {
+    if (gen === txFlow.gen) { txFlow.active = false; txFlow.stage = null; }
+  }
+  function flowAlive(gen) { return txFlow.active && gen === txFlow.gen; }
+  function cancelFlow(gen) {
+    if (gen === txFlow.gen) { txFlow.gen++; txFlow.active = false; txFlow.stage = null; }
+  }
+  function handleTxDialogClosed() {
+    // X on the dialog: pre-send stages cancel the flow; waiting /
+    // pending stages only hide it (result dialog still appears).
+    if (!txFlow.active) return;
+    if (["starting", "quote", "allowance", "checking", "confirm"].indexOf(txFlow.stage) !== -1)
+      cancelFlow(txFlow.gen);
+  }
+  function flowDlg(gen, stage, title, msg, buttons) {
+    if (!flowAlive(gen)) return false;
+    txFlow.stage = stage;
+    dlg(title, msg, buttons);
+    return true;
+  }
+  function cancelBtn(gen) {
+    return { label: "Cancel", fn: function () { cancelFlow(gen); } };
+  }
+
+  var COMPANION = { SEAT_STAKING: ["MNST"], MNST: ["SEAT_STAKING"] };
   function preflight(contractKey) {
-    if (!launched() || isZero(CFG.contracts[contractKey])) {
+    var block = txConfigBlock();
+    if (block) { dlg(block.title, block.msg); return false; }
+    var keys = [contractKey].concat(COMPANION[contractKey] || []);
+    if (!launched() || keys.some(function (k) { return isZero(CFG.contracts[k]); })) {
       dlg("Pre-launch", PRELAUNCH_MSG); return false;
     }
     if (!window.ethereum) {
@@ -775,7 +1193,18 @@
          { label: "Cancel" }]);
       return false;
     }
-    if (chainId !== null && parseInt(chainId, 16) !== CFG.chainId) {
+    if (chainId === null) {
+      // F4 fail-closed: connected-but-chain-unknown never passes.
+      window.ethereum.request({ method: "eth_chainId" }).then(function (cid) {
+        chainId = cid; updateWalletUI();
+      }).catch(function () { /* stays null, stays blocked */ });
+      dlg("Chain unknown — nothing sent",
+        "Your wallet is connected but this terminal could not read which chain it is on, " +
+        "so the transaction was refused.\n\nReconnect the wallet, confirm it is on " +
+        CFG.chainName + " (chain " + CFG.chainId + "), then try again.");
+      return false;
+    }
+    if (parseInt(chainId, 16) !== CFG.chainId) {
       wrongChainDlg(); return false;
     }
     return true;
@@ -793,7 +1222,7 @@
     }).then(function () {
       return window.ethereum.request({ method: "eth_chainId" });
     }).then(function (cid) {
-      chainId = cid; updateWalletUI();
+      chainId = cid; updateWalletUI(); updateAuction(); pollChain(); refreshStake();
       if (parseInt(cid, 16) === CFG.chainId)
         dlg("Network switched", "You are on " + CFG.chainName + " now. Tap the action again to continue.");
       else wrongChainDlg();
@@ -805,38 +1234,130 @@
     });
   }
 
-  // opts: {to, data, valueWei(BigInt), title, confirmMsg, successMsg}
+  function rpcFailureDlg(gen, err, what) {
+    endFlow(gen);
+    if (err && err.rpcDisagreement) {
+      dlg("RPC endpoints disagree — nothing sent",
+        "Independent Ethereum RPC endpoints gave different answers for " + what +
+        ", so this terminal refused to proceed on a possibly lying read.\n\n" +
+        "Wait a few seconds and try again. If it persists, do not transact from " +
+        "this page until the endpoints agree.");
+    } else if (err && err.rpcError) {
+      dlg("This would fail on-chain",
+        "The contract rejected this in simulation, so no wallet prompt was opened and nothing was spent.\n\nReason: " +
+        revertReason(err));
+    } else {
+      dlg("Network unreachable",
+        "Could not reach Ethereum RPC endpoints to check this transaction, so nothing was sent.\n\n" +
+        "Check your connection and try again. Your funds are untouched.");
+    }
+  }
+
+  // opts: {to, data, valueWei(BigInt), title, confirmMsg, successMsg,
+  //        flowGen?, expectBoolReturn?, onSuccess?}
+  // Simulation + eth_getCode are quorum reads (F5/F7): a codeless or
+  // substituted target, a revert, or RPC disagreement all abort here,
+  // before the confirm dialog ever opens.
   function sendTx(opts) {
-    dlg("Checking…", "Simulating the transaction against the live contract first — " +
-      "if it would fail, you will see why before your wallet opens.", [{ label: "Wait…" }]);
-    ethCall(opts.to, opts.data, account, opts.valueWei).then(function () {
-      dlg(opts.title, opts.confirmMsg, [
+    var gen = opts.flowGen != null ? opts.flowGen : beginFlow();
+    if (gen === null) return;
+    opts.flowGen = gen;
+    opts.simAccount = account;
+    opts.simChainId = CFG.chainId;
+    flowDlg(gen, "checking", "Checking…",
+      "Simulating the transaction against the live contract first — " +
+      "if it would fail, you will see why before your wallet opens.",
+      [cancelBtn(gen)]);
+    Promise.all([
+      rpcQuorum({ method: "eth_getCode", params: [opts.to, "latest"] }),
+      ethCallQuorum(opts.to, opts.data, account, opts.valueWei)
+    ]).then(function (r) {
+      if (!flowAlive(gen)) return;
+      var code = r[0].result, sim = r[1];
+      if (!code || code === "0x" || code === "0x0") {
+        endFlow(gen);
+        dlg("No contract at target — nothing sent",
+          "eth_getCode returned no code at\n" + opts.to + "\n\n" +
+          "That is not a deployed ModelNet contract on this chain. The transaction " +
+          "was refused. Verify addresses in Canonical Addresses against the canonical repo.");
+        return;
+      }
+      if (opts.expectBoolReturn) {
+        // F7: a non-reverting approve returning false is a failure.
+        // Empty return (non-standard ERC-20) is accepted; word 1 only.
+        var ret = sim.result;
+        if (ret && ret !== "0x" && BigInt(ret) !== 1n) {
+          endFlow(gen);
+          dlg("Approval would not take effect — nothing sent",
+            "Simulation of the token approval returned " + ret + " instead of true, " +
+            "so no wallet prompt was opened.\n\nToken: " + opts.to);
+          return;
+        }
+      }
+      var note = (r[0].singleSource || sim.singleSource)
+        ? "\n\nNote: only one RPC endpoint answered the pre-send checks."
+        : "\n\nPre-send checks agreed across " + Math.max(r[0].sources, sim.sources) + " RPC endpoints.";
+      flowDlg(gen, "confirm", opts.title, opts.confirmMsg + note, [
         { label: "Confirm in wallet", primary: true, fn: function () { doSend(opts); } },
-        { label: "Cancel" }
+        cancelBtn(gen)
       ]);
     }).catch(function (err) {
-      if (err && err.rpcError) {
-        dlg("This would fail on-chain",
-          "The contract rejected this in simulation, so no wallet prompt was opened and nothing was spent.\n\nReason: " +
-          revertReason(err));
-      } else {
-        dlg("Network unreachable",
-          "Could not reach any Ethereum RPC endpoint to check this transaction, so it was NOT sent.\n\n" +
-          "Check your connection and try again. Your funds are untouched.");
-      }
+      if (!flowAlive(gen)) return;
+      rpcFailureDlg(gen, err, "the pre-send simulation");
     });
   }
   function doSend(opts) {
-    var tx = { from: account, to: opts.to, data: opts.data };
-    if (opts.valueWei && opts.valueWei > 0n) tx.value = "0x" + opts.valueWei.toString(16);
-    dlg("Waiting for wallet…", "Confirm the transaction in your wallet. Nothing moves until you approve it there.",
-      [{ label: "Waiting…" }]);
-    window.ethereum.request({ method: "eth_sendTransaction", params: [tx] }).then(function (hash) {
-      dlg("Transaction pending",
-        "Sent. Waiting for it to be mined…\n\nTx: " + hash + "\n\nYou can close this — the result dialog will still appear.",
+    var gen = opts.flowGen;
+    if (!flowAlive(gen)) return;
+    txFlow.stage = "waiting-wallet";
+    dlg("Waiting for wallet…", "Re-checking account and chain, then confirming in your wallet. " +
+      "Nothing moves until you approve it there.", [{ label: "Waiting…" }]);
+    // F4 TOCTOU: re-validate chain + account immediately before send,
+    // against the account/chain the simulation ran under. Any drift
+    // (wallet switched account/chain while the confirm sat open)
+    // aborts — the same calldata must never land elsewhere.
+    Promise.all([
+      window.ethereum.request({ method: "eth_chainId" }),
+      window.ethereum.request({ method: "eth_accounts" })
+    ]).then(function (r) {
+      if (!flowAlive(gen)) return null;
+      var freshChain = parseInt(r[0], 16);
+      var freshAccount = (r[1] && r[1][0]) || null;
+      var block = txConfigBlock();
+      var targetKnown = Object.keys(CFG.contracts || {}).some(function (k) {
+        return String(CFG.contracts[k]).toLowerCase() === String(opts.to).toLowerCase();
+      });
+      if (block || !launched() || !targetKnown ||
+          freshChain !== CFG.chainId || freshChain !== opts.simChainId ||
+          !freshAccount || !opts.simAccount ||
+          freshAccount.toLowerCase() !== String(opts.simAccount).toLowerCase()) {
+        account = freshAccount; chainId = r[0];
+        updateWalletUI(); updateAuction(); pollChain(); refreshStake();
+        endFlow(gen);
+        dlg("Wallet or config changed — nothing sent",
+          "The account, chain, or config changed between simulation and send, so this " +
+          "terminal refused to send a transaction simulated under different conditions.\n\n" +
+          (block ? block.msg + "\n\n" : "") +
+          "Check the wallet is on " + CFG.chainName + " (chain " + CFG.chainId +
+          ") with the account you intended, then tap the action again to re-simulate.");
+        return null;
+      }
+      account = freshAccount; chainId = r[0];
+      var tx = { from: freshAccount, to: opts.to, data: opts.data,
+                 chainId: "0x" + CFG.chainId.toString(16) };
+      if (opts.valueWei && opts.valueWei > 0n) tx.value = "0x" + opts.valueWei.toString(16);
+      return window.ethereum.request({ method: "eth_sendTransaction", params: [tx] });
+    }).then(function (hash) {
+      if (!hash || !flowAlive(gen)) return;
+      rememberPendingTx(hash, opts.title);
+      flowDlg(gen, "pending", "Transaction pending",
+        "Sent. Waiting for it to be mined and confirmed…\n\nTx: " + hash +
+        "\n\nYou can close this — the result dialog will still appear.",
         [{ label: "Hide" }]);
       pollReceipt(hash, opts, 0);
     }).catch(function (err) {
+      if (!flowAlive(gen)) return;
+      endFlow(gen);
       if (isUserReject(err)) {
         dlg("Rejected in wallet", "You rejected the transaction in your wallet. Nothing was sent and nothing was spent.");
       } else if (/insufficient funds/i.test(err.message || "")) {
@@ -847,7 +1368,23 @@
       }
     });
   }
+  // F11: pending-tx note across reloads (hash + title only, no secrets).
+  function rememberPendingTx(hash, title) {
+    try {
+      localStorage.setItem("modelnet-pending-tx",
+        JSON.stringify({ hash: hash, title: title, at: Date.now() }));
+    } catch (e) { /* private mode etc: note is best-effort */ }
+  }
+  function forgetPendingTx(hash) {
+    try {
+      var raw = localStorage.getItem("modelnet-pending-tx");
+      if (raw && JSON.parse(raw).hash === hash)
+        localStorage.removeItem("modelnet-pending-tx");
+    } catch (e) { /* ignore */ }
+  }
   function pollReceipt(hash, opts, tries) {
+    var gen = opts.flowGen;
+    if (!flowAlive(gen)) return;
     var viaWallet = window.ethereum
       ? window.ethereum.request({ method: "eth_getTransactionReceipt", params: [hash] })
       : Promise.reject(new Error("no wallet"));
@@ -855,8 +1392,10 @@
       return rpcCall({ method: "eth_getTransactionReceipt", params: [hash] })
         .then(function (j) { return j.result; });
     }).then(function (rcpt) {
+      if (!flowAlive(gen)) return;
       if (!rcpt) {
         if (tries > 90) {
+          endFlow(gen);
           dlg("Still pending", "No receipt after ~3 minutes. The transaction may still mine.\n\nTx: " + hash +
             "\n\nCheck it in your wallet before retrying — retrying could double-spend.");
           return;
@@ -864,17 +1403,61 @@
         setTimeout(function () { pollReceipt(hash, opts, tries + 1); }, 2000);
         return;
       }
-      if (rcpt.status === "0x1" || rcpt.status === 1) {
-        dlg("Success", opts.successMsg + "\n\nTx: " + hash);
-        pollChain(); refreshStake();
-        if (opts.onSuccess) opts.onSuccess();
-      } else {
-        dlg("Transaction reverted",
-          "The transaction was mined but the contract reverted it. No seats/ETH moved, " +
-          "but the gas fee is spent.\n\nTx: " + hash);
-      }
+      // F5: 0-confirmation "Success" is a reorg away from fiction.
+      // Require the chain head to be at least receipt block + 1.
+      var rcptBlock = rcpt.blockNumber != null ? parseInt(rcpt.blockNumber, 16) : null;
+      var headP = window.ethereum
+        ? window.ethereum.request({ method: "eth_blockNumber" })
+            .catch(function () {
+              return rpcCall({ method: "eth_blockNumber", params: [] })
+                .then(function (j) { return j.result; });
+            })
+        : rpcCall({ method: "eth_blockNumber", params: [] })
+            .then(function (j) { return j.result; });
+      return headP.then(function (headHex) {
+        if (!flowAlive(gen)) return;
+        var head = parseInt(headHex, 16);
+        if (rcptBlock === null || !(head >= rcptBlock + 1)) {
+          if (!opts._confirmingShown) {
+            opts._confirmingShown = true;
+            flowDlg(gen, "pending", "Mined — confirming…",
+              "The transaction is mined and waiting for 1 confirmation before this " +
+              "terminal calls it final.\n\nTx: " + hash, [{ label: "Hide" }]);
+          }
+          if (tries > 150) {
+            endFlow(gen);
+            dlg("Cannot confirm", "Mined, but 1 confirmation could not be verified.\n\nTx: " + hash +
+              "\n\nCheck your wallet before retrying.");
+            return;
+          }
+          setTimeout(function () { pollReceipt(hash, opts, tries + 1); }, 2000);
+          return;
+        }
+        forgetPendingTx(hash);
+        endFlow(gen);
+        if (rcpt.status === "0x1" || rcpt.status === 1) {
+          dlg("Success", opts.successMsg + "\n\nTx: " + hash);
+          pollChain(); refreshStake(); fetchLeaderboard();
+          if (opts.onSuccess) opts.onSuccess();
+        } else {
+          dlg("Transaction reverted",
+            "The transaction was mined but the contract reverted it. No seats/ETH moved, " +
+            "but the gas fee is spent.\n\nTx: " + hash);
+        }
+      }).catch(function () {
+        if (!flowAlive(gen)) return;
+        if (tries > 150) {
+          endFlow(gen);
+          dlg("Cannot confirm", "Sent, but no RPC could confirm the result.\n\nTx: " + hash +
+            "\n\nCheck your wallet before retrying.");
+          return;
+        }
+        setTimeout(function () { pollReceipt(hash, opts, tries + 1); }, 2000);
+      });
     }).catch(function () {
+      if (!flowAlive(gen)) return;
       if (tries > 90) {
+        endFlow(gen);
         dlg("Cannot confirm", "Sent, but no RPC could confirm the result.\n\nTx: " + hash +
           "\n\nCheck your wallet before retrying.");
         return;
@@ -892,13 +1475,32 @@
         dlg("Enter a quantity", "Type how many seats you want (fractions are fine — a seat is divisible), then tap Buy Seats.");
         return;
       }
+      var inventoryWad = BigInt(CFG.auction.auctionInventory) * (10n ** 18n);
+      if (qtyWad > inventoryWad) {
+        dlg("Exceeds auction inventory",
+          "Only " + CFG.auction.auctionInventory + " seats are for sale in the auction " +
+          "(founder vesting and the seeder carve are not). Enter a smaller quantity.");
+        return;
+      }
       var auc = CFG.contracts.VRGDA_AUCTION;
-      dlg("Getting live quote…", "Reading the exact price from the auction contract…", [{ label: "Wait…" }]);
-      ethCall(auc, SEL.quote + word(qtyWad)).then(function (hex) {
+      var gen = beginFlow(); if (gen === null) return;
+      flowDlg(gen, "quote", "Getting live quote…",
+        "Reading the exact price from the auction contract (quorum across RPC endpoints)…",
+        [cancelBtn(gen)]);
+      ethCallQuorum(auc, SEL.quote + word(qtyWad)).then(function (q) {
+        if (!flowAlive(gen)) return;
+        var hex = q.result;
+        if (!/^0x[0-9a-fA-F]{64}$/.test(hex || "")) {
+          endFlow(gen);
+          dlg("Quote malformed — nothing sent",
+            "The auction quote came back in an unexpected shape, so nothing was sent.");
+          return;
+        }
         var cost = BigInt(hex);
         var maxCost = cost + cost / 50n; // +2% slippage cap, excess refunded by contract
         var deadline = BigInt(Math.floor(Date.now() / 1000) + 600);
         sendTx({
+          flowGen: gen,
           to: auc,
           data: SEL.buy + word(qtyWad) + word(maxCost) + word(deadline),
           valueWei: maxCost,
@@ -907,17 +1509,12 @@
             "Live quote: " + fmtEth(cost) + "\n" +
             "You send at most: " + fmtEth(maxCost) + " (quote + 2% cap — any excess is refunded by the contract in the same transaction)\n" +
             "Contract: " + auc + "\n\n" +
-            "No token approval is requested. This is a plain ETH payment.",
+            DOCTRINE + " This is a plain ETH payment.",
           successMsg: "Seats bought: " + fmtUnits(qtyWad, 18, 6) + " MNST is in your wallet."
         });
       }).catch(function (err) {
-        if (err && err.rpcError) {
-          dlg("Quote failed", "The auction contract rejected the quote.\n\nReason: " + revertReason(err));
-        } else {
-          dlg("Network unreachable",
-            "Could not reach any Ethereum RPC endpoint for a live quote, so nothing was sent.\n\n" +
-            "The price on screen may be stale. Check your connection and try again.");
-        }
+        if (!flowAlive(gen)) return;
+        rpcFailureDlg(gen, err, "the buy quote");
       });
     });
   });
@@ -944,6 +1541,17 @@
         return;
       }
       var uri = (($("sp-uri") || {}).value || "").trim();
+      // F11: URI is stored on-chain and rendered by indexers/frontends
+      // later — cap it and allowlist schemes here so a javascript:/data:
+      // payload can never ride the canonical UI into someone else's href.
+      if (uri && (uri.length > 256 || /[\s\u0000-\u001f\u007f]/.test(uri) ||
+          !/^(https:\/\/|ipfs:\/\/)/.test(uri))) {
+        dlg("Manifest URI refused",
+          "Manifest URI must be empty, or an https:// or ipfs:// URI of at most " +
+          "256 characters with no spaces. Other schemes (javascript:, data:, …) " +
+          "are refused because this string is stored on-chain.");
+        return;
+      }
       var fee = ethWei * 3n / 100n, net = ethWei - fee;
       var lockDays = (CFG.sponsorship && CFG.sponsorship.lockDays) || 111;
       sendTx({
@@ -958,7 +1566,7 @@
           "Escrowed: " + fmtEth(net) + ", locked " + lockDays + " days\n" +
           "Contract: " + CFG.contracts.SPONSOR_VAULT + "\n\n" +
           "Warning: topping up later re-locks your WHOLE position for another " + lockDays + " days. " +
-          "No token approval is requested.",
+          DOCTRINE,
         successMsg: "Sponsorship escrowed: " + fmtEth(net) + " locked for " + lockDays + " days."
       });
     });
@@ -976,7 +1584,8 @@
         valueWei: 0n,
         title: "Withdraw sponsorship?",
         confirmMsg: "Withdraw your full escrowed position for artifact\n" + id +
-          "\n\nOnly works after the lock has ended. The 3% fee is not refunded.",
+          "\nContract: " + CFG.contracts.SPONSOR_VAULT +
+          "\n\nOnly works after the lock has ended. The 3% fee is not refunded. " + DOCTRINE,
         successMsg: "Sponsorship withdrawn to your wallet."
       });
     });
@@ -1016,32 +1625,69 @@
         dlg("Below minimum stake", "Minimum stake is " + fmtUnits(minWei, 18, 6) + " MNST per stake.");
         return;
       }
+      if (amt > BigInt(CFG.auction.supply) * (10n ** 18n)) {
+        dlg("Exceeds seat supply", "There are only " + CFG.auction.supply +
+          " MNST seats in existence. Enter a smaller amount.");
+        return;
+      }
       var stk = CFG.contracts.SEAT_STAKING;
-      ethCall(CFG.contracts.MNST, SEL.allowance + addrWord(account) + addrWord(stk))
-        .then(function (hex) {
+      var gen = beginFlow(); if (gen === null) return;
+      flowDlg(gen, "allowance", "Checking approval…",
+        "Reading your current MNST approval for the staking contract (quorum across RPC endpoints)…",
+        [cancelBtn(gen)]);
+      ethCallQuorum(CFG.contracts.MNST, SEL.allowance + addrWord(account) + addrWord(stk))
+        .then(function (q) {
+          if (!flowAlive(gen)) return;
+          var allowance = BigInt(q.result);
           var doStake = function () {
             sendTx({
+              flowGen: gen,
               to: stk, data: SEL.stake + word(amt), valueWei: 0n,
               title: "Stake seats?",
               confirmMsg: "Stake " + fmtUnits(amt, 18, 6) + " MNST\nContract: " + stk +
-                "\n\nNo lockup — unstake anytime. Rewards drip over 30 days.",
+                "\nToken: " + CFG.contracts.MNST +
+                "\n\nNo lockup — unstake anytime. Rewards drip over 30 days. " + DOCTRINE,
               successMsg: "Staked " + fmtUnits(amt, 18, 6) + " MNST. You are earning ETH fees."
             });
           };
-          if (BigInt(hex) >= amt) { doStake(); return; }
-          // The ONE approval this frontend ever requests: exact amount.
-          sendTx({
-            to: CFG.contracts.MNST, data: SEL.approve + addrWord(stk) + word(amt), valueWei: 0n,
-            title: "Approve exact amount?",
-            confirmMsg: "Staking moves your MNST into the staking contract, which needs a token approval.\n\n" +
-              "Approve exactly " + fmtUnits(amt, 18, 6) + " MNST to:\n" + stk +
-              "\n\nNot unlimited — only this amount, only this contract. " +
-              "After it confirms, tap Stake again to finish.",
-            successMsg: "Approval confirmed. Tap Stake again to stake " + fmtUnits(amt, 18, 6) + " MNST."
-          });
+          var doApproveExact = function () {
+            // The ONE approval this frontend ever requests: exact amount.
+            sendTx({
+              flowGen: gen, expectBoolReturn: true,
+              to: CFG.contracts.MNST, data: SEL.approve + addrWord(stk) + word(amt), valueWei: 0n,
+              title: "Approve exact amount?",
+              confirmMsg: "Staking moves your MNST into the staking contract, which needs a token approval.\n\n" +
+                "Approve exactly " + fmtUnits(amt, 18, 6) + " MNST\n" +
+                "Token: " + CFG.contracts.MNST + "\n" +
+                "Spender: " + stk +
+                "\n\nNot unlimited — only this amount, only this contract. " +
+                "After it confirms, tap Stake again to finish. " + DOCTRINE,
+              successMsg: "Approval confirmed. Tap Stake again to stake " + fmtUnits(amt, 18, 6) + " MNST."
+            });
+          };
+          if (allowance >= amt) {
+            // F11: a pre-existing effectively-unlimited allowance (set
+            // by some other UI — never by this one) is surfaced, with
+            // the option to cut it back to exact before staking.
+            if (allowance > BigInt(CFG.auction.supply) * (10n ** 18n)) {
+              flowDlg(gen, "confirm", "Unlimited approval detected",
+                "Your wallet already has an effectively unlimited MNST approval to the " +
+                "staking contract:\n" + stk + "\nToken: " + CFG.contracts.MNST +
+                "\n\nThis terminal never requests unlimited approvals — another UI set " +
+                "this. You can cut it back to exactly " + fmtUnits(amt, 18, 6) +
+                " MNST first (recommended), or stake using the existing approval.",
+                [{ label: "Approve exact amount instead", primary: true, fn: doApproveExact },
+                 { label: "Use existing approval", fn: doStake },
+                 cancelBtn(gen)]);
+              return;
+            }
+            doStake(); return;
+          }
+          doApproveExact();
         })
-        .catch(function () {
-          dlg("Network unreachable", "Could not read your current approval from any RPC endpoint, so nothing was sent.");
+        .catch(function (err) {
+          if (!flowAlive(gen)) return;
+          rpcFailureDlg(gen, err, "your current approval");
         });
     });
     on("stk-unstake-btn", "click", function () {
@@ -1051,7 +1697,8 @@
         to: CFG.contracts.SEAT_STAKING, data: SEL.unstake + word(amt), valueWei: 0n,
         title: "Unstake seats?",
         confirmMsg: "Unstake " + fmtUnits(amt, 18, 6) + " MNST back to your wallet.\n" +
-          "Accrued ETH rewards stay claimable.",
+          "Contract: " + CFG.contracts.SEAT_STAKING + "\nToken: " + CFG.contracts.MNST +
+          "\n\nAccrued ETH rewards stay claimable. " + DOCTRINE,
         successMsg: "Unstaked " + fmtUnits(amt, 18, 6) + " MNST."
       });
     });
@@ -2213,6 +2860,23 @@
   });
 
   step("boot-open", function () { openWindow("win-manifesto"); });
+  step("boot-pending-tx", function () {
+    // F11: a refreshed pending tx stays visible instead of vanishing.
+    try {
+      var raw = localStorage.getItem("modelnet-pending-tx");
+      if (!raw) return;
+      var note = JSON.parse(raw);
+      if (!note.hash || Date.now() - note.at > 24 * 60 * 60 * 1000) {
+        localStorage.removeItem("modelnet-pending-tx"); return;
+      }
+      dlg("Pending transaction from earlier",
+        "This terminal previously sent a transaction whose result was never " +
+        "confirmed here:\n\n" + (note.title || "Transaction") + "\nTx: " + note.hash +
+        "\n\nCheck it in your wallet before retrying — retrying could double-spend.",
+        [{ label: "OK" },
+         { label: "Forget it", fn: function () { forgetPendingTx(note.hash); } }]);
+    } catch (e) { /* localStorage unavailable: skip */ }
+  });
 
   /* ===== 1071 FILESYSTEM + RECYCLE BIN ===== */
   var FS1071 = window.MODELNET_FS1071;

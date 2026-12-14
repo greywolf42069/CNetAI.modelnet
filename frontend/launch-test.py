@@ -28,7 +28,7 @@ ACCOUNT = dummy('aa')
 TXHASH = '0x' + 'cd' * 32
 
 # ---- mock RPC state (mutated by scenarios) ----
-RPC = {'sim_revert': False, 'allowance': 0}
+RPC = {'sim_revert': False, 'allowance': 0, 'rpc2_quote_mult': None, 'rpc1_error': False}
 def word(v): return format(v, '064x')
 def err_string(reason):
     b = reason.encode()
@@ -47,16 +47,31 @@ def rpc_eth_call(data):
         return {'result': '0x' + word(int(args[:64], 16) * 222 // 1000)}
     if sel in views:
         return {'result': '0x' + word(views[sel])}
+    if sel == '0x095ea7b3':  # approve simulation returns bool true
+        return {'result': '0x' + word(1)}
     return {'result': '0x'}  # simulations of sends succeed
 
 CONFIG_JS = [None]  # served override; None = real file
+BOARD_JSON = [None]  # indexer board override
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         out = {'jsonrpc': '2.0', 'id': body.get('id', 1)}
-        if body['method'] == 'eth_call':
-            out.update(rpc_eth_call(body['params'][0]['data']))
+        path = self.path.split('?')[0]
+        if path == '/rpc' and RPC['rpc1_error']:
+            out['error'] = {'code': -32000, 'message': 'endpoint one is lying/down'}
+        elif body['method'] == 'eth_call':
+            data = body['params'][0]['data']
+            if path == '/rpc2' and RPC['rpc2_quote_mult'] is not None and data[:10] == '0xed1bd76c':
+                qty = int(data[10:74], 16)
+                out['result'] = '0x' + word(qty * RPC['rpc2_quote_mult'] // 1000)
+            else:
+                out.update(rpc_eth_call(data))
+        elif body['method'] == 'eth_getCode':
+            out['result'] = '0x60016000'  # dummy deployed code
+        elif body['method'] == 'eth_blockNumber':
+            out['result'] = '0x65'  # head 101, receipt block 100 -> 1 conf
         else:
             out['result'] = None
         payload = json.dumps(out).encode()
@@ -65,7 +80,9 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
     def do_GET(self):
         path = self.path.split('?')[0].lstrip('/') or 'index.html'
-        if path == 'config.js' and CONFIG_JS[0] is not None:
+        if path == 'leaderboard.json' and BOARD_JSON[0] is not None:
+            payload = BOARD_JSON[0].encode(); ctype = 'application/json'
+        elif path == 'config.js' and CONFIG_JS[0] is not None:
             payload = CONFIG_JS[0].encode(); ctype = 'text/javascript'
         else:
             full = os.path.join(HERE, path)
@@ -93,12 +110,14 @@ def live_config(launch_iso=None, rpc=None):
     for k, v in ADDR.items():
         cfg = re.sub(rf'({k}:\s*)"0x0+"', rf'\g<1>"{v}"', cfg)
     rpc = rpc or f'http://127.0.0.1:{PORT}/rpc'
-    cfg = re.sub(r'rpcEndpoints: \[[^\]]+\]', f'rpcEndpoints: ["{rpc}"]', cfg)
+    eps = rpc if isinstance(rpc, list) else [rpc]
+    cfg = re.sub(r'rpcEndpoints: \[[^\]]+\]',
+                 'rpcEndpoints: [' + ', '.join(f'"{e}"' for e in eps) + ']', cfg)
     assert 'launched: true' in cfg and ADDR['VRGDA_AUCTION'] in cfg
     return cfg
 
 MOCK_WALLET = """
-window.__mock = {chain:'0x1', mode:'ok', receipt:'0x1', receiptNulls:0, ethCallFails:false, handlers:{}};
+window.__mock = {chain:'0x1', mode:'ok', receipt:'0x1', receiptNulls:0, ethCallFails:false, account:'%s', handlers:{}};
 window.__txs = [];
 window.__mock.emit = (ev, arg) => { if (window.__mock.handlers[ev]) window.__mock.handlers[ev](arg); };
 window.ethereum = {
@@ -107,9 +126,11 @@ window.ethereum = {
     const m = window.__mock;
     if (method === 'eth_requestAccounts') {
       if (m.mode === 'rejectConnect') throw {code:4001, message:'User rejected the request.'};
-      return ['%s'];
+      return [m.account];
     }
+    if (method === 'eth_accounts') return [m.account];
     if (method === 'eth_chainId') return m.chain;
+    if (method === 'eth_blockNumber') return '0x65';
     if (method === 'wallet_switchEthereumChain') {
       if (m.mode === 'rejectSwitch') throw {code:4001, message:'User rejected the request.'};
       m.chain = params[0].chainId; return null;
@@ -121,7 +142,7 @@ window.ethereum = {
     }
     if (method === 'eth_getTransactionReceipt') {
       if (m.receiptNulls > 0) { m.receiptNulls--; return null; }
-      return {status: m.receipt, transactionHash: params[0]};
+      return {status: m.receipt, transactionHash: params[0], blockNumber: '0x64'};
     }
     if (method === 'eth_call') {
       if (m.ethCallFails) throw new Error('network down');
@@ -176,7 +197,7 @@ with sync_playwright() as p:
           pg.evaluate("window.__noReload") == 42 and vis(pg, '#auc-banner'))
     check('transition: countdown shows LIVE', text(pg, '#countdown') == 'LIVE', text(pg, '#countdown'))
     pg.wait_for_function("document.querySelector('#auc-status').textContent==='LIVE'", timeout=8000)
-    check('transition: auction status LIVE + sold from chain', '12 / 1071' in text(pg, '#auc-sold'), text(pg, '#auc-sold'))
+    check('transition: auction status LIVE + sold from chain', '12 / 742' in text(pg, '#auc-sold'), text(pg, '#auc-sold'))
     pg.screenshot(path=os.path.join(HERE, 'shot-live-auction.png'))
     ctx.close()
 
@@ -205,7 +226,8 @@ with sync_playwright() as p:
     check('buy: tx to config auction, selector+qty, value=maxCost',
           tx['to'] == ADDR['VRGDA_AUCTION'] and tx['data'].startswith('0x40993b26')
           and int(tx['data'][10:74], 16) == 2 * 10**18
-          and int(tx['value'], 16) == 444 * 10**15 * 102 // 100, json.dumps(tx)[:160])
+          and int(tx['value'], 16) == 444 * 10**15 * 102 // 100
+          and tx.get('chainId') == '0x1', json.dumps(tx)[:160])
     tap_dlg(pg, 'OK')
     # cancel path
     pg.tap('#auc-buy-btn'); wait_dlg(pg, 'Buy seats?'); tap_dlg(pg, 'Cancel')
@@ -329,7 +351,7 @@ with sync_playwright() as p:
     pg.fill('#stk-amt', '1.5'); pg.tap('#stk-stake-btn'); wait_dlg(pg, 'Approve exact amount?')
     msg = dlg_msg(pg)
     check('stake: exact-approval disclosure',
-          'exactly 1.5 MNST' in msg and 'Not unlimited' in msg and ADDR['SEAT_STAKING'] in msg,
+          'exactly 1.5 MNST' in msg and 'Not unlimited' in msg and ADDR['SEAT_STAKING'] in msg and ADDR['MNST'] in msg,
           msg.replace('\n',' | ')[:160])
     tap_dlg(pg, 'Confirm in wallet'); wait_dlg(pg, 'Success', timeout=10000)
     tx = pg.evaluate("window.__txs[0]")
@@ -353,6 +375,86 @@ with sync_playwright() as p:
     check('unstake: tx selector+amount', pg.evaluate("window.__txs[3].data").startswith('0x2e17de78'))
     check('stake page: no JS errors', not pg._errs, '; '.join(pg._errs[:2]))
     ctx.close()
+
+    # ---------- hardening: TOCTOU / quorum / URI / fractional / board ----------
+    CONFIG_JS[0] = live_config(); RPC.update(sim_revert=False, allowance=0,
+                                             rpc2_quote_mult=None, rpc1_error=False)
+    ctx, pg = new_page(b); connect(pg); open_win(pg, 'win-auction')
+    # fractional quote panel (F8)
+    pg.fill('#auc-qty', '0.5'); pg.wait_for_timeout(250)
+    check('hardening: fractional quote renders', 'ETH' in text(pg, '#auc-quote'),
+          text(pg, '#auc-quote'))
+    # TOCTOU: account switches between confirm and send -> abort, no tx
+    pg.fill('#auc-qty', '1')
+    pg.tap('#auc-buy-btn'); wait_dlg(pg, 'Buy seats?')
+    pg.evaluate("window.__mock.account = '0x' + 'bb'.repeat(20)")
+    tap_dlg(pg, 'Confirm in wallet'); wait_dlg(pg, 'changed — nothing sent')
+    check('hardening: TOCTOU account switch aborts send',
+          pg.evaluate("window.__txs.length") == 0, dlg_msg(pg).replace('\n', ' | ')[:140])
+    tap_dlg(pg, 'OK')
+    pg.evaluate("window.__mock.account = '%s'" % ACCOUNT)
+    # double-tap mutex: second buy while confirm open cannot stack a flow
+    pg.tap('#auc-buy-btn'); wait_dlg(pg, 'Buy seats?')
+    pg.evaluate("document.querySelector('#auc-buy-btn').click()"); pg.wait_for_timeout(400)
+    check('hardening: double-tap does not stack flows',
+          pg.evaluate("window.__txs.length") == 0)
+    tap_dlg(pg, 'Cancel'); pg.wait_for_timeout(200)
+    check('hardening: cancel frees mutex, nothing sent',
+          pg.evaluate("window.__txs.length") == 0 and not vis(pg, '#win-dialog'))
+    ctx.close()
+
+    # quorum disagreement on quote (2 endpoints, different answers) -> abort
+    CONFIG_JS[0] = live_config(rpc=[f'http://127.0.0.1:{PORT}/rpc',
+                                    f'http://127.0.0.1:{PORT}/rpc2'])
+    RPC['rpc2_quote_mult'] = 999
+    ctx, pg = new_page(b); connect(pg); open_win(pg, 'win-auction')
+    pg.tap('#auc-buy-btn'); wait_dlg(pg, 'disagree')
+    check('hardening: quorum disagreement aborts before wallet',
+          pg.evaluate("window.__txs.length") == 0, dlg_title(pg))
+    tap_dlg(pg, 'OK'); ctx.close(); RPC['rpc2_quote_mult'] = None
+
+    # JSON-RPC error on endpoint 1 retries endpoint 2 (reads + quorum)
+    RPC['rpc1_error'] = True
+    ctx, pg = new_page(b); connect(pg); open_win(pg, 'win-auction')
+    pg.tap('#auc-buy-btn'); wait_dlg(pg, 'Buy seats?')
+    check('hardening: rpc error retries next endpoint, quote ok',
+          '0.222 ETH' in dlg_msg(pg), dlg_msg(pg).replace('\n', ' | ')[:140])
+    tap_dlg(pg, 'Cancel'); ctx.close(); RPC['rpc1_error'] = False
+    CONFIG_JS[0] = live_config()
+
+    # sponsor URI scheme allowlist (F11)
+    ctx, pg = new_page(b); connect(pg); open_win(pg, 'win-leaderboard')
+    pg.evaluate("document.querySelector('#sp-btn').scrollIntoView()")
+    pg.fill('#sp-id', 'penclaw-test'); pg.fill('#sp-eth', '0.1')
+    pg.fill('#sp-uri', 'javascript:alert(1)')
+    pg.tap('#sp-btn'); wait_dlg(pg, 'Manifest URI refused')
+    check('hardening: javascript: sponsor URI refused',
+          pg.evaluate("window.__txs.length") == 0)
+    tap_dlg(pg, 'OK'); ctx.close()
+
+    # indexer board adapter: validated rows render live, meta line shows
+    BOARD_JSON[0] = json.dumps({
+        'schema': 'modelnet-leaderboard/1', 'generatedAtUtc': '2026-12-25T19:00:00Z',
+        'chainId': 1, 'preLaunch': False, 'toBlock': 12345,
+        'rows': [{'model': 'Indexer Model A', 'sizeGb': 30, 'escrowEth': 1.5,
+                  'sponsors': 2, 'status': 'ESCROWED'},
+                 {'model': '<script>bad</script>', 'sizeGb': -1, 'escrowEth': 9,
+                  'sponsors': 1, 'status': 'ESCROWED'}]})
+    ctx, pg = new_page(b); open_win(pg, 'win-leaderboard')
+    pg.wait_for_function(
+        "document.querySelector('#lb-table').textContent.includes('Indexer Model A')",
+        timeout=8000)
+    lb = text(pg, '#lb-table')
+    check('hardening: indexer rows render, malformed row dropped',
+          'Indexer Model A' in lb and 'bad' not in lb, lb.replace('\n', ' ')[:140])
+    check('hardening: board staleness meta visible',
+          'to block 12345' in text(pg, '#lb-board-meta'), text(pg, '#lb-board-meta'))
+    check('hardening: version/genesis line visible',
+          'Terminal v5' in text(pg, '#config-version-line')
+          and 'config v2' in text(pg, '#config-version-line')
+          and 'genesis' in text(pg, '#config-version-line'),
+          text(pg, '#config-version-line')[:160])
+    ctx.close(); BOARD_JSON[0] = None
 
     # ---------- pre-launch regression (real committed config) ----------
     CONFIG_JS[0] = None

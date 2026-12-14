@@ -9,6 +9,21 @@
  * address. Anything trading before Dec 25 2026 is fake.
  */
 window.MODELNET_CONFIG = {
+  // ---- version handshake (F6) ----
+  // configVersion: generation of THIS config file. Bump on every flip
+  // (addresses / launched / endpoints). minAppVersion: oldest terminal
+  // shell (app.js APP_VERSION) allowed to SEND transactions against this
+  // config — an older shell may still browse, but txs refuse with
+  // "terminal outdated — restart". Bump minAppVersion whenever a config
+  // change needs newer shell behavior (selectors, confirm copy, guards).
+  configVersion: 2,
+  minAppVersion: 5,
+  // Approval doctrine (F3) — precise form, shown in the wallet note.
+  // Buy/sponsor: no approval, ever. Staking: exactly one approval, exact
+  // amount, to the staking contract in CANONICAL.md. We never ask for a
+  // message signature, permit, or unlimited approval.
+  approvalDoctrine: "Buy/sponsor: no approval, ever. Staking: exactly one approval, exact amount, to the staking contract. Never a message signature, permit, or unlimited approval.",
+
   // ---- identity ----
   name: "ModelNet",
   handle: "modelnetstate",
@@ -17,20 +32,34 @@ window.MODELNET_CONFIG = {
     telegram: null, // coming later — no link exists yet; any current Telegram group is fake
     github: "https://github.com/greywolf42069/CNetAI.modelnet"
   },
+  // Informational only: app.js/index.html pin the canonical repo URL
+  // themselves (a clone must not get to choose where "verify" points, F7).
   canonicalRepo: "https://github.com/greywolf42069/CNetAI.modelnet",
 
   // ---- chain ----
   chainId: 1,
   chainName: "Ethereum Mainnet",
-  // RPC endpoints, tried in order for read-only eth_call fallback.
+  // RPC endpoints for read-only calls. Ordinary reads walk this list
+  // (any failure, incl. a JSON-RPC error, retries the next endpoint).
+  // Critical reads — buy quote, tx simulation, eth_getCode, allowance —
+  // are quorum-read: >=2 endpoints must agree when >=2 answer, and any
+  // disagreement aborts before the wallet opens (F5). A single-endpoint
+  // list (local anvil / rehearsal) degrades gracefully to that endpoint.
+  // Keep >=3 independent providers here for mainnet.
   rpcEndpoints: [
     "https://ethereum-rpc.publicnode.com",
     "https://eth.llamarpc.com",
-    "https://1rpc.io/eth"
+    "https://1rpc.io/eth",
+    "https://cloudflare-eth.com",
+    "https://eth.drpc.org"
   ],
+  rpcTimeoutMs: 5000, // per-endpoint AbortController timeout for reads
 
   // ---- launch ----
-  launchTimestampUtc: "2026-12-25T00:00:00Z", // Christmas Day launch
+  // Genesis LOCKED 2026-12-13: Dec 25 2026 12:00 CST = 18:00 UTC
+  // (unix 1798221600). Deploy BEFORE genesis with startTime in future;
+  // launched:true + this clock gate txs, so config can flip early.
+  launchTimestampUtc: "2026-12-25T18:00:00Z",
   freezeTimestampUtc: "2026-12-23T00:00:00Z", // contract freeze
   launched: false, // flips true only after canonical deploy is announced
 
@@ -81,7 +110,7 @@ window.MODELNET_CONFIG = {
     // Founder fee decay schedule (locked, launch anniversaries).
     // 40% until Dec 25 2028, 25% until Dec 25 2031, 15% until Dec 25 2036,
     // 10% until Dec 25 2051, 5% after. Exact timestamps are pinned at deploy
-    // from the launch block (2026-12-25T00:00:00Z).
+    // from the launch block (genesis 2026-12-25T18:00:00Z).
     founderDecaySchedule: [40, 25, 15, 10, 5], // percent, sequential epochs
     // MDINU treasury lock (Wolf, 2026-12-12): 10.71% OF THE FOUNDER SLICE
     // routes to an MDINU treasury accumulator. Compile-time constant.
@@ -126,6 +155,16 @@ window.MODELNET_CONFIG = {
   // 2026-12-13): once LIVE, seed rows never render under the LIVE banner;
   // the board shows an honest empty state until real vaults are indexed.
   seedExamples: false,
+  // Indexer board (indexer/generate.py output, schema
+  // modelnet-leaderboard/1). Relative = same origin as this page, so
+  // mirrors serve their own copy; an https URL also works. The frontend
+  // fetches + shape-validates it once live and falls back to the honest
+  // empty board on any failure — seed rows never render under LIVE.
+  leaderboardUrl: "leaderboard.json",
+  indexer: {
+    schema: "modelnet-leaderboard/1",
+    refreshSeconds: 300
+  },
   // Names/statuses/sizes mirror lanes/POSTERS.md (verified 2026-12-11,
   // evidence in lanes/evidence/). "Delisted" names a specific repo/event;
   // base models still officially available are never called banned.
