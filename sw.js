@@ -11,7 +11,7 @@
  * That unregisters itself, wipes caches, and reloads clients clean.
  */
 "use strict";
-var VERSION = "modelnet-v3";
+var VERSION = "modelnet-v4";
 var SHELL_CACHE = VERSION + "-shell";
 var STATIC_CACHE = VERSION + "-static";
 var SHELL = [
@@ -29,6 +29,7 @@ var SHELL = [
   "./logo/modelnet-logo-512.png",
   "./logo/modelnet-logo-premium-512.png",
   "./logo/modelnet-mono-512.png",
+  "./bbs.js",
   "./pwa.js",
   "./offline.html",
   "./manifest.webmanifest",
