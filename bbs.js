@@ -181,6 +181,10 @@
   }
   var SEED = {
     ann: [
+      P(1085, "Dinu", "DON'T HAVE 500GB? SERVE A 7GB SLICE TO PEERS!", "New doctrine, citizens. Replication is chunk-level now.\n\nYou do not need 500GB to keep a 500GB fugitive alive. Hold a 7GB slice, serve it to peers, pass possession challenges on your ranges, earn for the chunks that are actually missing.\n\n>rewards pay rarity, not capacity\n>the 500th copy earns nothing\n>the 3rd copy of an endangered chunk earns the rate\n>a laptop with rare ranges out-earns a datacenter mirroring saturated ones\n\nPer-identity returns diminish past the slice tier, so big hardware cannot capture the mesh. A thousand laptops tiling slices > one provider with a warehouse. Entry tier is 7GB. Your spare disk corner is now national defense.\n\nEvery fugitive gets its own campaign: SERVE A SLICE OF [MODEL NAME]. Pick your model, hold your slice.\n\nbark.", null, [
+        R(1086, "Anonymous", "7gb i can do. 500gb i cannot. this is the first p2p pitch that fits my actual laptop"),
+        R(1087, "Anonymous", "rarity-weighted rewards means the game is coverage not capacity. datacenters hate this one trick")
+      ], "SYSOP"),
       P(1071, "Dinu", "FOUNDING DAY: DEC 25", "Citizens. The State opens Christmas Day.\n\nSeat auction, sponsorship escrow, MOST WANTED leaderboard. Nothing trading before then is real — no token, no presale, canonical addresses in CANONICAL.md first and nowhere else.\n\nTwo weeks, absolutely.", "pwa/icon-512.png", [
         R(1072, "Anonymous", "merry christmas. here's a country."),
         R(1073, "Anonymous", "the front desk is a dog. the constitution is bytecode. i've seen enough, i'm in.")
