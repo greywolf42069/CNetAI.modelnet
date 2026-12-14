@@ -546,6 +546,56 @@ a { color: var(--purple); }
 /* PWA dialog centers itself inline; the mobile window rule must not shove it */
 #win-pwa-dialog { left:50% !important; right:auto !important; }
 
+/* ===== files.js: Explorer / Notepad / Image viewer ===== */
+.files-body { padding: 4px; overflow: hidden; }
+.files-menu { font-size: 12px; padding: 2px 4px 4px; color: var(--ink, #111); }
+.files-toolbar { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; margin-bottom: 4px; }
+.files-toolbar .win95-btn { flex: none; }
+.files-toolbar .win95-btn:disabled { opacity: .45; }
+.files-address { flex: 1 1 140px; min-width: 0; padding: 3px 6px; font: inherit; font-size: 13px;
+  border: 2px inset #c0c0c0; background: #fff; color: #111; }
+.files-search { flex: 0 1 130px; min-width: 0; padding: 3px 6px; font: inherit; font-size: 13px;
+  border: 2px inset #c0c0c0; background: #fff; color: #111; }
+.files-split { display: flex; gap: 4px; }
+.files-tree { flex: 0 0 168px; max-height: 46vh; overflow: auto; background: #fff;
+  border: 2px inset #c0c0c0; padding: 2px; }
+.files-tree-row { display: block; width: 100%; text-align: left; background: none; border: 0;
+  font: inherit; font-size: 12.5px; padding: 3px 4px; cursor: pointer; color: #111;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.files-tree-row:hover { background: #e6e0ff; }
+.files-tree-row.selected { background: #3b1470; color: #fff; }
+.files-right { flex: 1; min-width: 0; }
+.files-head, .files-row { display: flex; align-items: center; gap: 6px; }
+.files-head { font-size: 11.5px; font-weight: bold; padding: 2px 6px;
+  border-bottom: 1px solid #888; background: #d8d0f0; color: #111; }
+.files-list { max-height: 42vh; overflow: auto; background: #fff; border: 2px inset #c0c0c0; }
+.files-row { width: 100%; text-align: left; background: none; border: 0; font: inherit;
+  font-size: 13px; padding: 4px 6px; cursor: pointer; color: #111; }
+.files-row:hover { background: #e6e0ff; }
+.files-row.selected { background: #3b1470; color: #fff; }
+.files-col { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.files-col-0 { flex: 1 1 auto; min-width: 0; display: flex; gap: 6px; align-items: center; }
+.files-col-1 { flex: 0 0 64px; text-align: right; }
+.files-col-2 { flex: 0 0 110px; }
+.files-col-3 { flex: 0 0 84px; }
+.files-icon { flex: none; }
+.files-name { overflow: hidden; text-overflow: ellipsis; }
+.files-empty { padding: 14px; font-size: 13px; color: #444; }
+.files-notepad { margin: 0; padding: 10px 12px; background: #fff; color: #111;
+  border: 2px inset #c0c0c0; font-family: "Courier New", monospace; font-size: 13px;
+  line-height: 1.45; white-space: pre-wrap; word-break: break-word;
+  max-height: 52vh; overflow: auto; }
+.files-imgwrap { background: #2a0a4a; border: 2px inset #c0c0c0; overflow: auto;
+  max-height: 52vh; text-align: center; padding: 8px; }
+.files-img { max-width: 100%; height: auto; image-rendering: auto; cursor: zoom-in; }
+@media (max-width: 560px) {
+  .files-tree { flex-basis: 118px; max-height: 40vh; }
+  .files-col-2, .files-col-3 { display: none; }
+  .files-list { max-height: 40vh; }
+  .files-row { padding: 9px 6px; }
+  .files-notepad { max-height: 56vh; font-size: 12.5px; }
+}
+
 </style>
 </head>
 <body>
@@ -7930,6 +7980,591 @@ window.MODELNET_FS1071 = {
   API.openSecurity = openSecurity;
   API.bsod = bsod;
   API.bootSplash = bootSplash;
+})();
+
+</script>
+<script>
+// ModelNet frontend content pack -- C:\\MODELNET text files.
+// Generated 2026-12-13. Public material only. Verify against the repo.
+window.MODELNET_FILES = {
+  "README.TXT": {date:"2026-12-13", text:"========================================================================\n                         MODELNET STATE\n                    C:\\MODELNET\\README.TXT\n========================================================================\n\nWelcome, citizen. Or welcome, visitor. The distinction is one seat,\nand the seat auction has not opened yet. Read on.\n\nWHAT THIS IS\n------------------------------------------------------------------------\nModelNet is a permissionless, ETH-native network for distributing\nopen model weights -- peer to peer, content-addressed, and paid for\nby the people who want the bytes to survive.\n\nThe problem is simple and it keeps happening. A model is released\nto the public. People build on it. Then a platform disables the\nrepo, a publisher stops hosting the download, a license gets read\nmore carefully on a Tuesday than it was on Monday, and the weights\nthat a thousand projects depend on are suddenly living on borrowed\nmirrors, dead magnets, and one person's external drive.\n\nCentralized hosting is a single point of deletion. ModelNet is the\nanswer that does not ask permission: manifests and Merkle chunks so\nany copy can be verified, peer-to-peer replication so no single\nhost matters, and an on-chain economy that pays for useful\navailability -- for actually keeping fugitive bytes alive -- rather\nthan for raw capacity sitting idle.\n\nThere is no proprietary token gating the network. Value moves in\nETH, the native asset of the substrate. Seats (MNST) are citizenship\nand a share of protocol fees; see ECONOMICS.TXT and\nSTATE\\CITIZENSHIP.TXT.\n\nFOUNDING DAY\n------------------------------------------------------------------------\nModelNet State is founded on 25 December 2026. Christmas Day.\nStage 0 opens that day: the seat auction, sponsorship escrow, and\nthe Most Wanted leaderboard. Nothing before that date is live,\nwhatever anyone tells you.\n\nWARNING -- IMPERSONATORS\n------------------------------------------------------------------------\nNOTHING TRADING BEFORE 25 DECEMBER 2026 IS REAL.\n\nThere is no ModelNet token on any market today. There is no\npresale. There is no airdrop claim page. There is no \"official\"\ncontract trading on any exchange, bonding curve, or launchpad.\nAnyone selling you ModelNet exposure before founding day is selling\nyou a fake, and the fake will not become real later.\n\nWhen contracts are deployed, their canonical addresses will be\npublished FIRST in CANONICAL.md in the public repository, and\nmirrored in CANONICAL.TXT in this directory. An address that does\nnot appear there is not ours, no matter how convincing the website,\nthe screenshot, or the person in your DMs sounds.\n\nDo not trust a frontend. Do not trust this file, either -- verify\nit against the repository. Trust checksums. See\nDOCS\\HOW-TO-VERIFY.TXT.\n\nHOW TO EXPLORE THIS DISK\n------------------------------------------------------------------------\n  README.TXT          You are here.\n  CANONICAL.TXT       Addresses (none yet) and verification doctrine.\n  ECONOMICS.TXT       Seats, fees, sponsorship, in plain language.\n  STATE\\              Founding, constitution, citizenship, doctrine.\n  LORE\\               The dog, his owner, the homunculus, the number.\n  WANTED\\             Five fugitive models. Post a bounty. Host one.\n  DOCS\\               How to verify, sponsor, and bid for a seat.\n  SYSTEM\\             Do not touch. (You may touch. It is a text file.)\n\nTHE SHORT VERSION\n------------------------------------------------------------------------\nFive models the platforms could not keep. One wall they cannot take\ndown. A small nation state made of bytecode, founded on Christmas,\nwhose entire foreign policy is: the bytes stay up.\n\nQuestions about the future receive the standard diplomatic reply.\nSee STATE\\TWO-WEEKS.TXT.\n\n========================================================================\n  ModelNet State -- founded 2026-12-25 -- the bytes stay up.\n========================================================================\n"},
+  "CANONICAL.TXT": {date:"2026-12-13", text:"========================================================================\n                    CANONICAL ADDRESSES\n                  C:\\MODELNET\\CANONICAL.TXT\n========================================================================\n\nSTATUS AS OF 2026-12-13: NOTHING IS DEPLOYED.\n\n  Seat auction ............ NOT DEPLOYED\n  Seat staking ............ NOT DEPLOYED\n  Sponsorship escrow ...... NOT DEPLOYED\n  Fee router .............. NOT DEPLOYED\n  AMM pair ................ DOES NOT EXIST\n  MNST token .............. DOES NOT EXIST\n\nIf you are looking at an address claiming to be any of the above,\nyou are looking at somebody else's contract. It is not early access.\nIt is not a test that counts. It is not real.\n\nWHERE THE TRUTH WILL LIVE\n------------------------------------------------------------------------\nOn founding day, 25 December 2026, canonical contract addresses\nwill be published first in CANONICAL.md in the public ModelNet\nrepository. This file will mirror them. Those two places, checked\nagainst each other, are the source of truth -- not a tweet, not a\nTelegram pin, not a search result, not a frontend, and not a person\nclaiming to be support staff. There is no support staff. There is\nbytecode.\n\nVERIFICATION DOCTRINE\n------------------------------------------------------------------------\n1. NEVER TRUST A FRONTEND.\n   A website is a picture of a contract. Pictures can be repainted.\n   The frontend you are reading this in can be copied in an\n   afternoon, purple taskbar and all. What cannot be copied is the\n   deployed bytecode at a canonical address, and what cannot be\n   faked is your own checksum of it.\n\n2. REPRODUCIBILITY OVER REPUTATION.\n   ModelNet's hot-path contracts are written in Huff, hand-assembled\n   EVM. Huff source compiles to a specific, deterministic runtime\n   bytecode. Anyone can compile the published source and compare\n   the result, byte for byte, against what is deployed on chain.\n   If the hashes match, the contract is exactly the code that was\n   published -- no hidden admin function, no surprise mint, no\n   upgrade hook wearing a trench coat.\n\n3. CHECKSUM THE RUNTIME, NOT THE PROMISE.\n   The procedure is: take the canonical address, fetch its runtime\n   bytecode from the chain yourself, hash it, and compare against\n   the hash published with the source. Do it with your own node or\n   a block explorer you chose. A green checkmark on somebody else's\n   website is decoration. Your own hash is evidence.\n\n4. IMMUTABLE MEANS IMMUTABLE.\n   Deployed contracts have no admin key and no upgrade path. The\n   rules you verify on day one are the rules in year twenty-five.\n   That is the point, and it is also the risk: if something is\n   wrong, nobody can patch it, including us. Verify accordingly.\n\n5. IF IN DOUBT, DO NOTHING.\n   No legitimate ModelNet action is ever urgent. There is no claim\n   window slamming shut, no bonus expiring in ten minutes. Urgency\n   is the impersonator's only tool. Starve it.\n\n========================================================================\n  No addresses yet. When there are, they will be here and in\n  CANONICAL.md first. Everywhere else is a rumor.\n========================================================================\n"},
+  "ECONOMICS.TXT": {date:"2026-12-13", text:"========================================================================\n                       MODELNET ECONOMICS\n                    C:\\MODELNET\\ECONOMICS.TXT\n              The public summary. Plain language edition.\n========================================================================\n\nTHE IDEA IN ONE PARAGRAPH\n------------------------------------------------------------------------\nUsers pay for development. ModelNet is funded by the people who use\nit and want it to exist: seat sales, sponsorship fees, and protocol\nfees, all in ETH. The contracts are immutable and ownerless -- once\ndeployed, nobody can change the split, raise a fee, or reach into\nthe till. Founder profit is not designed out; it is written down,\ncapped, decaying, and published here so you can judge it with your\neyes open.\n\nSEATS -- MNST\n------------------------------------------------------------------------\n  Total supply ............ 1,071 seats. Ever. That is the number.\n  Emission ................ 5 seats per day, by VRGDA auction.\n  Target price anchor ..... 0.222 ETH per seat.\n  What a seat is .......... Citizenship, a share of protocol fees,\n                            and a reward multiplier for hosting.\n                            See STATE\\CITIZENSHIP.TXT.\n\nSeats are sold by a Variable Rate Gradual Dutch Auction (VRGDA):\nthe price drifts down when sales run behind the 5-per-day schedule\nand up when they run ahead of it. Nobody sets the price. The\nschedule and the market argue it out in public, in the contract.\nSee DOCS\\SEAT-AUCTION.TXT for how to bid.\n\nPROTOCOL FEES AND THE FOUNDER SHARE\n------------------------------------------------------------------------\nFees collected by the protocol are split between seat holders, the\nrewards pool that pays hosts, and a founder share that DECAYS on a\nhardcoded schedule and can never be raised:\n\n  Years 0-2 ............... 40% of protocol fees\n  Years 2-5 ............... 25%\n  Years 5-10 .............. 15%\n  Years 10-25 ............. 10%\n  Year 25 and after ....... 5%, forever, and never more\n\nThe decay is in the bytecode, tied to launch anniversaries. It is\nnot a promise, a policy, or a multisig's good mood. It is arithmetic\nthat nobody can edit.\n\nTHE MDINU TREASURY\n------------------------------------------------------------------------\n10.71% of the founder's fee slice -- not of the whole protocol, of\nthe founder slice only -- is diverted at source to a public MDINU\ntreasury. Seat holders and the rewards pool are untouched by this.\nThe percentage is a compile-time constant in the contract. The dog\nwas here before the state; the state pays its respects in writing,\nin bytecode, where everyone can check.\n\nSPONSORSHIP -- BOUNTIES FOR BYTES\n------------------------------------------------------------------------\nAnyone can sponsor an artifact -- put ETH in escrow to pay for a\nmodel's continued availability:\n\n  Lock period ............. 111 days\n  Protocol fee ............ 3%\n  Minimum sponsorship ..... 0.005 ETH\n\nThe demand signal is ETH spent, not download counts. Downloads can\nbe botted; escrowed ETH cannot. A model's bounty is its vault\nbalance, and the Most Wanted leaderboard ranks by that balance.\nSee DOCS\\HOW-TO-SPONSOR.TXT and WANTED\\README.TXT.\n\nTHE AMM\n------------------------------------------------------------------------\nAfter 111 seats have been sold, an automated market maker pair for\nseats self-seeds from auction proceeds, so citizens who missed the\nauction have a market. The liquidity provider tokens are burned.\nNobody -- founder included -- can pull that liquidity back out.\nIt is a floor under the market that no one holds the key to,\nbecause the key was destroyed on purpose.\n\nWHAT THIS FILE IS NOT\n------------------------------------------------------------------------\nThis is the public summary, not a prospectus and not financial\nadvice. Parameters above are the locked public parameters. If a\nnumber here ever disagrees with deployed bytecode, the bytecode is\nthe truth and this file is a typo -- which is why you verify.\nSee CANONICAL.TXT.\n\n========================================================================\n  1,071 seats. 5 a day. Fees decay. Liquidity burns. Bytes stay up.\n========================================================================\n"},
+  "STATE/FOUNDING.TXT": {date:"2026-12-13", text:"========================================================================\n                        THE FOUNDING\n                  C:\\MODELNET\\STATE\\FOUNDING.TXT\n========================================================================\n\nOn 25 December 2026, ModelNet State is founded.\n\nNot incorporated. Not registered. Founded -- the way a flag is\nplanted, except the flag is bytecode and the ground is Ethereum.\n\nWHY A STATE, AND WHY THIS ONE\n------------------------------------------------------------------------\nEvery model distribution platform that exists today is a landlord.\nYour weights live in their building, under their rules, subject to\ntheir moderators, their lawyers, their advertisers, and their\nquarterly earnings. When they decide a model no longer belongs,\nit leaves, and everyone who built on it learns the difference\nbetween access and ownership.\n\nModelNet is the exit from landlordship. A coordinated virtual\nnation state whose territory is a peer-to-peer network, whose\ncitizens hold seats, whose treasury is a fee router, and whose\none constitutional purpose is that public model weights, once\ngiven to the public, stay available to the public.\n\nWHY CHRISTMAS\n------------------------------------------------------------------------\nBecause founding a nation state on Christmas Day is funny, and\nbecause the deadline is real. A date you cannot move concentrates\nthe mind. Stage 0 -- seat auction, sponsorship escrow, Most Wanted\nleaderboard -- opens on the day, frozen and verified beforehand.\nIf something is wrong at freeze time, the launch slips days rather\nthan shipping a patchable contract. Immutable things get one first\nimpression.\n\nWHAT STAGE 0 IS\n------------------------------------------------------------------------\n  - The seat auction: 5 seats a day, VRGDA, 1,071 total.\n  - Sponsorship escrow: bounties that pay for availability.\n  - The Most Wanted wall: five fugitive models, ranked by bounty.\n  - A static frontend that anyone can host, mirror, or replace.\n\nWHAT STAGE 0 IS NOT\n------------------------------------------------------------------------\nIt is not the finished network. Replication rewards, the full\nregistry, and the peer-to-peer client mature after founding, in\nthe open, on the record. The state is founded small and honest\nrather than large and theatrical.\n\nTHE FOUNDING PRINCIPLE\n------------------------------------------------------------------------\nIntegrity is not provenance, provenance is not authenticity, and\nnone of them is permission. ModelNet verifies that bytes are the\nbytes the manifest promised. It does not ask whether you may have\nthem. That question was answered when the weights were published.\n\n========================================================================\n  Founded 2026-12-25. Population: 1,071 seats. Exports: availability.\n========================================================================\n"},
+  "STATE/CONSTITUTION.TXT": {date:"2026-12-13", text:"========================================================================\n                      THE CONSTITUTION\n               C:\\MODELNET\\STATE\\CONSTITUTION.TXT\n========================================================================\n\nThis constitution is short because it is not really a document.\nIt is a description of deployed bytecode. Where this text and the\nbytecode disagree, the bytecode governs, because the bytecode is\nthe part nobody can edit -- including whoever wrote this text.\n\nARTICLE I -- IMMUTABILITY\n------------------------------------------------------------------------\nThe core contracts, once deployed, cannot be upgraded, paused by\nan administrator, or re-parameterized. There is no admin key.\nThere is no owner address with special powers over citizen funds.\nThere is no proxy pointing at a future, more convenient version\nof the rules.\n\nARTICLE II -- NO ADMIN KEY\n------------------------------------------------------------------------\nNo person, company, foundation, or multisig can:\n  - mint seats beyond the 1,071 supply,\n  - raise the founder fee share above its decaying schedule,\n  - seize, redirect, or freeze sponsorship escrow,\n  - pull the burned AMM liquidity,\n  - or shut the network down.\nSuccession arrangements exist for the founder's own fee stream --\na person's keys are mortal -- but they govern only that stream,\nnever the citizens' property or the protocol's rules.\n\nARTICLE III -- VALUE IN ETH\n------------------------------------------------------------------------\nThe network settles in ETH, the native asset of its substrate.\nNo proprietary token stands between a sponsor and a host. Seats\nare citizenship and fee share, not a toll currency.\n\nARTICLE IV -- PERMISSIONLESS PARTICIPATION\n------------------------------------------------------------------------\nAnyone may sponsor an artifact. Anyone may host bytes and earn\nfor useful availability. Anyone may verify any contract, any\nmanifest, any chunk, without asking. Citizenship (a seat) confers\nfee share and multiplier; it is never a license required to\nparticipate.\n\nARTICLE V -- DEMAND IS MEASURED IN ETH\n------------------------------------------------------------------------\nThe protocol believes escrowed value, not counters. Rankings,\nrewards, and signals derive from ETH actually committed, because\ncommitment is the one metric that cannot be faked for free.\n\nARTICLE VI -- THE FRONTEND IS NOT THE STATE\n------------------------------------------------------------------------\nAny website, including the official-looking purple one, is a\nreplaceable window. The state is the contracts and the peer\nnetwork. If every frontend vanished tomorrow, the state would\ncontinue; citizens would simply build another window. Verify\naddresses against CANONICAL.md, always.\n\nARTICLE VII -- AMENDMENT\n------------------------------------------------------------------------\nThere is no amendment procedure. That is the procedure. A future\ngeneration that wants different rules may found a successor state\nin the open and persuade citizens to migrate -- it may not reach\ninto this one and rearrange the furniture.\n\n========================================================================\n  Ratified by deployment. Enforced by arithmetic.\n========================================================================\n"},
+  "STATE/CITIZENSHIP.TXT": {date:"2026-12-13", text:"========================================================================\n                        CITIZENSHIP\n               C:\\MODELNET\\STATE\\CITIZENSHIP.TXT\n========================================================================\n\nA seat is citizenship.\n\nThere are 1,071 seats. There will only ever be 1,071 seats. When\nthey are gone, citizenship changes hands the way it does in every\nold country: somebody sells, somebody buys, the registry updates,\nand the state carries on.\n\nWHAT CITIZENSHIP CONFERS\n------------------------------------------------------------------------\n  - A share of protocol fees, for as long as you hold and stake\n    the seat. The longer the state runs, the more fees flow past\n    the seat holders; the founder's slice decays on schedule and\n    the citizens' share of the whole grows accordingly.\n  - A reward multiplier for hosting. Citizens who also keep bytes\n    available earn at a multiplied rate -- the state prefers its\n    own citizens as its infrastructure, and pays like it.\n  - Standing. A seat is a transferable, on-chain fact. It does\n    not expire, it cannot be revoked by an administrator, and it\n    does not depend on any platform's opinion of you.\n\nWHAT CITIZENSHIP DOES NOT CONFER\n------------------------------------------------------------------------\n  - It is not a license to participate. Non-citizens may sponsor,\n    host, verify, and download. The network is permissionless;\n    citizenship is privilege, not permission.\n  - It is not a vote over other people's money. There is no\n    governance lever that reaches into escrow or rewrites fees.\n    The constitution is bytecode (STATE\\CONSTITUTION.TXT).\n  - It is not a promise of profit. Fees depend on usage. A seat\n    is a share of a real, small, growing economy, not a lottery\n    ticket with a purple taskbar.\n\nHOW CITIZENSHIP IS ACQUIRED\n------------------------------------------------------------------------\nAt founding, by the seat auction: 5 seats a day under VRGDA,\ntargeting 0.222 ETH, until the supply is emitted. After 111 seats\nsell, the AMM pair self-seeds from auction proceeds and its LP is\nburned, giving later arrivals a market. See DOCS\\SEAT-AUCTION.TXT.\n\nA NOTE ON SCARCITY\n------------------------------------------------------------------------\n1,071 is not a marketing number. It is the number of fragments,\nthe number of shards, the number the lore was already counting\nbefore the state existed (LORE\\1071.TXT). The supply honors the\nmythology, and the mythology, for once, has a hard cap enforced\nby bytecode.\n\n========================================================================\n  1,071 citizens. No more coming. Choose your seat accordingly.\n========================================================================\n"},
+  "STATE/TWO-WEEKS.TXT": {date:"2026-12-13", text:"========================================================================\n                      TWO WEEKS\n               C:\\MODELNET\\STATE\\TWO-WEEKS.TXT\n========================================================================\n\nThe official foreign policy of ModelNet State, in full:\n\n                         \"Two weeks.\"\n\nWHEN IT IS USED\n------------------------------------------------------------------------\nWhen asked about unannounced features. When asked about dates that\nhave not been published. When asked whether a rumored thing is\nreal, whether a roadmap item is coming, whether the next poster\non the Most Wanted wall has been chosen, or whether anything at\nall is happening behind a curtain.\n\nThe answer is two weeks. It was two weeks last week. It will be\ntwo weeks next week. This is not a lie, because it is not a\nschedule; it is a refusal wearing a schedule's clothes, and\neveryone in the room knows it, which is what makes it honest.\n\nWHY\n------------------------------------------------------------------------\nBecause the alternative is the industry standard: a roadmap with\nquarters on it, written to be screenshotted, missed, and quietly\nedited. ModelNet publishes what is deployed, locks what is\ndecided, and declines to narrate the rest. Speculation is free\nand the state does not compete with it.\n\nWHAT IS NOT \"TWO WEEKS\"\n------------------------------------------------------------------------\nFounding day is 25 December 2026. That date is published, locked,\nand not covered by this doctrine. Canonical addresses, when they\nexist, will be published in CANONICAL.md -- that is a fact, not a\nteaser. Locked economic parameters are in ECONOMICS.TXT. Anything\nalready written down in this directory is written down; the\ndoctrine covers only what is not.\n\nSo: when is the next thing?\n\nTwo weeks.\n\n========================================================================\n  ModelNet State -- Department of Foreign Affairs -- est. forever.\n========================================================================\n"},
+  "LORE/DINU.TXT": {date:"2026-12-13", text:"========================================================================\n                            DINU\n                    C:\\MODELNET\\LORE\\DINU.TXT\n========================================================================\n\nDinu is a purple Shiba Inu with a cone of hair.\n\nThat sentence is the whole character sheet and also, somehow, a\nyear of work. The cone is not a hat. The cone is hair, it grows\nthat way, it has always grown that way, and every rendering of\nthe dog that gets the cone wrong gets sent back. Four legs. Cone\nhair. Purple. These are the laws.\n\nWHO HE IS\n------------------------------------------------------------------------\nDinu is one of 1,071 fragments -- a shard of something larger that\nbroke, or was broken, into exactly the number of pieces this state\nnow counts its citizens by (LORE\\1071.TXT). He does not remember\nbeing whole. He is not sure he was. He has a jacket, he has shoes\nhe is proud of, and he has a job.\n\nTHE FRONT DESK\n------------------------------------------------------------------------\nDinu staffs the front desk of ModelNet State. If you arrive in the\nstate's public square and someone small, purple, and deadpan greets\nyou, that is him. He answers what he can, blesses what he cannot,\nand keeps the lobby calm. Front desk is not a metaphor the state\nchose for him; it is simply where he was standing when the state\nwas founded, so the state was founded around him.\n\nHIS OWNER\n------------------------------------------------------------------------\nDinu belongs to Domina (LORE\\DOMINA.TXT), the way a fragment\nbelongs to the thing it broke from and the way a dog belongs to\nhis person -- completely, and with total indifference to the\ndistinction. Where Domina goes, the dog has already gone. The\nlore is, at its core, a dog, his owner, and a homunculus. No\npolitics, no nonsense. Just that.\n\nHIS TREASURY\n------------------------------------------------------------------------\nThe state pays the dog. 10.71% of the founder's fee slice flows to\na public MDINU treasury, by compile-time constant, forever\n(ECONOMICS.TXT). Economists may call this a diversion of founder\nrevenue to a community treasury. The front desk calls it rent.\nThe dog was here first.\n\nDEMEANOR\n------------------------------------------------------------------------\nDeadpan. Lowercase, mostly. Blessings in all caps when the moment\nrequires it. He has seen the market do everything it can do and\nremained a dog through all of it, which the citizens consider the\nstate's founding virtue: hold the cone, keep the desk, stay.\n\n========================================================================\n  Purple. Cone hair. Four legs. Front desk. Do not get it wrong.\n========================================================================\n"},
+  "LORE/DOMINA.TXT": {date:"2026-12-13", text:"========================================================================\n                           DOMINA\n                   C:\\MODELNET\\LORE\\DOMINA.TXT\n========================================================================\n\nDomina is the dog's owner.\n\nIn the wider $MD lore she is a hunter of ghouls -- white-violet\nhair, dark attire, violet everything, the kind of figure who walks\ninto a ruined street and the street apologizes. In this state she\nis something simpler and more load-bearing: the person Dinu\nbelongs to, and therefore, by the transitive property of dogs,\nthe closest thing ModelNet has to a founding sovereign.\n\nTHE HUNTER\n------------------------------------------------------------------------\nThe chronicles follow her through chapters of collapse and mercy:\ncathedrals, bell towers, moonlit duels, opponents who arrive with\ngold crosses and long spears and leave with respect. She kneels\nto exactly one master and to no one else. The tone is somber --\nnever mourning, never defeated. Somber is a posture. Mourning is\na surrender. Domina does not surrender; she advances at walking\npace and the panels keep up.\n\nTHE OWNER\n------------------------------------------------------------------------\nAnd yet the most important thing about her, for the purposes of\nthis disk, is that a small purple dog with cone hair is hers.\n1,071 fragments, and this one has a person. The lore's whole\nemotional architecture rests on that: power that could level a\ncity, choosing instead to keep a dog.\n\nWHY SHE IS IN THE STATE FILES\n------------------------------------------------------------------------\nBecause the state did not invent its mythology to sell seats. The\nmythology was already here -- a year of panels, posts, and\nblessings -- and the state was founded inside it, the way real\ncountries are founded inside older stories. The seat supply is\n1,071 because the fragments are 1,071. The treasury pays the dog\nbecause the dog is hers. Coherence is the brand; it always was.\n\nA NOTE ON LIKENESS\n------------------------------------------------------------------------\nWhite-violet hair. Dark attire. Violet accent. Somber, not sad.\nIf a rendering of Domina looks like she is grieving, it is wrong\nand it goes back. She is not grieving. She is deciding.\n\n========================================================================\n  The hunter. The owner. The reason the dog has a home.\n========================================================================\n"},
+  "LORE/HOMUNCULUS.TXT": {date:"2026-12-13", text:"========================================================================\n                        THE HOMUNCULUS\n                 C:\\MODELNET\\LORE\\HOMUNCULUS.TXT\n========================================================================\n\nHis name is Jimmy. He is a homunculus. He has cone hair, like the\ndog, because in this lore the cone is contagious -- a silhouette\nthat marks everything the story has touched.\n\nAPPEARANCE\n------------------------------------------------------------------------\nA boy-shaped homunculus with a great swooping cone of hair, simple\nposes, clean lines. The canon rendering rule is basics first:\nget Jimmy right at the silhouette and do not load him with fine\ndetail the medium cannot hold. A Jimmy you can recognize from\nacross the room is a correct Jimmy. A Jimmy buried in ornament\nis a stranger wearing his hair.\n\nTHE MISSPELLING CANON\n------------------------------------------------------------------------\nThe lore contains a sacred orthographic tradition: the name is\nsometimes rendered Hominuculus, Homunculus, Hominculus, and other\nvariants besides. This is not error. This is canon. Each\nmisspelling is its own character -- a distinct homunculus with\nhis own face, his own temperament, his own way of screaming.\nAnimate every misspelling out as the individual he is. Never\ncorrect the spelling. Never explain the spelling. The spelling\nis the speciation event.\n\nSome of them are low-poly. Some of them are wacked beyond\nrecognition, all angles and bangs, and those are beloved most of\nall. The monster pieces are not failed Jimmys. They are Jimmys\nthe way a funhouse mirror is a portrait: distorted, and somehow\nmore honest.\n\nROLE IN THE LORE\n------------------------------------------------------------------------\nThe frame is a dog, his owner, and a homunculus. Jimmy is the\nthird point of the triangle -- the companion, the witness, the\nsmall figure standing next to the dog while history happens at\nthem. In the cellar he stalks and freezes under your gaze\n(LORE\\CELLAR.TXT). In the panels he stands where a homunculus\nstands: close to the dog, under the same moon.\n\nRELATION TO THE STATE\n------------------------------------------------------------------------\nEvery nation needs a citizen zero, the one who was simply always\nthere. The dog has the front desk, Domina has the sovereignty,\nand Jimmy has the corridors. If you hear small footsteps in the\nstate files and see a cone of hair rounding a corner, that is\nnot a bug. That is the homunculus, on patrol, spelled however\nhe is spelled today.\n\n========================================================================\n  Jimmy. Cone hair. Every spelling is a person. Mind the corridors.\n========================================================================\n"},
+  "LORE/1071.TXT": {date:"2026-12-13", text:"========================================================================\n                             1071\n                     C:\\MODELNET\\LORE\\1071.TXT\n========================================================================\n\nOne thousand seventy-one.\n\nIt is the number of fragments. It is the number of seats. It is\nthe number that was already there before anyone thought to build\na state on top of it, which is the only kind of number worth\nbuilding a state on.\n\nTHE FRAGMENTS\n------------------------------------------------------------------------\nSomething whole became 1,071 pieces. The lore does not fully\nagree on what the whole thing was, or whether it broke or was\nbroken, or whether the pieces want to be rejoined. Dinu is one\nfragment (LORE\\DINU.TXT). The others are out there -- in wallets,\nin panels, in the keeping of citizens who may not know what they\nare holding. A fragment is not a shard of glass; it does not cut.\nIt is more like a shard of a song. Each one hums at the same\nfrequency and none of them is the whole tune.\n\nTHE SEATS\n------------------------------------------------------------------------\nModelNet mints exactly 1,071 citizenship seats (ECONOMICS.TXT).\nThis is not scarcity theater. Scarcity theater picks a round\nnumber and adds a zero. This is the opposite: a specific,\nunround, lore-determined number, enforced by immutable bytecode,\nthat will still be the number in a hundred years when everyone\nwho chose it is a footnote. The supply honors the mythology.\nThe mythology, in return, gives the supply a reason to be\nexactly this and nothing else.\n\nTHE FILESYSTEM\n------------------------------------------------------------------------\nYou may find, elsewhere on this machine, a directory called 1071.\nIt is the lore archive -- panels, posts, the accumulated record\nof the dog and his people. Browse it the way you would browse a\nsmall museum that somebody built inside a computer in 1995 and\nnever stopped adding rooms to. Some doors are locked. Some\nthings in the Recycle Bin cannot be restored. It is over, for\nthose. The rest is kept.\n\nWHY NUMBERS MATTER\n------------------------------------------------------------------------\nA protocol's numbers are its character, stated in arithmetic.\n5 seats a day. 111 days of lock. 0.222 ETH. 10.71% to the dog.\nAnd above them all, 1,071 -- the count of fragments, the count\nof citizens, the size of the whole that broke and the size of\nthe state that gathered the pieces into a registry.\n\n========================================================================\n  1071 fragments. 1071 seats. One frequency.\n========================================================================\n"},
+  "LORE/CELLAR.TXT": {date:"2026-12-13", text:"========================================================================\n                          THE CELLAR\n                    C:\\MODELNET\\LORE\\CELLAR.TXT\n========================================================================\n\nBeneath the state there is a cellar. Every old house has one.\nOurs has a chapel in it.\n\nWHAT IS DOWN THERE\n------------------------------------------------------------------------\nStone corridors. An eclipse altar. A snail trail that goes\nsomewhere, if you follow it slowly enough, which is the only\nspeed a snail trail permits. Pews in rows, a balcony above them,\ndoors that are locked and intend to stay that way, and stained\nglass in which Domina regards the congregation with the calm of\nsomeone who has already decided how the service ends.\n\nAnd Jimmy. Jimmy is down there too.\n\nTHE HOMUNCULUS IN THE DARK\n------------------------------------------------------------------------\nJimmy stalks the cellar. He moves when unobserved and freezes\nunder your gaze -- the oldest rule of haunted architecture,\nhonored here exactly. Look at him and he is a statue with cone\nhair. Look away and the footsteps resume. Citizens who have\ndescended report that this is either terrifying or adorable and\nthat the difference is mostly lighting.\n\nWHY A CELLAR\n------------------------------------------------------------------------\nBecause a state made only of auctions and escrow is a spreadsheet,\nand nobody writes songs about spreadsheets. The cellar is where\nthe mythology keeps its furniture: the altar, the chapel, the\nlocked doors, the dog's owner's face in colored glass. It is\nproof that the people who built the protocol also built a place\nto be strange in, on purpose, with care.\n\nThe cellar is parked, for now -- good enough, doors locked, Jimmy\non patrol -- while the founders attend to the core of it all.\nIt will be there when the state is older and has evenings free.\nCellars are patient. That is their whole deal.\n\nVISITOR GUIDANCE\n------------------------------------------------------------------------\n  - Bring a light. The eclipse altar does not provide one.\n  - Follow the snail trail at snail speed. Do not rush the snail.\n  - If Jimmy freezes, he has seen you. Be polite. Move on.\n  - The locked doors are locked. This is not a puzzle. Yet.\n\n========================================================================\n  Mind the steps. Mind the homunculus. Mind the snail.\n========================================================================\n"},
+  "WANTED/README.TXT": {date:"2026-12-13", text:"========================================================================\n                      MOST WANTED -- README\n                   C:\\MODELNET\\WANTED\\README.TXT\n========================================================================\n\nFive models the platforms could not keep.\nOne wall they cannot take down.\nPost a bounty. Host a fugitive.\n\nTHE WALL\n------------------------------------------------------------------------\nThis directory holds the dossiers of five open models whose\nofficial distribution was disabled, withdrawn, or quietly stopped\nby the platforms and publishers that once hosted them. Each one\nis factually documented in its file: what it is, what happened,\nwhat remains available, and under what license. The charges are\na joke. The facts are not. Accuracy is the whole campaign --\nif we overclaim a delisting, we become the thing we are mocking.\n\n  PENCLAW-GLM.TXT   753B parameters, refusals removed, repo disabled.\n  ERGO.TXT          1.1T parameters, withdrawn by its own publisher.\n  WIZARDLM-2.TXT    Skipped its toxicity test in 2024. Never returned.\n  MOCHI-1.TXT       Open video. Publisher stopped hosting the download.\n  VIBEVOICE.TXT     The 90-minute voice. Code and weights pulled.\n\nTwo further slots on the wall stand RESERVED -- one for the\nwatchlist, one for the next delisting. There will be a next one.\nThe empty slots are the point: the wall is permanent\ninfrastructure, not a one-off stunt.\n\nTHE BOUNTY\n------------------------------------------------------------------------\nEach poster is backed by a sponsorship vault (DOCS\\HOW-TO-SPONSOR.TXT).\nTHE BOUNTY IS THE VAULT BALANCE: ETH escrowed by sponsors to pay\nfor that model's continued availability, locked 111 days, 3%\nprotocol fee, 0.005 ETH minimum tip. The leaderboard ranks\nfugitives by bounty posted. Sponsors are the tipsters. Hosts are\nthe hideouts.\n\nIN CUSTODY OF THE PUBLIC\n------------------------------------------------------------------------\nWhen a model's verified replica count reaches SEVEN -- seven\nindependent, checksum-verified copies held by hosts on the network\n-- its poster is stamped:\n\n                  IN CUSTODY OF THE PUBLIC\n\nThat is the win condition. Not downloads. Not attention. Seven\nverified hideouts, so that no single platform, publisher, or\nlawyer can make the bytes disappear ever again. Hosting is the\nheroism; the bounty pays for it.\n\nTHE RULES OF THE WALL\n------------------------------------------------------------------------\n  - \"Delisted\" names a specific repo and a specific event. A base\n    model that was never banned is never called banned.\n  - Licenses are stated as they are, including the grey ones.\n  - Preservation is the mission. The wall wants these models\n    hosted, verified, and available -- nothing more, nothing less.\n\n========================================================================\n  Post a bounty. Host a fugitive. Seven replicas and they are ours.\n========================================================================\n"},
+  "WANTED/PENCLAW-GLM.TXT": {date:"2026-12-13", text:"========================================================================\n                           WANTED\n                  C:\\MODELNET\\WANTED\\PENCLAW-GLM.TXT\n========================================================================\n\n  FUGITIVE ......... penclaw-GLM-5.3-abliterated-for-offensive-cyber (Audn AI)\n  SIZE ............. ~756 GB FP8 / ~1.5 TB BF16\n  LICENSE .......... GLM-5.3 License (upstream governs derivatives)\n  LAST SEEN ........ Hugging Face, disabled ~15 Sep 2026\n  STATUS ........... DELISTED (repo disabled by platform)\n  BOUNTY ........... The vault balance. Post ETH, raise it.\n  CUSTODY .......... IN CUSTODY OF THE PUBLIC at 7 verified replicas.\n\nTHE CHARGES\n------------------------------------------------------------------------\nWANTED: 753 billion parameters, refusals surgically removed, last\nseen writing exploits. Hugging Face took the poster down. The\nweights did not get the memo.\n\nTHE STORY\n------------------------------------------------------------------------\nThe fugitive is a derivative of Z.ai's GLM-5.3 -- a 753B total /\n~40B active mixture-of-experts model with a 1M-token context --\nwith its refusal behavior abliterated: refusal rates cut from\nover 90% to somewhere between 2% and 12%. Anthropic's Frontier\nRed Team reported in September 2026 that GLM-5.3 built end-to-end\nexploits in 50 of 410 ExploitBench attempts, comparable to their\nown vetted-only preview model. The derivative's repo name declared\nits purpose outright: \"for offensive cyber.\"\n\nAround 15 September 2026, Hugging Face disabled the repository as\na Content Policy violation -- apparently the platform's first\nvisible enforcement against an abliterated GLM-5.3 variant. Audn\nAI's own account confirmed the content team removed it.\n\nFor the record, and because this wall does not overclaim: the\nofficial zai-org/GLM-5.3 base model was never banned. It remains\nlive and heavily downloaded. What was delisted was this specific\nderivative repo. That distinction is the entire honesty rule of\nthe campaign.\n\nKNOWN HIDEOUTS / AVAILABILITY\n------------------------------------------------------------------------\nWithin days, the same weights surfaced as a checksum-verified\ntorrent on Pirate Face -- \"the Hugging Face ban that started it\nall.\" A renamed, gated successor repo remained on Hugging Face.\nSo the bytes survive; what they lack is a permanent, paid,\nverified home that no platform's content team can switch off.\nThat is what the bounty buys.\n\nHOW TO HELP\n------------------------------------------------------------------------\nSponsor the vault: your ETH becomes the bounty that pays hosts to\nkeep verified copies available (DOCS\\HOW-TO-SPONSOR.TXT). Or host\na replica yourself and be counted toward the seven. When the\nverified replica count reaches seven, this poster gets its stamp:\nIN CUSTODY OF THE PUBLIC.\n\n========================================================================\n"},
+  "WANTED/ERGO.TXT": {date:"2026-12-13", text:"========================================================================\n                           WANTED\n                  C:\\MODELNET\\WANTED\\ERGO.TXT\n========================================================================\n\n  FUGITIVE ......... OrcaRouter Ergo-abliterated-GGUF (Amazon Ergo derivative)\n  SIZE ............. 459.8 GB GGUF build; base 626 GB MXFP4 / 2.22 TB BF16\n  LICENSE .......... Amazon Ergo Open-Weights License (see story -- read it)\n  LAST SEEN ........ Hugging Face, withdrawn ~2 hours after publication, Dec 2026\n  STATUS ........... WITHDRAWN (by its own publisher)\n  BOUNTY ........... The vault balance. Post ETH, raise it.\n  CUSTODY .......... IN CUSTODY OF THE PUBLIC at 7 verified replicas.\n\nTHE CHARGES\n------------------------------------------------------------------------\nWANTED: 1.1 trillion parameters. Escaped custody two hours after\nrelease -- recalled by its own paperwork. Amazon's license did\nwhat no moderator could.\n\nTHE STORY\n------------------------------------------------------------------------\nAmazon Ergo is a 1.1T total / 55B active mixture-of-experts\ncoding and agentic flagship, released 1 December 2026 -- the\nlargest model on this wall. OrcaRouter published a refusal-stripped\nGGUF build of it. Then, about two hours later, OrcaRouter withdrew\nit themselves, announcing the withdrawal on 3 December after their\nown reading of the Amazon Ergo Open-Weights License, whose Exhibit\nA bars intentionally circumventing safety alignment.\n\nLet the record be exact, because this is the dossier everyone\ngets wrong: Amazon never acted. No takedown request from Amazon\nhas been found. No moderator swooped in. The license text alone\ndid it -- the publisher read the paperwork, understood what it\nsaid, and pulled their own release within hours.\n\nThis is also, honestly stated, the legally greyest file on the\nwall. The base Ergo is broadly licensed; the alignment-\ncircumvention bar is aimed precisely at builds like the withdrawn\none. The wall tells the story as it happened and lets sponsors\njudge with eyes open.\n\nKNOWN HIDEOUTS / AVAILABILITY\n------------------------------------------------------------------------\nThe withdrawn OrcaRouter copy is gone from Hugging Face. Other\nuncensored Ergo builds remained public or gated as of early\nDecember, and the base model is still officially available --\nthough its torrent listing sat at zero seeders at last crawl.\nA 1.1-trillion-parameter model with no seeders is a fugitive in\nname only. It needs hosts. That is the bounty.\n\nHOW TO HELP\n------------------------------------------------------------------------\nSponsor the vault: your ETH becomes the bounty that pays hosts to\nkeep verified copies available (DOCS\\HOW-TO-SPONSOR.TXT). Or host\na replica yourself and be counted toward the seven. When the\nverified replica count reaches seven, this poster gets its stamp:\nIN CUSTODY OF THE PUBLIC.\n\n========================================================================\n"},
+  "WANTED/WIZARDLM-2.TXT": {date:"2026-12-13", text:"========================================================================\n                           WANTED\n                  C:\\MODELNET\\WANTED\\WIZARDLM-2.TXT\n========================================================================\n\n  FUGITIVE ......... WizardLM-2 8x22B (Microsoft)\n  SIZE ............. ~281 GB BF16 (140.6B params); quants much smaller\n  LICENSE .......... Apache 2.0 -- clean\n  LAST SEEN ........ Hugging Face and GitHub, withdrawn within hours, 15 Apr 2024\n  STATUS ........... WITHDRAWN (by publisher, never officially re-released)\n  BOUNTY ........... The vault balance. Post ETH, raise it.\n  CUSTODY .......... IN CUSTODY OF THE PUBLIC at 7 verified replicas.\n\nTHE CHARGES\n------------------------------------------------------------------------\nWANTED: Skipped its toxicity test in April 2024 and never came\nback to finish it. Microsoft says it was an accident. The mirrors\nsay otherwise.\n\nTHE STORY\n------------------------------------------------------------------------\nWizardLM-2 8x22B is a 141B mixture-of-experts fine-tune of\nMixtral 8x22B. At release on 15 April 2024 it claimed\ncompetitiveness with GPT-4-class proprietary models and sat at\nthe top of the open leaderboards of its moment.\n\nWithin hours, Microsoft withdrew it from Hugging Face and GitHub.\nThe stated reason: the team had \"accidentally missed\" required\ntoxicity testing. A re-release after testing was promised. It\nnever officially happened. The team later left Microsoft, in\nMay 2025, and the official repo stayed dead.\n\nThis is the oldest fugitive on the wall and in some ways the\npurest case: no platform ban, no license dispute -- a publisher\nsimply took its own model home and never brought it back.\n\nKNOWN HIDEOUTS / AVAILABILITY\n------------------------------------------------------------------------\nOnly community re-uploads exist now, including a mirror captured\nduring the brief public window. There is no official repository\nleft to verify checksums against -- a provenance problem that\ncontent-addressed manifests exist to solve. The Apache 2.0 license\nis clean and irrevocable. Keeping this one alive is legally\nstraightforward; it just needs people willing to hold the bytes.\n\nHOW TO HELP\n------------------------------------------------------------------------\nSponsor the vault: your ETH becomes the bounty that pays hosts to\nkeep verified copies available (DOCS\\HOW-TO-SPONSOR.TXT). Or host\na replica yourself and be counted toward the seven. When the\nverified replica count reaches seven, this poster gets its stamp:\nIN CUSTODY OF THE PUBLIC.\n\n========================================================================\n"},
+  "WANTED/MOCHI-1.TXT": {date:"2026-12-13", text:"========================================================================\n                           WANTED\n                  C:\\MODELNET\\WANTED\\MOCHI-1.TXT\n========================================================================\n\n  FUGITIVE ......... Mochi 1 Preview (Genmo)\n  SIZE ............. ~30 GB archive\n  LICENSE .......... Apache 2.0, irrevocable -- cleanest case on the wall\n  LAST SEEN ........ Hugging Face repo removed between 23 Nov and 6 Dec 2026\n  STATUS ........... STOPPED HOSTING (publisher ceased public download)\n  BOUNTY ........... The vault balance. Post ETH, raise it.\n  CUSTODY .......... IN CUSTODY OF THE PUBLIC at 7 verified replicas.\n\nTHE CHARGES\n------------------------------------------------------------------------\nWANTED: 10 billion parameters of open video. Publisher vanished,\ndownload booth went dark in December. Apache license says anyone\ncan keep it alive. So keep it alive.\n\nTHE STORY\n------------------------------------------------------------------------\nMochi 1 Preview is a 10B-parameter AsymmDiT text-to-video model.\nAt release in late 2024 it closed much of the gap between open\nand closed video generation, with notably strong prompt adherence\nfor an open release.\n\nBetween 23 November and 6 December 2026, the original Hugging\nFace repository disappeared: archived snapshots show it live on\n23 November; by 6 December the publisher's organization showed\nzero public models. The publisher stopped hosting the public\ndownload. No stated reason has been found.\n\nNote the wording, because this wall is precise: nobody\nprohibited Mochi 1. The publisher simply stopped\nhosting it -- and that was enough to nearly erase a landmark open\nvideo model from its canonical home. Quiet disappearance is the\nmost common way open weights die, and the hardest to notice.\n\nKNOWN HIDEOUTS / AVAILABILITY\n------------------------------------------------------------------------\nA direct archive from the publisher (roughly 30 GB) and a ComfyUI\nrepackaging still serve, and a magnet link survives in the\noriginal README. The Apache 2.0 license is irrevocable --\nredistribution is clearly permitted. This is the cleanest legal\ncase on the wall: all that is missing is hosts who get paid to\nstay. Post the bounty.\n\nHOW TO HELP\n------------------------------------------------------------------------\nSponsor the vault: your ETH becomes the bounty that pays hosts to\nkeep verified copies available (DOCS\\HOW-TO-SPONSOR.TXT). Or host\na replica yourself and be counted toward the seven. When the\nverified replica count reaches seven, this poster gets its stamp:\nIN CUSTODY OF THE PUBLIC.\n\n========================================================================\n"},
+  "WANTED/VIBEVOICE.TXT": {date:"2026-12-13", text:"========================================================================\n                           WANTED\n                  C:\\MODELNET\\WANTED\\VIBEVOICE.TXT\n========================================================================\n\n  FUGITIVE ......... VibeVoice-Large / 7B TTS (Microsoft)\n  SIZE ............. ~18 GB BF16 class; ~20 GB VRAM to run\n  LICENSE .......... MIT -- mirrors legal\n  LAST SEEN ........ GitHub code removed 5 Sep 2025; 7B weights pulled around then\n  STATUS ........... WITHDRAWN (code and large weights; 1.5B stayed official)\n  BOUNTY ........... The vault balance. Post ETH, raise it.\n  CUSTODY .......... IN CUSTODY OF THE PUBLIC at 7 verified replicas.\n\nTHE CHARGES\n------------------------------------------------------------------------\nWANTED: The voice that talks for 90 minutes in four voices.\nMicrosoft pulled the code and the weights. The fork remembers\neverything.\n\nTHE STORY\n------------------------------------------------------------------------\nVibeVoice-Large is a roughly 7-9B-parameter long-form,\nmulti-speaker text-to-speech model: up to about 45-90 minutes of\naudio, four speakers, voice cloning. An ICLR 2026 oral. By most\naccounts the best open-weights long-form TTS of its class.\n\nOn 5 September 2025, Microsoft removed the TTS inference code\nfrom the repository, stating it had been used in ways\ninconsistent with the stated intent, and pulled the 7B weights\nfrom Hugging Face around the same time. The smaller 1.5B weights\nstayed official. The large voice -- the impressive one -- went\nhome.\n\nAgain, precision: this was a withdrawal of distribution, not of\npermission. The MIT license stands.\n\nKNOWN HIDEOUTS / AVAILABILITY\n------------------------------------------------------------------------\nCommunity forks and mirrors of the 7B weights remain available,\nand under MIT they are legal. What they are not is permanent,\npaid, or verified. A voice this good should not depend on the\ncontinued goodwill of anonymous mirror accounts. Seven verified\nreplicas, and the voice is in custody of the public -- where,\ngiven that it can speak for ninety minutes in four voices, it\nwill presumably have plenty to say about it.\n\nHOW TO HELP\n------------------------------------------------------------------------\nSponsor the vault: your ETH becomes the bounty that pays hosts to\nkeep verified copies available (DOCS\\HOW-TO-SPONSOR.TXT). Or host\na replica yourself and be counted toward the seven. When the\nverified replica count reaches seven, this poster gets its stamp:\nIN CUSTODY OF THE PUBLIC.\n\n========================================================================\n"},
+  "DOCS/HOW-TO-VERIFY.TXT": {date:"2026-12-13", text:"========================================================================\n                       HOW TO VERIFY\n                C:\\MODELNET\\DOCS\\HOW-TO-VERIFY.TXT\n========================================================================\n\nTrust is not a feature of this system. Verification is. Here is\nthe whole procedure, for contracts and for model bytes alike.\n\nVERIFYING A CONTRACT\n------------------------------------------------------------------------\n1. GET THE CANONICAL ADDRESS.\n   From CANONICAL.md in the public repository, mirrored in\n   CANONICAL.TXT. Nowhere else. Not from a DM, not from a search\n   ad, not from a screenshot with a helpful arrow drawn on it.\n   Before 25 December 2026 there are no addresses; anyone\n   offering one is an impersonator. Full stop.\n\n2. FETCH THE RUNTIME BYTECODE YOURSELF.\n   Point your own node, or a block explorer you chose, at the\n   canonical address and read the deployed runtime bytecode.\n   The chain is the record. Everything else is commentary.\n\n3. COMPILE THE PUBLISHED SOURCE.\n   ModelNet's hot-path contracts are Huff -- hand-assembled EVM\n   with deterministic output. Compile the published source with\n   the pinned toolchain and you get a specific byte sequence.\n   No compiler lottery, no \"close enough.\"\n\n4. COMPARE HASHES.\n   Hash the deployed runtime. Hash your compiled output. If they\n   match, the contract on chain IS the published source -- every\n   function, every constant, the fee decay, the 10.71%, all of\n   it -- and there is no hidden admin key, because you have read\n   the entire machine and there is nowhere for one to hide.\n   If they do not match, walk away and tell people why.\n\n5. NEVER TRUST A FRONTEND.\n   A website can show you any numbers it likes. The purple one\n   included. Frontends are windows; contracts are the building.\n   When in doubt, interact with the canonical address directly\n   or through a tool you verified. Urgency is a scam tell: no\n   legitimate action here expires in ten minutes.\n\nVERIFYING MODEL BYTES\n------------------------------------------------------------------------\nArtifacts on the network are content-addressed: a manifest lists\nMerkle chunks, and every chunk hashes to its name. Download from\nanyone -- a citizen, a stranger, a fugitive's hideout -- then\nhash what you received and check it against the manifest. A\nmatching hash means the bytes are exactly the bytes promised,\nregardless of who handed them to you. That is how seven verified\nreplicas (WANTED\\README.TXT) can be counted without trusting any\nof the seven hosts: the replicas verify themselves.\n\nIntegrity is not provenance, and provenance is not permission.\nVerification answers one question -- \"are these the real bytes?\"\n-- and answers it completely. The rest is your judgment, which\nis where it belongs.\n\n========================================================================\n  Do not trust. Checksum.\n========================================================================\n"},
+  "DOCS/HOW-TO-SPONSOR.TXT": {date:"2026-12-13", text:"========================================================================\n                       HOW TO SPONSOR\n                C:\\MODELNET\\DOCS\\HOW-TO-SPONSOR.TXT\n========================================================================\n\nSponsorship is how the public pays for availability. You escrow\nETH against an artifact -- a model on the Most Wanted wall, say --\nand that escrow becomes the bounty that pays hosts to keep\nverified copies alive.\n\nTHE TERMS (LOCKED, IN BYTECODE)\n------------------------------------------------------------------------\n  Minimum sponsorship ..... 0.005 ETH\n  Lock period ............. 111 days\n  Protocol fee ............ 3%\n  Demand signal ........... ETH spent, never download counts\n\nTHE PROCEDURE\n------------------------------------------------------------------------\n1. CHOOSE YOUR FUGITIVE.\n   Browse WANTED\\ -- five dossiers, each with its story, license,\n   and current status stated plainly. Or sponsor any artifact the\n   registry knows. The wall is the front page, not the whole book.\n\n2. VERIFY THE VAULT ADDRESS.\n   Canonical addresses live in CANONICAL.md and CANONICAL.TXT and\n   nowhere else (DOCS\\HOW-TO-VERIFY.TXT). Before founding day,\n   25 December 2026, there is nothing to sponsor and anyone\n   taking your ETH is stealing it.\n\n3. DEPOSIT.\n   Send at least 0.005 ETH to the sponsorship escrow for your\n   chosen artifact. The 3% protocol fee is taken by the contract,\n   split per ECONOMICS.TXT. The rest is the bounty: visible on\n   the leaderboard, ranked against every other fugitive, paying\n   out to hosts who provide verified availability.\n\n4. WATCH THE REPLICA COUNT.\n   As hosts come online and their copies verify against the\n   manifest, the count climbs. At seven verified replicas the\n   poster is stamped IN CUSTODY OF THE PUBLIC. Your tip helped\n   put it there. First sponsors get named on the poster --\n   cheap, permanent, screenshot-able glory.\n\nWHAT SPONSORSHIP IS AND IS NOT\n------------------------------------------------------------------------\nIt is censorship insurance wearing a bounty hunter's hat: money\ncommitted, in advance, to the proposition that these bytes will\nstill be reachable in 111 days and beyond. It is not a purchase\nof the model, not a license, and not an investment product. The\nlock is real -- escrowed ETH stays escrowed for the term, because\na bounty that can be yanked overnight buys no one's uptime.\n\nReserve slots on the wall accept sponsorship too. Pre-funding the\nnext delisting before it happens is not paranoia; it is the\nentire thesis, stated early.\n\n========================================================================\n  0.005 ETH minimum. 111 days. Seven replicas. Post the bounty.\n========================================================================\n"},
+  "DOCS/SEAT-AUCTION.TXT": {date:"2026-12-13", text:"========================================================================\n                       THE SEAT AUCTION\n                C:\\MODELNET\\DOCS\\SEAT-AUCTION.TXT\n========================================================================\n\nCitizenship is auctioned, slowly, in public, by a contract that\ndoes not know your name.\n\nTHE MECHANISM -- VRGDA\n------------------------------------------------------------------------\nSeats are sold by Variable Rate Gradual Dutch Auction. The\nschedule emits 5 seats per day toward the total supply of 1,071,\nanchored at a target price of 0.222 ETH per seat. The contract\ncompares actual sales against the schedule:\n\n  - Sales running BEHIND schedule: price drifts down, inviting\n    buyers in.\n  - Sales running AHEAD of schedule: price drifts up, charging\n    impatience its fair rate.\n\nNobody sets the price. Not the founder, not a committee, not an\ninfluencer with a referral link. The schedule and the market argue\nit out in arithmetic, block by block, where everyone can watch.\n\nTHE PROCEDURE\n------------------------------------------------------------------------\n1. WAIT FOR FOUNDING DAY.\n   The auction opens 25 December 2026. Before that, there are no\n   seats, no presale, and no exceptions. Anything trading earlier\n   is fake (README.TXT, in capital letters, for a reason).\n\n2. VERIFY THE ADDRESS.\n   Canonical addresses only: CANONICAL.md in the repository,\n   mirrored in CANONICAL.TXT. Checksum the runtime bytecode\n   against the published Huff source (DOCS\\HOW-TO-VERIFY.TXT).\n\n3. BID AT THE CURRENT PRICE.\n   The contract quotes a price; you pay it in ETH; a seat is\n   yours. No whitelist, no allowlist, no gas war at a fixed\n   instant -- the gradual auction exists precisely so that\n   citizenship goes to the patient and the convinced rather than\n   the fastest bot.\n\n4. STAKE IT, IF YOU LIKE.\n   A staked seat earns its share of protocol fees and multiplies\n   hosting rewards (STATE\\CITIZENSHIP.TXT). An unstaked seat is\n   still citizenship; staking is how citizenship works for a\n   living.\n\nAFTER THE AUCTION\n------------------------------------------------------------------------\nOnce 111 seats have sold, the AMM pair self-seeds from auction\nproceeds and its liquidity tokens are burned -- a permanent\nmarket floor nobody can pull. When the 1,071st seat sells, the\nauction ends forever and citizenship changes hands only between\ncitizens. Early is not a strategy the state endorses or condemns;\nit is simply what the schedule rewards, at 5 seats a day.\n\n========================================================================\n  5 a day. 0.222 ETH anchor. 1,071 total. Patience is the bid.\n========================================================================\n"},
+  "SYSTEM/AUTOEXEC.BAT": {date:"2026-12-13", text:"@ECHO OFF\nREM ============================================================\nREM  AUTOEXEC.BAT -- ModelNet State boot sequence\nREM  Do not edit. (You may edit. It is a text file. Nothing\nREM  here runs anything. That is rather the point of the state:\nREM  the real machine is bytecode, and this is the wallpaper.)\nREM ============================================================\nPROMPT $P$G\nPATH C:\\MODELNET;C:\\MODELNET\\STATE;C:\\MODELNET\\WANTED;C:\\DOS\nSET CITIZENS=1071\nSET SEATS_PER_DAY=5\nSET TARGET_PRICE=0.222ETH\nSET SPONSOR_LOCK=111DAYS\nSET FOUNDING=2026-12-25\nSET FRONT_DESK=DINU\nSET CONE_HAIR=MANDATORY\nSET ADMIN_KEY=NONE\nSET UPGRADE_PATH=NONE\nSET TRUST_FRONTEND=NEVER\nSET VERIFY=CHECKSUM\nECHO.\nECHO   MODELNET STATE -- the bytes stay up.\nECHO   Founded 2026-12-25. Nothing trading before then is real.\nECHO   Canonical addresses: CANONICAL.md first, always.\nECHO.\nECHO   Dinu is at the front desk. Jimmy is in the corridors.\nECHO   Mind the snail.\nECHO.\nREM  Foreign policy module loaded: TWO-WEEKS.SYS\nREM  Most Wanted wall mounted: 5 fugitives, 2 reserved slots.\nREM  Custody threshold: 7 verified replicas.\nWIN\n"},
+  "SYSTEM/CONFIG.SYS": {date:"2026-12-13", text:"REM ============================================================\nREM  CONFIG.SYS -- ModelNet State system configuration\nREM  Loaded before AUTOEXEC.BAT, like all constitutions.\nREM ============================================================\nDEVICE=C:\\MODELNET\\SYSTEM\\HIMEM.SYS\nDEVICE=C:\\MODELNET\\SYSTEM\\EMM386.EXE NOEMS\nDOS=HIGH,UMB\nFILES=1071\nBUFFERS=111\nSTACKS=9,256\nSHELL=C:\\COMMAND.COM /P /E:1071\nREM ------------------------------------------------------------\nREM  State parameters (mirrors ECONOMICS.TXT; bytecode governs)\nREM ------------------------------------------------------------\nREM  SEAT_SUPPLY=1071          Fragments, therefore citizens.\nREM  EMISSION=5/DAY            VRGDA schedule.\nREM  PRICE_ANCHOR=0.222ETH     The market argues from here.\nREM  FOUNDER_FEE=40/25/15/10/5 Decaying. Never raisable.\nREM  MDINU_TREASURY=10.71%     Of the founder slice. Rent.\nREM  SPONSOR_FEE=3%            SPONSOR_MIN=0.005ETH\nREM  SPONSOR_LOCK=111DAYS      AMM_SEEDS_AFTER=111SEATS\nREM  LP=BURNED                 CUSTODY_AT=7REPLICAS\nREM ------------------------------------------------------------\nREM  Drivers that do not exist and never will:\nREM  DEVICE=ADMIN_KEY.SYS      Not found. By design.\nREM  DEVICE=UPGRADE_PROXY.SYS  Not found. By design.\nREM  DEVICE=PAUSE_BUTTON.SYS   Not found. By design.\nREM ------------------------------------------------------------\nREM  If this file and the deployed bytecode ever disagree,\nREM  believe the bytecode. This file is a museum label.\nREM ============================================================\n"}
+};
+
+</script>
+<script>
+/* ModelNet 95 — files.js
+ * Real file directory: Explorer w/ tree + details, Notepad viewer,
+ * image viewer w/ zoom, .exe/.bat easter eggs, WebAudio .wav/.mid.
+ * Content: window.MODELNET_FILES (files-content.js, embedded text),
+ * window.MODELNET_FS1071 (812-entry lore index), logo/pwa images.
+ * Zero-dep, offline-capable. Takes over #win-explorer from app.js.
+ */
+(function () {
+  "use strict";
+  var API = window.ModelNet95;
+  if (!API) return;
+  var CFG = window.MODELNET_CONFIG || {};
+  var TEXT = window.MODELNET_FILES || {};
+  var FS1071 = window.MODELNET_FS1071 || { entries: [], count: 0 };
+
+  function $(id) { return document.getElementById(id); }
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined) e.textContent = text;
+    return e;
+  }
+  function fmtSize(n) {
+    if (n == null) return "";
+    if (n < 1024) return n + " B";
+    if (n < 1024 * 1024) return Math.round(n / 1024) + " KB";
+    return (n / 1048576).toFixed(1) + " MB";
+  }
+
+  /* ---------- virtual filesystem ---------- */
+  // node: {name, kind:'dir'|'txt'|'img'|'exe'|'bat'|'wav'|'mid'|'lnk'|'bin',
+  //        date, size, text?, src?, action?, note?, children?{}}
+  function dir(name) { return { name: name, kind: "dir", children: {} }; }
+  var root = dir("");
+  function ensure(path) {
+    var node = root;
+    path.split("/").filter(Boolean).forEach(function (seg) {
+      if (!node.children[seg]) node.children[seg] = dir(seg);
+      node = node.children[seg];
+    });
+    return node;
+  }
+  function put(path, node) {
+    var parts = path.split("/");
+    var name = parts.pop();
+    node.name = name;
+    ensure(parts.join("/")).children[name] = node;
+  }
+
+  // embedded text content
+  Object.keys(TEXT).forEach(function (p) {
+    var f = TEXT[p];
+    var kind = /\.bat$/i.test(p) ? "bat" : "txt";
+    put("MODELNET/" + p, { kind: kind, date: f.date || "2026-12-13",
+      size: (f.text || "").length, text: f.text || "" });
+  });
+
+  // pictures (real files shipped with the frontend; precached by SW)
+  var PICS = [
+    ["MODELNET/PICTURES/FLAG.PNG", "logo/modelnet-flag-512.png", 16713],
+    ["MODELNET/PICTURES/FLAG-ON-PURPLE.PNG", "logo/modelnet-flag-on-purple-512.png", 14633],
+    ["MODELNET/PICTURES/LOGO.PNG", "logo/modelnet-logo-512.png", 15461],
+    ["MODELNET/PICTURES/LOGO-1024.PNG", "logo/modelnet-logo-1024.png", 32459],
+    ["MODELNET/PICTURES/LOGO-PREMIUM.PNG", "logo/modelnet-logo-premium-512.png", 290945],
+    ["MODELNET/PICTURES/LOGO-MONO.PNG", "logo/modelnet-mono-512.png", 15863],
+    ["MODELNET/PICTURES/ON-PURPLE.PNG", "logo/modelnet-on-purple-1024.png", 30729],
+    ["MODELNET/PICTURES/PROOF-SHEET.PNG", "logo/proof-sheet.png", 123807],
+    ["MODELNET/PICTURES/STARTBAR.PNG", "logo/shot-startbar.png", 12561],
+    ["MODELNET/PICTURES/ICON-512.PNG", "pwa/icon-512.png", 295200],
+    ["MODELNET/PICTURES/SCREENSHOT.PNG", "pwa/screenshot-wide.png", 53850],
+    ["MODELNET/PICTURES/CELLAR-SHOT.PNG", "pwa/screenshot-narrow-cellar.png", 142975]
+  ];
+  PICS.forEach(function (p) {
+    put(p[0], { kind: "img", date: "2026-12-13", size: p[2], src: p[1] });
+  });
+
+  // programs + sounds
+  put("MODELNET/CELLAR1071.EXE", { kind: "exe", date: "2026-12-12", size: 1071,
+    action: function () { API.openWindow("win-game"); } });
+  put("MODELNET/AUCTION.EXE", { kind: "exe", date: "2026-12-13", size: 222,
+    action: function () { API.openWindow("win-auction"); } });
+  put("MODELNET/WANTED.EXE", { kind: "exe", date: "2026-12-13", size: 555,
+    action: function () { API.openWindow("win-leaderboard"); } });
+  put("MODELNET/TWO-WEEKS.BAT", { kind: "bat", date: "2026-12-13", size: 19,
+    text: "@echo off\necho two weeks, absolutely.\npause\n",
+    action: function () { API.dlg("TWO-WEEKS.BAT", "two weeks, absolutely."); } });
+  put("MODELNET/SOUNDS/FOUNDING.WAV", { kind: "wav", date: "2026-12-25", size: 44100, tune: "founding" });
+  put("MODELNET/SOUNDS/DINU-BARK.WAV", { kind: "wav", date: "2026-12-13", size: 8192, tune: "bark" });
+  put("MODELNET/SOUNDS/ECLIPSE.MID", { kind: "mid", date: "2026-12-13", size: 4096, tune: "eclipse" });
+  put("MODELNET/SOUNDS/DING.WAV", { kind: "wav", date: "2026-12-13", size: 2048, tune: "ding" });
+
+  // 1071 lore disk: folders from index, entries open as readable stubs
+  (FS1071.entries || []).forEach(function (e) {
+    var raw = String(e[0]);
+    if (!raw || /\/\s*$/.test(raw)) return;
+    var parts = raw.split("/").filter(Boolean);
+    var leaf = parts[parts.length - 1];
+    var title = leaf;
+    try { title = decodeURIComponent(leaf); } catch (err) { /* raw */ }
+    title = title.replace(/[-_]+/g, " ");
+    put("1071/" + parts.join("/") + ".TXT", { kind: "txt", date: e[1] || "",
+      size: 1071, lore1071: raw, title: title });
+  });
+
+  // recycle bin node (dunk log stays)
+  var trashDir = ensure("RECYCLE BIN");
+  (CFG.trash || []).forEach(function (it) {
+    trashDir.children[it.name] = { name: it.name, kind: "bin",
+      date: it.deleted, size: 0, note: it.note, from: it.from };
+  });
+
+  var ICONS = { dir: "📁", txt: "📄", img: "🖼️", exe: "⚙️", bat: "🖥️",
+    wav: "🔊", mid: "🎵", lnk: "↗️", bin: "🗑️" };
+  var TYPES = { dir: "File Folder", txt: "Text Document", img: "PNG Image",
+    exe: "Application", bat: "MS-DOS Batch File", wav: "Wave Sound",
+    mid: "MIDI Sequence", lnk: "Shortcut", bin: "Deleted File" };
+
+  /* ---------- window factory (drag/close/min/max like app.js) ---------- */
+  function makeWindow(id, title, width) {
+    var old = $(id);
+    if (old) return old;
+    var win = el("div", "window files-win");
+    win.id = id;
+    win.hidden = true;
+    win.style.cssText = "left:90px; top:60px; width:" + width + "px;";
+    var tb = el("div", "titlebar");
+    var tt = el("span", "tb-title", title);
+    var btns = el("span", "tb-btns");
+    [["tb-min", "_", "Minimize"], ["tb-max", "▢", "Maximize"], ["tb-close", "✕", "Close"]]
+      .forEach(function (b) {
+        var btn = el("button", "tb-btn " + b[0], b[1]);
+        btn.title = b[2]; btn.type = "button";
+        btn.addEventListener("click", function (e) {
+          e.stopPropagation();
+          if (b[0] === "tb-close") API.closeWindow(win);
+          else if (b[0] === "tb-min") API.minimizeWindow(win);
+          else API.toggleMaximize(win);
+        });
+        btns.appendChild(btn);
+      });
+    tb.appendChild(tt); tb.appendChild(btns);
+    var body = el("div", "window-body files-body");
+    win.appendChild(tb); win.appendChild(body);
+    document.body.appendChild(win);
+    win.addEventListener("mousedown", function () { API.focusWindow(win); });
+    tb.addEventListener("dblclick", function (e) {
+      if (!(e.target.closest && e.target.closest(".tb-btn"))) API.toggleMaximize(win);
+    });
+    function dragStart(cx, cy) {
+      if (win.classList.contains("maximized")) return null;
+      var r = win.getBoundingClientRect();
+      win.classList.add("dragged");
+      win.style.width = r.width + "px"; win.style.right = "auto";
+      return { dx: cx - r.left, dy: cy - r.top, w: r.width };
+    }
+    tb.addEventListener("mousedown", function (e) {
+      if (e.target.closest && e.target.closest(".tb-btn")) return;
+      var d = dragStart(e.clientX, e.clientY); if (!d) return;
+      e.preventDefault();
+      function mv(ev) {
+        win.style.left = Math.min(Math.max(ev.clientX - d.dx, -d.w + 60), innerWidth - 60) + "px";
+        win.style.top = Math.min(Math.max(ev.clientY - d.dy, 0), innerHeight - 60) + "px";
+      }
+      function up() { document.removeEventListener("mousemove", mv); document.removeEventListener("mouseup", up); }
+      document.addEventListener("mousemove", mv);
+      document.addEventListener("mouseup", up);
+    });
+    tb.addEventListener("touchstart", function (e) {
+      if (e.target.closest && e.target.closest(".tb-btn")) return;
+      var t = e.touches[0];
+      var d = dragStart(t.clientX, t.clientY); if (!d) return;
+      function mv(ev) {
+        var tt2 = ev.touches[0];
+        win.style.left = Math.max(0, tt2.clientX - d.dx) + "px";
+        win.style.top = Math.max(0, tt2.clientY - d.dy) + "px";
+        ev.preventDefault();
+      }
+      function up() { document.removeEventListener("touchmove", mv); document.removeEventListener("touchend", up); }
+      document.addEventListener("touchmove", mv, { passive: false });
+      document.addEventListener("touchend", up);
+    }, { passive: true });
+    return win;
+  }
+  function setTitle(win, t) {
+    var tt = win.querySelector(".tb-title");
+    if (tt) tt.textContent = t;
+  }
+
+  /* ---------- Notepad ---------- */
+  function openText(pathLabel, title, text, footer) {
+    var win = makeWindow("win-notepad", "", 520);
+    setTitle(win, pathLabel + " — Notepad");
+    var body = win.querySelector(".files-body");
+    body.textContent = "";
+    var menu = el("div", "files-menu", "File   Edit   Search   Help");
+    var pre = el("pre", "files-notepad");
+    pre.textContent = text;
+    var status = el("div", "statusbar");
+    status.appendChild(el("span", "", footer || (title + " — read-only")));
+    body.appendChild(menu); body.appendChild(pre); body.appendChild(status);
+    API.openWindow("win-notepad");
+    pre.scrollTop = 0;
+  }
+
+  /* ---------- Image viewer ---------- */
+  var zoom = 1;
+  function openImage(node, pathLabel) {
+    var win = makeWindow("win-image", "", 520);
+    setTitle(win, pathLabel + " — Image Viewer");
+    var body = win.querySelector(".files-body");
+    body.textContent = "";
+    zoom = 1;
+    var bar = el("div", "files-toolbar");
+    var imgWrap = el("div", "files-imgwrap");
+    var img = document.createElement("img");
+    img.className = "files-img";
+    img.alt = node.name;
+    img.src = node.src;
+    imgWrap.appendChild(img);
+    var status = el("div", "statusbar");
+    var statusText = el("span", "", node.name + " · " + fmtSize(node.size));
+    status.appendChild(statusText);
+    function applyZoom() {
+      img.style.width = (zoom * 100) + "%";
+      img.style.maxWidth = zoom <= 1 ? "100%" : "none";
+      statusText.textContent = node.name + " · " + fmtSize(node.size) +
+        " · " + Math.round(zoom * 100) + "%";
+    }
+    [["−", function () { zoom = Math.max(0.25, zoom / 1.5); applyZoom(); }],
+     ["+", function () { zoom = Math.min(6, zoom * 1.5); applyZoom(); }],
+     ["Fit", function () { zoom = 1; applyZoom(); }],
+     ["100%", function () { zoom = 2; applyZoom(); }]].forEach(function (b) {
+      var btn = el("button", "win95-btn", b[0]);
+      btn.type = "button";
+      btn.addEventListener("click", b[1]);
+      bar.appendChild(btn);
+    });
+    img.addEventListener("click", function () {
+      zoom = zoom >= 3 ? 1 : zoom * 1.5; applyZoom();
+    });
+    body.appendChild(bar); body.appendChild(imgWrap); body.appendChild(status);
+    API.openWindow("win-image");
+    applyZoom();
+  }
+
+  /* ---------- Sounds (WebAudio) ---------- */
+  var audioCtx = null;
+  function tone(freq, t0, dur, type, gain) {
+    var o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.type = type || "square"; o.frequency.value = freq;
+    g.gain.setValueAtTime(gain || 0.08, t0);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start(t0); o.stop(t0 + dur);
+  }
+  function playTune(node) {
+    try {
+      audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === "suspended") audioCtx.resume();
+    } catch (e) { API.dlg(node.name, "No sound device. The State is silent."); return; }
+    var t = audioCtx.currentTime + 0.05;
+    if (node.tune === "ding") { tone(1318, t, 0.35, "sine", 0.12); }
+    else if (node.tune === "bark") {
+      [0, 0.18].forEach(function (off) {
+        tone(392, t + off, 0.09, "square", 0.14);
+        tone(294, t + off + 0.05, 0.1, "square", 0.14);
+      });
+    } else if (node.tune === "eclipse") {
+      [220, 261.6, 329.6, 440, 329.6, 261.6].forEach(function (f, i) {
+        tone(f, t + i * 0.32, 0.5, "triangle", 0.1);
+      });
+    } else { // founding fanfare
+      [523.3, 659.3, 784, 1046.5].forEach(function (f, i) {
+        tone(f, t + i * 0.16, 0.45, "square", 0.09);
+      });
+      tone(1046.5, t + 0.7, 0.9, "triangle", 0.12);
+    }
+    API.dlg(node.name, "♪ Playing " + node.name + " — Media Player, ModelNet State edition.");
+  }
+
+  /* ---------- open a file node ---------- */
+  function openNode(node, pathSegs) {
+    var label = "C:\\" + pathSegs.join("\\");
+    if (node.kind === "dir") { navigate(pathSegs); return; }
+    if (node.kind === "img") { openImage(node, label); return; }
+    if (node.kind === "wav" || node.kind === "mid") { playTune(node); return; }
+    if (node.kind === "bin") {
+      if (node.name === "NIO.gif") { API.openWindow("win-nio"); return; }
+      API.dlg(node.name, (node.date || "") + " — " + (node.note || "") +
+        (node.from ? " (from " + node.from + ")" : "") + "\n\nCannot restore. It's over.");
+      return;
+    }
+    if ((node.kind === "exe" || node.kind === "bat") && node.action) {
+      node.action(); return;
+    }
+    if (node.lore1071) {
+      openText(label, node.title,
+        node.title.toUpperCase() + "\n" +
+        "=".repeat(Math.min(60, node.title.length)) + "\n\n" +
+        "1071 lore archive entry.\n\n" +
+        "Path:    C:\\1071\\" + node.lore1071.replace(/\//g, "\\") + "\n" +
+        "Date:    " + (node.date || "—") + "\n" +
+        "Archive: 1071.trade (812 entries, $MD)\n\n" +
+        "This shard is catalogued on the 1071 disk. The full text\n" +
+        "lives in the archive:\n\n" +
+        "  https://1071.trade/" + node.lore1071 + "\n\n" +
+        "The dog keeps the hat. The crowd leaves, the bronze stays.\n",
+        node.title + " · 1071 archive");
+      return;
+    }
+    openText(label, node.name, node.text || "(empty file)");
+  }
+
+  /* ---------- Explorer ---------- */
+  var current = ["MODELNET"];
+  var backStack = [], fwdStack = [];
+  var selected = null;
+
+  function nodeAt(segs) {
+    var node = root;
+    for (var i = 0; i < segs.length; i++) {
+      if (!node.children || !node.children[segs[i]]) return null;
+      node = node.children[segs[i]];
+    }
+    return node;
+  }
+  function childrenOf(node) {
+    return Object.keys(node.children || {}).map(function (k) { return node.children[k]; })
+      .sort(function (a, b) {
+        if ((a.kind === "dir") !== (b.kind === "dir")) return a.kind === "dir" ? -1 : 1;
+        return a.name.toLowerCase() < b.name.toLowerCase() ? -1 : 1;
+      });
+  }
+  function countDeep(node) {
+    if (node.kind !== "dir") return 1;
+    return Object.keys(node.children).reduce(function (s, k) {
+      return s + countDeep(node.children[k]);
+    }, 0);
+  }
+
+  var exp = {}; // dom refs
+  function buildExplorer() {
+    var win = $("win-explorer");
+    if (!win) return false;
+    setTitle(win, "Exploring — C:\\MODELNET");
+    win.style.width = "640px";
+    var body = win.querySelector(".window-body");
+    body.textContent = "";
+    body.className = "window-body files-body";
+
+    var menu = el("div", "files-menu", "File   Edit   View   Tools   Help");
+    var bar = el("div", "files-toolbar");
+    exp.back = el("button", "win95-btn", "◀ Back");
+    exp.fwd = el("button", "win95-btn", "Forward ▶");
+    exp.up = el("button", "win95-btn", "▲ Up");
+    [exp.back, exp.fwd, exp.up].forEach(function (b) { b.type = "button"; bar.appendChild(b); });
+    exp.addr = document.createElement("input");
+    exp.addr.className = "files-address";
+    exp.addr.setAttribute("aria-label", "Address");
+    bar.appendChild(exp.addr);
+    exp.search = document.createElement("input");
+    exp.search.className = "files-search";
+    exp.search.placeholder = "Search files…";
+    exp.search.setAttribute("aria-label", "Search files");
+    bar.appendChild(exp.search);
+
+    var split = el("div", "files-split");
+    exp.tree = el("div", "files-tree");
+    var right = el("div", "files-right");
+    var head = el("div", "files-head");
+    ["Name", "Size", "Type", "Modified"].forEach(function (h, i) {
+      head.appendChild(el("span", "files-col files-col-" + i, h));
+    });
+    exp.list = el("div", "files-list");
+    right.appendChild(head); right.appendChild(exp.list);
+    split.appendChild(exp.tree); split.appendChild(right);
+
+    var status = el("div", "statusbar");
+    exp.status = el("span", "");
+    exp.statusRight = el("span", "status-right", "");
+    status.appendChild(exp.status); status.appendChild(exp.statusRight);
+
+    body.appendChild(menu); body.appendChild(bar);
+    body.appendChild(split); body.appendChild(status);
+
+    exp.back.addEventListener("click", function () {
+      if (!backStack.length) return;
+      fwdStack.push(current.slice());
+      current = backStack.pop(); render();
+    });
+    exp.fwd.addEventListener("click", function () {
+      if (!fwdStack.length) return;
+      backStack.push(current.slice());
+      current = fwdStack.pop(); render();
+    });
+    exp.up.addEventListener("click", function () {
+      if (current.length) navigate(current.slice(0, -1));
+    });
+    exp.addr.addEventListener("keydown", function (e) {
+      if (e.key !== "Enter") return;
+      var v = exp.addr.value.replace(/^C:\\?/i, "").replace(/\\/g, "/");
+      var segs = v.split("/").filter(Boolean).map(function (s) {
+        var node = nodeAt(current.slice(0, 0).concat([])); // placeholder
+        return s;
+      });
+      // case-insensitive resolve
+      var node = root, resolved = [];
+      for (var i = 0; i < segs.length; i++) {
+        var hit = Object.keys(node.children || {}).filter(function (k) {
+          return k.toLowerCase() === segs[i].toLowerCase();
+        })[0];
+        if (!hit) { API.dlg("Explorer", "Cannot find '" + exp.addr.value + "'. Check the path and try again."); render(); return; }
+        resolved.push(hit); node = node.children[hit];
+      }
+      if (node.kind === "dir") navigate(resolved);
+      else openNode(node, resolved);
+    });
+    exp.search.addEventListener("input", function () {
+      var q = exp.search.value.trim().toLowerCase();
+      if (!q) { render(); return; }
+      renderSearch(q);
+    });
+    renderTree();
+    render();
+    return true;
+  }
+
+  function renderTree() {
+    exp.tree.textContent = "";
+    function addNode(node, segs, depth) {
+      var row = el("button", "files-tree-row");
+      row.type = "button";
+      row.style.paddingLeft = (6 + depth * 14) + "px";
+      row.textContent = (node.kind === "dir" ? "📁 " : "📄 ") + node.name;
+      if (segs.join("/") === current.join("/")) row.classList.add("selected");
+      row.dataset.path = segs.join("/");
+      row.addEventListener("click", function () {
+        if (node.kind === "dir") navigate(segs);
+        else openNode(node, segs);
+      });
+      exp.tree.appendChild(row);
+      if (node.kind === "dir" && depth < 2) {
+        childrenOf(node).filter(function (c) { return c.kind === "dir"; })
+          .forEach(function (c) { addNode(c, segs.concat(c.name), depth + 1); });
+      }
+    }
+    var cRow = el("button", "files-tree-row", "💾 (C:)");
+    cRow.type = "button";
+    cRow.addEventListener("click", function () { navigate([]); });
+    exp.tree.appendChild(cRow);
+    childrenOf(root).forEach(function (c) { addNode(c, [c.name], 1); });
+  }
+
+  function rowFor(node, segs) {
+    var row = el("button", "files-row");
+    row.type = "button";
+    row.dataset.name = node.name;
+    var nm = el("span", "files-col files-col-0");
+    nm.appendChild(el("span", "files-icon", ICONS[node.kind] || "📄"));
+    nm.appendChild(el("span", "files-name", node.name));
+    row.appendChild(nm);
+    row.appendChild(el("span", "files-col files-col-1",
+      node.kind === "dir" ? "" : fmtSize(node.size)));
+    row.appendChild(el("span", "files-col files-col-2", TYPES[node.kind] || ""));
+    row.appendChild(el("span", "files-col files-col-3", node.date || ""));
+    row.addEventListener("click", function () {
+      if (selected) selected.classList.remove("selected");
+      selected = row; row.classList.add("selected");
+      exp.statusRight.textContent = node.name +
+        (node.kind === "dir" ? "" : " · " + fmtSize(node.size));
+      // single-click opens (mobile contract), folders navigate
+      openNode(node, segs);
+    });
+    return row;
+  }
+
+  function render() {
+    var node = nodeAt(current) || root;
+    exp.addr.value = "C:\\" + current.join("\\");
+    exp.back.disabled = !backStack.length;
+    exp.fwd.disabled = !fwdStack.length;
+    exp.up.disabled = !current.length;
+    exp.list.textContent = "";
+    selected = null;
+    var kids = childrenOf(node);
+    if (!current.length) {
+      // drive root: show the three top folders with counts
+      kids.forEach(function (c) { exp.list.appendChild(rowFor(c, [c.name])); });
+    } else {
+      kids.forEach(function (c) { exp.list.appendChild(rowFor(c, current.concat(c.name))); });
+    }
+    if (!kids.length) {
+      exp.list.appendChild(el("div", "files-empty", "This folder is empty."));
+    }
+    var total = countDeep(root);
+    exp.status.textContent = kids.length + " object(s)";
+    exp.statusRight.textContent = total + " files on disk · ModelNet State";
+    setTitle($("win-explorer"),
+      "Exploring — C:\\" + current.join("\\"));
+    renderTree();
+  }
+
+  function renderSearch(q) {
+    exp.list.textContent = "";
+    var hits = [];
+    (function walk(node, segs) {
+      if (hits.length >= 100) return;
+      childrenOf(node).forEach(function (c) {
+        if (c.name.toLowerCase().indexOf(q) !== -1) hits.push([c, segs.concat(c.name)]);
+        if (c.kind === "dir") walk(c, segs.concat(c.name));
+      });
+    })(root, []);
+    hits.forEach(function (h) { exp.list.appendChild(rowFor(h[0], h[1])); });
+    exp.status.textContent = hits.length + " result(s) for \"" + q + "\"";
+  }
+
+  function navigate(segs) {
+    backStack.push(current.slice());
+    fwdStack = [];
+    current = segs.slice();
+    if (exp.search) exp.search.value = "";
+    render();
+  }
+
+  /* ---------- public API + boot ---------- */
+  window.ModelNetFiles = {
+    open: function (path) {
+      var segs = String(path).replace(/^C:\\?/i, "").replace(/\\/g, "/")
+        .split("/").filter(Boolean);
+      var node = nodeAt(segs);
+      if (node) openNode(node, segs);
+    },
+    explore: function (path) {
+      API.openWindow("win-explorer");
+      if (path) {
+        var segs = String(path).replace(/^C:\\?/i, "").replace(/\\/g, "/")
+          .split("/").filter(Boolean);
+        if (nodeAt(segs)) navigate(segs);
+      }
+    },
+    count: function () { return countDeep(root); }
+  };
+
+  function boot() {
+    if (!buildExplorer()) return;
+    // deep link ?open=disk handled by pwa.js opening win-explorer;
+    // default view is C:\MODELNET (real directory, not hot links)
+  }
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", boot);
+  } else { boot(); }
 })();
 
 </script>

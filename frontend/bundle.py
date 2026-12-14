@@ -14,8 +14,10 @@ pwa = open("pwa.js", encoding="utf-8").read()
 ctx = open("ctxmenu.js", encoding="utf-8").read()
 cp = open("controlpanel.js", encoding="utf-8").read()
 sh = open("shell95.js", encoding="utf-8").read()
+fc = open("files-content.js", encoding="utf-8").read()
+fl = open("files.js", encoding="utf-8").read()
 # no </script> or </style> may appear inside inlined sources (they don't — verify)
-for name, src in [("style.css", css), ("config.js", cfg), ("fs1071.js", fs), ("app.js", app), ("pwa.js", pwa), ("ctxmenu.js", ctx), ("controlpanel.js", cp), ("shell95.js", sh)]:
+for name, src in [("style.css", css), ("config.js", cfg), ("fs1071.js", fs), ("app.js", app), ("pwa.js", pwa), ("ctxmenu.js", ctx), ("controlpanel.js", cp), ("shell95.js", sh), ("files-content.js", fc), ("files.js", fl)]:
     tag = "</style>" if name.endswith("css") else "</script>"
     if tag in src.lower():
         sys.exit(f"error: {name} contains {tag} — cannot inline safely")
@@ -34,6 +36,10 @@ html = html.replace('<script src="controlpanel.js"></script>',
                     "<script>\n" + cp + "\n</script>")
 html = html.replace('<script src="shell95.js"></script>',
                     "<script>\n" + sh + "\n</script>")
+html = html.replace('<script src="files-content.js"></script>',
+                    "<script>\n" + fc + "\n</script>")
+html = html.replace('<script src="files.js"></script>',
+                    "<script>\n" + fl + "\n</script>")
 html = html.replace('<script src="pwa.js"></script>',
                     "<script>\n" + pwa + "\n</script>")
 # PWA-only external refs don't belong in the single-file bundle
