@@ -16,7 +16,7 @@ window.MODELNET_CONFIG = {
   // config — an older shell may still browse, but txs refuse with
   // "terminal outdated — restart". Bump minAppVersion whenever a config
   // change needs newer shell behavior (selectors, confirm copy, guards).
-  configVersion: 2,
+  configVersion: 3, // bumped 2026-12-14: modelnet.one canonical, telegram live
   minAppVersion: 5,
   // Approval doctrine (F3) — precise form, shown in the wallet note.
   // Buy/sponsor: no approval, ever. Staking: exactly one approval, exact
@@ -27,9 +27,10 @@ window.MODELNET_CONFIG = {
   // ---- identity ----
   name: "ModelNet",
   handle: "modelnetstate",
+  site: "https://modelnet.one", // canonical origin; GitHub Pages is a mirror
   socials: {
     x: "https://x.com/modelnetstate", // @modelnetstate — secured
-    telegram: null, // coming later — no link exists yet; any current Telegram group is fake
+    telegram: "https://t.me/modelnetstate", // ModelNet State — canonical
     github: "https://github.com/greywolf42069/CNetAI.modelnet"
   },
   // Informational only: app.js/index.html pin the canonical repo URL
