@@ -547,7 +547,7 @@
       "<li><b>Run commands</b> — auction, treasury, cellar, explorer, control, display, mouse, notepad, wanted, addresses, constitution, shard, trash… and a few undocumented ones.</li></ul>"],
     ["About ModelNet95",
       "<h3>About ModelNet95</h3>" +
-      "<p>The first coordinated virtual EVM nation state. Stage 0: seat auction, sponsorship escrow, leaderboard. Peer-to-peer replication is Stage 1 design, not live yet.</p>" +
+      "<p>The first coordinated virtual EVM nation state. Stage 0: seat auction, sponsorship escrow, leaderboard. Peer-to-peer replication is Stage 1: v0.1 prototype shipped Dec 16 (repo demo), not a live paid mesh yet.</p>" +
       "<p>ETH-native — no proprietary gas token. Contracts are Huff-first, immutable after deployment, and published for anyone to checksum. The founder share is disclosed, vested, and decays on a hardcoded schedule; it can never be raised.</p>" +
       "<p>Two weeks.</p>"]
   ];
