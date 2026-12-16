@@ -520,7 +520,7 @@
       "<p><b>Pre-launch, the auction window is a monitor and a mock.</b> The Buy button explains itself instead of taking money. When the auction is live, verify the contract address in Canonical Addresses before sending anything, and never grant a token approval to buy — buying takes ETH directly, no approval, ever.</p>"],
     ["Sponsoring a Model",
       "<h3>Sponsoring a model</h3>" +
-      "<p>Sponsorship escrows ETH behind a model artifact — a bounty for keeping it replicated and available. Terms: <b>" +
+      "<p>Sponsorship escrows ETH behind a model artifact — an escrowed bounty for future (Stage 1) replication — Stage 0 pays no providers yet. Terms: <b>" +
       (spon.lockDays || 111) + "-day lock</b>, <b>" + ((spon.feeBps || 300) / 100) +
       "% fee</b>, minimum <b>" + (spon.minEth || 0.005) + " ETH</b>.</p>" +
       "<p>Your ETH is locked for the full term. There is no early exit button, because there is no early exit. Sponsor only what you can leave untouched for " +
@@ -547,7 +547,7 @@
       "<li><b>Run commands</b> — auction, treasury, cellar, explorer, control, display, mouse, notepad, wanted, addresses, constitution, shard, trash… and a few undocumented ones.</li></ul>"],
     ["About ModelNet95",
       "<h3>About ModelNet95</h3>" +
-      "<p>The first coordinated virtual EVM nation state. Permissionless model distribution: content-addressed manifests, peer-to-peer replication, rewards for useful availability instead of raw capacity.</p>" +
+      "<p>The first coordinated virtual EVM nation state. Stage 0: seat auction, sponsorship escrow, leaderboard. Peer-to-peer replication is Stage 1 design, not live yet.</p>" +
       "<p>ETH-native — no proprietary gas token. Contracts are Huff-first, immutable after deployment, and published for anyone to checksum. The founder share is disclosed, vested, and decays on a hardcoded schedule; it can never be raised.</p>" +
       "<p>Two weeks.</p>"]
   ];

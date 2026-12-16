@@ -147,11 +147,15 @@ and not something a future committee can vote away:
 
 | Surface | Fee |
 |---|---|
-| AMM swap fee skim | 1.0% of volume |
-| Sponsorship deposit | 5% |
-| Insurance premium | 10% |
+| AMM swap fee skim | None Stage 0 (vanilla Uniswap V2, no skim); later-stage design only |
+| Sponsorship deposit | **3%** (Stage 0, locked — `FEE_NUMERATOR = 3`, 111-day lock, 0.005 ETH min) |
+| Insurance premium | 10% (Stage 2 design, not in Stage 0 code) |
 | Procurement-clock spread | Protocol keeps the spread (see §4) |
-| Surge retrieval | 10% of surge price |
+| Surge retrieval | 10% of surge price (Stage 2 design, not in Stage 0 code) |
+
+Reconciled 2026-12-16 against contracts/constants: the sponsorship
+fee is 3%, not the 5% in earlier drafts of this table. The 3% fee
+is a coupled invariant with reward alpha ≤ 0.15.
 
 Plus the 35% vested development allocation and 10% vested founder seats
 from §3.1. The founder gets paid when the network gets used, in ETH,

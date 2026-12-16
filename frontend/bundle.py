@@ -46,7 +46,7 @@ html = html.replace('<script src="bbs.js"></script>',
 html = html.replace('<script src="pwa.js"></script>',
                     "<script>\n" + pwa + "\n</script>")
 # PWA-only external refs don't belong in the single-file bundle
-html = re.sub(r'<link rel="(?:manifest|apple-touch-icon)"[^>]*>\n?', '', html)
+html = re.sub(r'<link rel="(?:manifest|apple-touch-icon|icon)"[^>]*>\n?', '', html)
 html = re.sub(r'<meta property="og:image"[^>]*>\n?', '', html)
 
 markup = re.sub(r'<script>.*?</script>', '', html, flags=re.S)
