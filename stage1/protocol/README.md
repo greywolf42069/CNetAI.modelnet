@@ -1,0 +1,93 @@
+# ModelNet protocol MVP v0.1
+
+Python 3 standard library only. Zero dependencies.
+
+## What this is
+
+A minimal, verify-before-store content-addressed artifact exchange prototype:
+
+- **Deterministic CBOR manifests** (RFC 8949 core deterministic encoding,
+  subset: uint, bytes, text, array, map). `artifactId = SHA256(canonical
+  manifest bytes)`. Schema v1: `version`, `createdAt`,
+  `files[path, size, leafSize=262144, leafCount, merkleRoot]`, optional
+  `predecessor` / `metadata`. Caps and path rules are fail-closed.
+- **RFC 6962-style Merkle trees** over 256 KiB leaves:
+  `leafHash = SHA256(0x00‖leaf)`, `node = SHA256(0x01‖l‖r)`, empty root
+  `= SHA256("")`. Inclusion proofs generate + verify.
+- **Slice store**: nodes hold leaf ranges per file; only proof-verified leaves
+  are admitted. Deterministic possession challenges (seed → sampled leaves →
+  leaf+proof responses). Claiming unheld ranges fails.
+- **Peer exchange over HTTP (stdlib `http.server`)** — see honest label below.
+  Endpoints: `/have`, `/manifest/<id>`, `/chunk/<id>/<file>/<leaf>`,
+  `/hashes/<id>/<file>`, `/announce` (gossip stub). Hash lists and chunks are
+  verified against the manifest root before storing.
+- **Registry read**: read-only JSON-RPC `eth_getLogs` against the Sepolia
+  SponsorshipVault `0xC485cF13B19eed31AA9170AAc56F4E2B794c95aD`, decoding
+  `Sponsored` events into an artifact-hash floor list. Fails soft offline.
+
+## What this is NOT
+
+- **Not the final transport.** libp2p is the Stage1 target. The HTTP layer here
+  is a v0.1 transport stub preserving the same verify-before-store semantics.
+  No encryption, no peer authentication, no NAT traversal — local/test use only.
+- **Not the contracts.** Stage0 contracts live in a separate repo tree; this
+  package only reads the SponsorshipVault. No writes, no keys, no secrets.
+- **Not a full mesh.** Gossip is a TTL-limited fire-and-forget stub over an
+  explicit peer list.
+- **Not hardened.** No rate limiting, no Sybil resistance, no DoS protection.
+
+## Spec basis
+
+Implemented to stage1/SPEC.md §2/§3.6/§5.3/§5.7 (spec held in the
+private repo; this package is the public-safe implementation).
+Sponsored event signature verified against the reference contract.
+
+## Run
+
+```bash
+cd stage1
+python3 demo.py            # full kill-the-origin reconstruction demo
+./demo.sh                  # same, shell wrapper
+python3 -m unittest discover -s protocol/tests -v
+python3 -m protocol.manifest create out.mf somefile.bin
+python3 -m protocol.manifest verify out.mf
+python3 -m protocol.manifest info out.mf
+```
+
+## Demo scenario
+
+1. Deterministic 3 MiB artifact = 12 leaves.
+2. Node A (origin) serves all.
+3. Node B fetches leaves 0–5; node C fetches leaves 6–11 (both verify proofs
+   before storing).
+4. Origin A is killed.
+5. Fresh node D fetches the manifest and both halves from B and C only.
+6. Byte-identical SHA-256 check, plus negative control: claiming unheld ranges
+   fails.
+
+## Architecture
+
+```
+protocol/
+  cbor_det.py   deterministic CBOR encode/decode (subset)
+  merkle.py     RFC 6962 tree, proofs
+  manifest.py   schema v1, caps/path validation, CLI
+  slices.py     slice store, possession challenges
+  peer.py       HTTP node + client + gossip stub (v0.1 transport)
+  registry.py   Sepolia SponsorshipVault read-only client
+  tests/        unittest suite
+demo.py         end-to-end scenario
+```
+
+## Honest limits
+
+- Leaf hash lists are transferred in full (`/hashes`) so partial nodes can
+  serve proofs — fine at demo scale, needs a hash-tree/rsync-style structure
+  at production scale.
+- Challenges are deterministic per seed; a real deployment wants verifier-
+  supplied fresh randomness (it has it — the seed — but no nonce/mono
+  ordering) and economic slashing wired to the contract side.
+- HTTP responses are unauthenticated; integrity comes solely from merkle
+  verification, which is by design, but traffic is plaintext.
+- `fetch_and_store` aborts mid-range on a bad chunk; partially fetched ranges
+  remain (safe, since only verified leaves are stored, but no resume logic).
