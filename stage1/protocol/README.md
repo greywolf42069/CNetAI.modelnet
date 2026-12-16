@@ -1,8 +1,5 @@
 # ModelNet protocol MVP v0.1
 
-**Status:** v0.1 prototype, shipped December 16, 2026. Not a live mesh;
-see honest limits below.
-
 Python 3 standard library only. Zero dependencies.
 
 ## What this is
@@ -76,6 +73,7 @@ protocol/
   merkle.py     RFC 6962 tree, proofs
   manifest.py   schema v1, caps/path validation, CLI
   slices.py     slice store, possession challenges
+  diskstore.py  persistent on-disk slice store (restart-surviving, fail-closed)
   peer.py       HTTP node + client + gossip stub (v0.1 transport)
   registry.py   Sepolia SponsorshipVault read-only client
   tests/        unittest suite
@@ -94,3 +92,50 @@ demo.py         end-to-end scenario
   verification, which is by design, but traffic is plaintext.
 - `fetch_and_store` aborts mid-range on a bad chunk; partially fetched ranges
   remain (safe, since only verified leaves are stored, but no resume logic).
+
+## DiskSliceStore (persistence)
+
+`protocol/diskstore.py` adds a restart-surviving store rooted at a data
+directory. artifactIds are keyed as lowercase hex strings (64 chars);
+directory names are the artifactId hex. Layout per artifact:
+`manifest.cbor`, `files/<fileIndex>/{meta.json,hashes.bin,leaves/<i>.leaf,
+leaves/<i>.proof}` — the `.proof` file is a CBOR list of 32-byte sibling
+hashes, the inclusion proof the leaf was verified with at store time.
+
+- **Atomic writes**: every write is tmp-file-in-same-dir + fsync(file) +
+  `os.replace` + fsync(directory). Stray `*.tmp` files are cleaned/ignored
+  on load.
+- **Verify-before-store is unchanged**: leaves are only persisted after
+  proof verification; full hash lists are only persisted if their root
+  matches the manifest root.
+- **Restart re-verification, fail-closed**: on load the manifest must decode
+  and sha256 to its directory name (else the whole artifact dir is moved to
+  `quarantined-artifacts/`). Every leaf is verified against the manifest
+  root: its persisted proof must re-verify (proof verification IS root
+  verification — the leaf hash is recomputed, never trusted from disk).
+  Only as a fallback, a leaf without a valid proof is trusted when the hash
+  list is complete AND root-verified AND its entry matches the recomputed
+  leaf hash. **Partial hash lists verify nothing** — they are self-asserted,
+  so a leaf+hash-entry flipped consistently under a partial list is
+  quarantined, never served. Corrupt proof files quarantine the leaf unless
+  the complete-hash path verifies it. Counts are inspectable via
+  `store.load_report` (`manifests`, `manifests_dropped`, `leaves_loaded`,
+  `leaves_quarantined`, `hashes_dropped`, `tmp_cleaned`, ...).
+- **Partial slices persist exactly**: holding leaves 3–8 of 12 (or
+  non-contiguous ranges) survives restart — even without any persisted hash
+  list, because proofs alone re-verify the leaves. Possession challenges
+  after restart additionally need the complete hash list (proof generation
+  requires all sibling hashes); without it `answer_challenge` fails
+  even though the leaves are held and verified.
+- **Path safety**: artifactIds, file and leaf index names are strictly
+  validated (numeric, in-range); no traversal is possible through store
+  inputs. Leaves over 256 KiB are refused/quarantined.
+
+### Honest limits (persistence)
+
+- Single-process: no locking across processes sharing one data dir.
+- Hash lists are persisted in full per file; proofs are additionally
+  persisted per leaf (32 bytes × tree depth each — small, but one file per
+  leaf ×2; no packing/compaction at demo scale).
+- Quarantine is move-aside, not deletion — operators must reap it.
+- No encryption at rest; integrity only, confidentiality none.
