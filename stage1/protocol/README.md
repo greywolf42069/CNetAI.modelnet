@@ -1,5 +1,8 @@
 # ModelNet protocol MVP v0.1
 
+**Status:** v0.1 prototype, shipped December 16, 2026. Not a live mesh;
+see honest limits below.
+
 Python 3 standard library only. Zero dependencies.
 
 ## What this is

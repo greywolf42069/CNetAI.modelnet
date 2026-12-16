@@ -757,10 +757,15 @@ STAGE 0 SCOPE -- READ THIS FIRST
 --------------------------------
 Stage 0 (Dec 25) is contracts only: seat auction,
 sponsorship escrow, leaderboard. The P2P replication
-mesh is Stage 1 design, not live. Nothing on this page
-means peers are replicating today.
+mesh is Stage 1, not live in production. Protocol
+v0.1 prototype shipped Dec 16 (manifests, Merkle
+slices, possession challenges, kill-the-origin demo
+in the repo) -- construction begun, honest limits:
+HTTP transport stub, no rewards paid, no Sybil
+hardening yet. Nothing on this page means peers are
+replicating for pay today.
 
-SLICE SERVING (STAGE 1 DESIGN)
+SLICE SERVING (STAGE 1 -- V0.1 PROTOTYPE SHIPPED)
 ------------------------------
 DON'T HAVE 500GB? SERVE A 7GB SLICE TO PEERS!
 
@@ -7616,7 +7621,7 @@ window.MODELNET_FS1071 = {
         h += '<fieldset class="cp-group"><legend>Performance status</legend>' +
           '<div class="cp-perf-row"><span>Memory:</span><div class="cp-segbar">' + segs + "</div><b>87% free</b></div>" +
           '<div class="cp-sys-lines">640K conventional, all of it enough<br>' +
-          "File system: <b>immutable</b><br>Virtual memory: replication is Stage 1 design, not live<br>" +
+          "File system: <b>immutable</b><br>Virtual memory: replication Stage 1 v0.1 prototype shipped, not live paid mesh<br>" +
           "System resources: 1071 shards, none removable</div></fieldset>" +
           '<fieldset class="cp-group"><legend>Advanced settings</legend>' +
           '<div class="cp-row"><button type="button" class="win95-btn" data-act="sys-fs">File System…</button>' +
@@ -7635,7 +7640,7 @@ window.MODELNET_FS1071 = {
           "Nobody can change the rules — including us. That is the whole design.");
       } else if (a === "sys-vm") {
         API.dlg("Virtual Memory",
-          "Virtual memory will be managed by replication (Stage 1 design): a model hosted by many nodes " +
+          "Virtual memory will be managed by replication (Stage 1; v0.1 prototype in repo): a model hosted by many nodes " +
           "cannot be taken down.\n\nSwap file: the swarm. Two weeks, absolutely.");
       }
     });
@@ -8393,7 +8398,7 @@ window.MODELNET_FS1071 = {
       "<li><b>Run commands</b> — auction, treasury, cellar, explorer, control, display, mouse, notepad, wanted, addresses, constitution, shard, trash… and a few undocumented ones.</li></ul>"],
     ["About ModelNet95",
       "<h3>About ModelNet95</h3>" +
-      "<p>The first coordinated virtual EVM nation state. Stage 0: seat auction, sponsorship escrow, leaderboard. Peer-to-peer replication is Stage 1 design, not live yet.</p>" +
+      "<p>The first coordinated virtual EVM nation state. Stage 0: seat auction, sponsorship escrow, leaderboard. Peer-to-peer replication is Stage 1: v0.1 prototype shipped Dec 16 (repo demo), not a live paid mesh yet.</p>" +
       "<p>ETH-native — no proprietary gas token. Contracts are Huff-first, immutable after deployment, and published for anyone to checksum. The founder share is disclosed, vested, and decays on a hardcoded schedule; it can never be raised.</p>" +
       "<p>Two weeks.</p>"]
   ];

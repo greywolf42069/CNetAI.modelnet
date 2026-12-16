@@ -12,9 +12,40 @@
 
 **Founding thesis and mission statement**  
 **December 10, 2026**  
-**Status:** Research thesis / proposed protocol architecture
+**Status:** Stage 0 contracts built (genesis Dec 25, 2026); Stage 1 protocol v0.1 prototype shipped Dec 16, 2026
 
 ---
+
+# What exists today (December 16, 2026)
+
+Honest scope, in one place:
+
+- **Stage 0 contracts — built, not deployed.** Seat auction, sponsorship
+  escrow, leaderboard. Immutable, ownerless Huff contracts with a Solidity
+  reference, differential tests, and a reproducible-build verification pack
+  (`huff/`, `ref/`, `verification/`). Genesis is December 25, 2026,
+  12:00 CST. Nothing is deployed; see [CANONICAL.md](CANONICAL.md).
+- **Stage 1 protocol v0.1 — prototype, shipped.** In
+  [`stage1/protocol/`](stage1/protocol/README.md): deterministic CBOR
+  manifests (`artifactId = SHA-256(canonical manifest bytes)`), RFC 6962
+  Merkle trees over 256 KiB leaves, a slice store with possession
+  challenges, verify-before-store peer chunk exchange, and read-only
+  registry reads from the Sepolia SponsorshipVault. The demo
+  (`stage1/demo.py`) kills the origin node and reconstructs the artifact
+  byte-identical from two slice holders. 22 tests pass. Python standard
+  library only, zero dependencies.
+- **What v0.1 is not.** It is not a live mesh and pays no providers. The
+  HTTP peer transport is a v0.1 stub with the same verify-before-store
+  semantics; libp2p (Gossipsub + Kademlia) is the Stage 1 target. No
+  encryption, peer authentication, NAT traversal, rate limiting, or Sybil
+  resistance yet. Slice rewards, procurement, and epoch settlement are
+  design, not code. Stage 0 pays no providers; do not read this repo as
+  claiming replication is live today.
+- **Slice serving (design).** Replication is chunk-level: hold a 7 GB
+  slice of a 500 GB artifact, serve it to peers, earn for the chunks that
+  are actually missing. Rewards are designed to pay rarity/usefulness,
+  not raw capacity, with concave per-identity returns past the entry
+  tier so big hardware cannot capture the mesh.
 
 # Mission Statement
 
