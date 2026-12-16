@@ -24,6 +24,16 @@ A minimal, verify-before-store content-addressed artifact exchange prototype:
 - **Registry read**: read-only JSON-RPC `eth_getLogs` against the Sepolia
   SponsorshipVault `0xC485cF13B19eed31AA9170AAc56F4E2B794c95aD`, decoding
   `Sponsored` events into an artifact-hash floor list. Fails soft offline.
+- **Transport record formats** (`transport.py`, design in
+  `../TRANSPORT.md`): Ed25519 peer identity with libp2p-compatible PeerId
+  derivation, signed provider/slice statements (deterministic CBOR,
+  domain-separated signatures), Kademlia provider-record keying
+  (per-artifact + per-range 1 GiB shard keys) with a capped, expiring,
+  fail-closed record store, and chunk/manifest wire codecs for
+  `/modelnet/chunk/1.0.0` etc. These pin the formats a go/rust-libp2p node
+  must implement byte-identically; they are not a running libp2p node
+  (no sockets, Noise, DHT RPC, or NAT traversal yet). Pure-Python Ed25519
+  is RFC 8032-correct but not constant-time — prototype/vector use only.
 
 ## What this is NOT
 
@@ -74,6 +84,8 @@ protocol/
   manifest.py   schema v1, caps/path validation, CLI
   slices.py     slice store, possession challenges
   diskstore.py  persistent on-disk slice store (restart-surviving, fail-closed)
+  transport.py  Lane 3 record formats: Ed25519 identity/PeerId, signed
+                provider statements, DHT record keying/store, wire codecs
   peer.py       HTTP node + client + gossip stub (v0.1 transport)
   registry.py   Sepolia SponsorshipVault read-only client
   tests/        unittest suite
