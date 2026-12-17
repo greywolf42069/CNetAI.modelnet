@@ -293,7 +293,7 @@
 
       // drag
       tb.addEventListener("mousedown", function (e) {
-        if (window.matchMedia("(max-width: 700px)").matches) return; // mobile: maximized, no drag trap
+        if ((window.matchMedia && window.matchMedia("(max-width: 700px)").matches)) return; // mobile: maximized, no drag trap
         if (e.target && e.target.closest && e.target.closest(".tb-btn")) return;
         if (win.classList.contains("maximized")) return;
         e.preventDefault();
@@ -314,7 +314,7 @@
       });
       // touch drag
       tb.addEventListener("touchstart", function (e) {
-        if (window.matchMedia("(max-width: 700px)").matches) return;
+        if ((window.matchMedia && window.matchMedia("(max-width: 700px)").matches)) return;
         if ((e.target && e.target.closest && e.target.closest(".tb-btn")) || win.classList.contains("maximized")) return;
         var t = e.touches[0];
         var rect = win.getBoundingClientRect();
@@ -341,7 +341,7 @@
       if (el.classList.contains("desktop-icon")) {
         var suppressClickUntil = 0;
         el.addEventListener("pointerdown", function (e) {
-          if (window.matchMedia("(max-width: 700px)").matches) return; // mobile icon grid is fixed
+          if ((window.matchMedia && window.matchMedia("(max-width: 700px)").matches)) return; // mobile icon grid is fixed
           var sx = e.clientX, sy = e.clientY, dragging = false;
           var rect = el.getBoundingClientRect();
           var dx = sx - rect.left, dy = sy - rect.top;
@@ -461,7 +461,7 @@
         DOCTRINE + " Terminal v" + APP_VERSION + " · config v" + (CFG.configVersion || "?") + ".";
       wn.dataset.fullNote = fullNote;
       // mobile: reserved one-line strip, tap opens the full doctrine verbatim
-      wn.textContent = window.matchMedia("(max-width: 700px)").matches
+      wn.textContent = (window.matchMedia && window.matchMedia("(max-width: 700px)").matches)
         ? (live ? "⚠ LIVE — NO UNLIMITED APPROVALS. Tap: doctrine"
                 : "⚠ PRE-LAUNCH MOCK — NO APPROVALS. Tap: doctrine")
         : fullNote;
@@ -484,6 +484,11 @@
     if (live) { pollChain(); refreshStake(); fetchLeaderboard(); }
   }
 
+  if ((window.matchMedia && window.matchMedia("(max-width: 700px)").matches)) {
+    document.querySelectorAll(".tb-title").forEach(function (t) {
+      t.textContent = t.textContent.replace(/^C:\\MODELNET\\/, "");
+    });
+  }
   step("countdown", function () {
     function tickCountdown() {
       applyLaunchState(); // flips banners/status the second genesis passes, no reload
