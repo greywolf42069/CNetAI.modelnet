@@ -1117,7 +1117,7 @@
       var icon = document.createElement("div");
       icon.className = "desktop-icon";
       icon.id = "icon-controlpanel";
-      icon.style.left = "102px"; icon.style.top = "354px";
+      icon.style.left = "102px"; icon.style.top = "526px"; // col2 slot 7: DEX owns 354, BBS 440
       icon.setAttribute("role", "button");
       icon.setAttribute("tabindex", "0");
       icon.setAttribute("aria-label", "Control Panel");
