@@ -11,7 +11,7 @@
  * That unregisters itself, wipes caches, and reloads clients clean.
  */
 "use strict";
-var VERSION = "modelnet-v22"; // bumped 2026-12-17: mobile optimization + genesis timer chip
+var VERSION = "modelnet-v23"; // 2026-12-17 UX: network-first shell assets, no generation mixing
 var SHELL_CACHE = VERSION + "-shell";
 var STATIC_CACHE = VERSION + "-static";
 /* Config/board cache deliberately survives shell version bumps: the
@@ -48,7 +48,7 @@ var SHELL = [
 
 self.addEventListener("install", function (e) {
   e.waitUntil(
-    caches.open(SHELL_CACHE).then(function (c) { return c.addAll(SHELL); })
+    caches.open(SHELL_CACHE).then(function (c) { return c.addAll(SHELL.map(function (u) { return new Request(u, { cache: "no-cache" }); })); })
     /* no skipWaiting here: updates wait for the user's in-OS restart OK */
   );
 });
@@ -166,17 +166,25 @@ self.addEventListener("fetch", function (e) {
     return;
   }
 
-  /* static assets: stale-while-revalidate */
-  e.respondWith(
-    caches.match(req).then(function (hit) {
-      var network = fetch(req).then(function (res) {
-        if (res && res.ok) {
-          var copy = res.clone();
-          caches.open(STATIC_CACHE).then(function (c) { c.put(req, copy); });
-        }
-        return res;
-      }).catch(function () { return hit; });
-      return hit || network;
-    })
-  );
+  /* static assets: NETWORK-FIRST with no-cache revalidation, timeout
+     race to cache, !ok/content-type fallback. Stale-while-revalidate
+     mixed fresh index.html with stale app.js/style.css generations in
+     in-app webviews (X preview 2026-12-17). Cache = offline fallback,
+     current version only; captive-portal HTML never poisons JS/CSS. */
+  function cacheHit() {
+    return caches.open(STATIC_CACHE).then(function (c) { return c.match(req); })
+      .then(function (hit) { return hit || caches.open(SHELL_CACHE).then(function (c) { return c.match(req); }); });
+  }
+  var network = fetch(req, { cache: "no-cache" }).then(function (res) {
+    var ct = (res.headers.get("content-type") || "").toLowerCase();
+    var poisoned = /\.(js|css)$/.test(url.pathname) && ct.indexOf("text/html") !== -1;
+    if (!res.ok || poisoned) return cacheHit().then(function (hit) { return hit || res; });
+    var copy = res.clone();
+    caches.open(STATIC_CACHE).then(function (c) { c.put(req, copy); });
+    return res;
+  });
+  var timeout = new Promise(function (resolve) {
+    setTimeout(function () { cacheHit().then(function (hit) { if (hit) resolve(hit); }); }, 3500);
+  });
+  e.respondWith(Promise.race([network, timeout]).catch(function () { return cacheHit(); }));
 });

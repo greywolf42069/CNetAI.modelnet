@@ -1027,3 +1027,14 @@ a { color: var(--purple); }
     bottom: calc(var(--taskbar-h, 48px) + var(--note-h, 30px) + 40px); z-index: 50;
   }
 }
+
+/* UX specialist pass 2026-12-17: X-preview scroll/taskbar */
+@media (max-width:700px){
+ #desktop{top:0}
+ .window,.window:not(.dragged),.window.maximized{top:0!important;height:100%!important;max-height:100%}
+ .window-body{padding-bottom:28px}
+ #taskbar{gap:4px}
+ .start-btn{padding:1px 10px}
+ #taskbar-right{gap:4px;padding:0 2px}
+ #wallet-chip .win95-btn{padding:0 8px}
+}

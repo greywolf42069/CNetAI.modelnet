@@ -119,7 +119,7 @@
     if (!("serviceWorker" in navigator)) return;
     if (location.protocol !== "https:" &&
         !/^(localhost|127\.0\.0\.1)$/.test(location.hostname)) return;
-    navigator.serviceWorker.register("./sw.js").then(function (reg) {
+    navigator.serviceWorker.register("./sw.js", { updateViaCache: "none" }).then(function (reg) {
       function updateReady(worker) {
         // F6: a waiting update blocks TRANSACTIONS (app.js preflight /
         // doSend read this flag), never browsing. Deferring with

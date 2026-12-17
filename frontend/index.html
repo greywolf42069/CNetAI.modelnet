@@ -68,6 +68,25 @@
 }
 </script>
 <link rel="stylesheet" href="style.css">
+<style id="critical-mobile">
+/* Critical layout, inline in HTML: survives stale cached style.css/app.js
+   generation mixing (X in-app preview, 2026-12-17). */
+@media (max-width:700px),(max-height:500px) and (orientation:landscape){
+ #desktop{top:0!important;bottom:calc(48px + 30px + env(safe-area-inset-bottom,0px))!important}
+ .window,.window:not(.dragged),.window.maximized{top:0!important;left:0!important;right:0!important;width:auto!important;height:100%!important;max-height:100%!important}
+ .window.win-dialog{top:10%!important;height:auto!important;max-height:78vh!important;max-height:78dvh!important;left:8px!important;right:8px!important}
+ .window-body{overflow-y:auto!important;-webkit-overflow-scrolling:touch;padding-bottom:28px!important;max-height:none!important;min-height:0!important}
+ #wallet-note{left:0;right:0;bottom:calc(48px + env(safe-area-inset-bottom,0px));height:30px;display:flex;align-items:center;justify-content:center;position:fixed;z-index:9999;font-size:11.5px;font-weight:bold;color:#ffff00;background:#1a0533;padding:0 8px;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
+ #taskbar{height:calc(48px + env(safe-area-inset-bottom,0px))!important;padding-bottom:env(safe-area-inset-bottom,0px)!important}
+ #taskbar-right{flex:none;gap:4px}
+ #wallet-label,#taskbar-clock,#bbs-tray,.sh95-tray{display:none!important}
+ #taskbar-right:has(#wallet-label.wrong-chain){outline:2px solid #c00000}
+ #connect-btn{white-space:nowrap}
+ .task-btn{min-width:0!important;flex:1 1 0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+ #genesis-timer{flex:none;white-space:nowrap}
+}
+</style>
+
 </head>
 <body>
 <noscript>
@@ -194,7 +213,7 @@ HTTP transport stub, no rewards paid, no Sybil
 hardening yet. Nothing on this page means peers are
 replicating for pay today.
 
-SLICE SERVING (STAGE 1 -- V0.1 PROTOTYPE SHIPPED)
+SLICE SERVING (STAGE 1 -- PROTOCOL V0.3 SHIPPED)
 ------------------------------
 DON'T HAVE 500GB? SERVE A 7GB SLICE TO PEERS!
 
@@ -652,6 +671,29 @@ $MDINU. Purple is their light — we follow it.</pre>
 
 <div id="wallet-note">Pre-launch: everything is mock. Buy/sponsor: no approval, ever. Staking: exactly one approval, exact amount, to the staking contract. DEX: exact-amount approval to the canonical Uniswap V2 router only, and only when allowance is short (ETH-in needs no approval). Never a message signature, permit, or unlimited approval.</div>
 
+<script>
+/* Genesis timer + short mobile titles: inline, zero dependencies.
+   Single writer: yields permanently once app.js ticks (it owns config
+   errors / LIVE state); until then reads config if present. */
+(function(){var T=1798221600000,dead=false;
+ function tick(){if(dead||window.__MODELNET_TIMER_OWNER){dead=true;return}
+  var el=document.getElementById("genesis-timer");if(!el)return;
+  var t=T,c=window.MODELNET_CONFIG;
+  if(c&&c.launchTimestampUtc){t=Date.parse(c.launchTimestampUtc);
+   if(!isFinite(t)){dead=true;return}}
+  var d=t-Date.now();if(d<=0){el.textContent="\u23f3 GENESIS";return}
+  var s=Math.floor(d/1000),p=function(n){return String(n).padStart(2,"0")};
+  el.textContent="\u23f3 "+Math.floor(s/86400)+"d "+p(Math.floor(s%86400/3600))+":"+p(Math.floor(s%3600/60))+":"+p(s%60)}
+ tick();setInterval(tick,1000);
+ function shorten(){if(!(window.matchMedia&&matchMedia("(max-width:700px)").matches))return;
+  document.querySelectorAll(".tb-title").forEach(function(t){
+   var n=t.textContent.replace(/^C:\\MODELNET\\/,"");
+   if(n!==t.textContent)t.textContent=n})}
+ shorten();
+ if(window.MutationObserver)new MutationObserver(shorten)
+   .observe(document.body,{childList:true,subtree:true,characterData:true});
+})();
+</script>
 <script src="config.js"></script>
 <script src="fs1071.js"></script>
 <script src="app.js"></script>
