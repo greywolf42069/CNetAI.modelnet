@@ -491,7 +491,7 @@
       var freeze = Date.parse(CFG.freezeTimestampUtc);
       var now = Date.now();
       var diff = launch - now;
-      var cd = $("countdown"), fc = $("freeze-countdown");
+      var cd = $("countdown"), fc = $("freeze-countdown"), gt = $("genesis-timer");
       if (cd) {
         if (!isFinite(launch)) {
           cd.textContent = "CONFIG ERROR — INVALID GENESIS TIMESTAMP";
@@ -504,6 +504,17 @@
           var m = String(Math.floor((s % 3600) / 60)).padStart(2, "0");
           var sec = String(s % 60).padStart(2, "0");
           cd.textContent = days + "d " + h + ":" + m + ":" + sec;
+        }
+      }
+      if (gt) {
+        if (!isFinite(launch)) gt.textContent = "⏳ CONFIG ERROR";
+        else if (diff <= 0) gt.textContent = launched() ? "🟢 LIVE" : "⏳ GENESIS";
+        else {
+          var gs = Math.floor(diff / 1000);
+          gt.textContent = "⏳ " + Math.floor(gs / 86400) + "d " +
+            String(Math.floor((gs % 86400) / 3600)).padStart(2, "0") + ":" +
+            String(Math.floor((gs % 3600) / 60)).padStart(2, "0") + ":" +
+            String(gs % 60).padStart(2, "0");
         }
       }
       if (fc) {

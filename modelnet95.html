@@ -1066,6 +1066,14 @@ a { color: var(--purple); }
   .dex-grid { padding-bottom: 64px; }
 }
 
+/* genesis timer: persistent taskbar chip, desktop + phone, no scroll */
+#genesis-timer {
+  font-family: "Courier New", monospace; font-weight: bold; font-size: 12px;
+  color: #3b1470; white-space: nowrap; padding: 0 2px;
+}
+@media (max-width: 700px) { #genesis-timer { font-size: 12.5px; } }
+@media (max-width: 700px) { #bbs-tray { display: none !important; } }
+
 </style>
 </head>
 <body>
@@ -1644,6 +1652,7 @@ $MDINU. Purple is their light — we follow it.</pre>
       <button id="connect-btn" class="win95-btn">Connect</button>
       <span id="wallet-label">no wallet</span>
     </span>
+    <span id="genesis-timer" title="Genesis — Dec 25 2026 12:00 CST">⏳ --d --:--:--</span>
     <span id="taskbar-clock" title="Click for the founding document">--:--</span>
   </div>
 </div>
@@ -3204,7 +3213,7 @@ window.MODELNET_FS1071 = {
       var freeze = Date.parse(CFG.freezeTimestampUtc);
       var now = Date.now();
       var diff = launch - now;
-      var cd = $("countdown"), fc = $("freeze-countdown");
+      var cd = $("countdown"), fc = $("freeze-countdown"), gt = $("genesis-timer");
       if (cd) {
         if (!isFinite(launch)) {
           cd.textContent = "CONFIG ERROR — INVALID GENESIS TIMESTAMP";
@@ -3217,6 +3226,17 @@ window.MODELNET_FS1071 = {
           var m = String(Math.floor((s % 3600) / 60)).padStart(2, "0");
           var sec = String(s % 60).padStart(2, "0");
           cd.textContent = days + "d " + h + ":" + m + ":" + sec;
+        }
+      }
+      if (gt) {
+        if (!isFinite(launch)) gt.textContent = "⏳ CONFIG ERROR";
+        else if (diff <= 0) gt.textContent = launched() ? "🟢 LIVE" : "⏳ GENESIS";
+        else {
+          var gs = Math.floor(diff / 1000);
+          gt.textContent = "⏳ " + Math.floor(gs / 86400) + "d " +
+            String(Math.floor((gs % 86400) / 3600)).padStart(2, "0") + ":" +
+            String(Math.floor((gs % 3600) / 60)).padStart(2, "0") + ":" +
+            String(gs % 60).padStart(2, "0");
         }
       }
       if (fc) {
