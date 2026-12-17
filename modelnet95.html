@@ -1081,6 +1081,15 @@ a { color: var(--purple); }
   #wallet-chip .win95-btn { padding: 0 8px; }
   .countdown-label { font-size: 10px; letter-spacing: 0; }
 }
+@media (max-width: 700px) {
+  .dex-chart-panel, .dex-swap-panel, .dex-portfolio-panel, .dex-activity-panel { width: 100%; }
+}
+@media (max-height: 500px) and (orientation: landscape) {
+  .dex-swap-btn {
+    position: fixed; left: 18px; right: 18px; width: auto;
+    bottom: calc(var(--taskbar-h, 48px) + var(--note-h, 30px) + 40px); z-index: 50;
+  }
+}
 
 </style>
 </head>
@@ -1183,6 +1192,12 @@ else:
 
     — "if" is a big conditional.
 
+What happens to independent access to artificial
+intelligence when the platforms distributing it become
+subject to mandatory identity-gating?
+
+ModelNet is the answer under construction.
+
 THE TWO-WEEKS DOCTRINE
 ----------------------
 In a crisis, distribution infrastructure lives or dies in
@@ -1190,12 +1205,6 @@ about two weeks. Two weeks of replication, mirroring, and
 seed bandwidth decide whether a model outlives the platform
 that hosted it. ModelNet exists so those two weeks are
 funded before they are needed.
-
-What happens to independent access to artificial
-intelligence when the platforms distributing it become
-subject to mandatory identity-gating?
-
-ModelNet is the answer under construction.
 
 STAGE 0 SCOPE -- READ THIS FIRST
 --------------------------------
@@ -3191,7 +3200,7 @@ window.MODELNET_FS1071 = {
         DOCTRINE + " Terminal v" + APP_VERSION + " · config v" + (CFG.configVersion || "?") + ".";
       wn.dataset.fullNote = fullNote;
       // mobile: reserved one-line strip, tap opens the full doctrine verbatim
-      wn.textContent = (window.matchMedia && window.matchMedia("(max-width: 700px)").matches)
+      wn.textContent = (window.matchMedia && window.matchMedia("(max-width: 700px), (max-height: 500px) and (orientation: landscape)").matches)
         ? (live ? "⚠ LIVE — NO UNLIMITED APPROVALS. Tap: doctrine"
                 : "⚠ PRE-LAUNCH MOCK — NO APPROVALS. Tap: doctrine")
         : fullNote;
