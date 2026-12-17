@@ -627,18 +627,29 @@
   }
 
   step("auction-ui", function () {
+    function setQty(v) {
+      var q = $("auc-qty");
+      if (!q) return;
+      q.value = String(v);
+      refreshQuote(); flashQuote();
+    }
     on("auc-qty", "input", refreshQuote);
     on("auc-quote-btn", "click", function () { refreshQuote(); flashQuote(); });
     on("auc-qty-plus", "click", function () {
       var q = $("auc-qty");
-      q.value = Math.min(9999, (parseInt(q.value, 10) || 0) + 1);
-      refreshQuote(); flashQuote();
+      var n = parseFloat(q.value);
+      if (!isFinite(n) || n < 0) n = 0;
+      setQty(Math.min(9999, Math.round((n + 0.1) * 10) / 10));
     });
     on("auc-qty-minus", "click", function () {
       var q = $("auc-qty");
-      q.value = Math.max(0, (parseFloat(q.value) || 0) - 1);
-      refreshQuote(); flashQuote();
+      var n = parseFloat(q.value);
+      if (!isFinite(n) || n < 0) n = 0;
+      setQty(Math.max(0.1, Math.round((n - 0.1) * 10) / 10));
     });
+    on("auc-qty-preset-01", "click", function () { setQty("0.1"); });
+    on("auc-qty-preset-05", "click", function () { setQty("0.5"); });
+    on("auc-qty-preset-1", "click", function () { setQty("1"); });
   });
 
   /* ================= LEADERBOARD + INDEXER ADAPTER =================
