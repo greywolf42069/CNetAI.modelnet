@@ -26,7 +26,7 @@
   var CANONICAL_REPO = "https://github.com/greywolf42069/CNetAI.modelnet";
   var CANONICAL_X = "https://x.com/modelnetstate";
   var DOCTRINE = CFG.approvalDoctrine ||
-    "Buy/sponsor: no approval, ever. Staking: exactly one approval, exact amount, to the staking contract. Never a message signature, permit, or unlimited approval.";
+    "Buy/sponsor: no approval, ever. Staking: exactly one approval, exact amount, to the staking contract. DEX: exact-amount approval to the canonical Uniswap V2 router only, and only when allowance is short (ETH-in needs no approval). Never a message signature, permit, or unlimited approval.";
   function $(id) { return document.getElementById(id); }
   function isZero(a) { return !a || String(a).toLowerCase() === ZERO; }
   function genesisMs() { return Date.parse(CFG.launchTimestampUtc); }
@@ -405,7 +405,9 @@
     openWindow: openWindow, closeWindow: closeWindow,
     minimizeWindow: minimizeWindow, restoreWindow: restoreWindow,
     focusWindow: focusWindow, toggleMaximize: toggleMaximize,
-    toggleStartMenu: toggleStartMenu, dlg: dlg, syncTaskbar: syncTaskbar
+    toggleStartMenu: toggleStartMenu, dlg: dlg, syncTaskbar: syncTaskbar,
+    getAccount: function () { return account; },
+    getChainId: function () { return chainId; }
   };
 
   step("clock", function () {
@@ -811,6 +813,15 @@
   function fmtAddr(a) { return a.slice(0, 6) + "…" + a.slice(-4); }
 
   function updateWalletUI() {
+    // Notify shell modules (dex.js) of connect/account/chain changes.
+    if (typeof window.dispatchEvent === "function") {
+      try {
+        var Ev = window.CustomEvent || (typeof CustomEvent === "function" ? CustomEvent : null);
+        if (Ev) window.dispatchEvent(new Ev("modelnet-wallet", {
+          detail: { account: account, chainId: chainId }
+        }));
+      } catch (e) { /* event is best-effort */ }
+    }
     var lbl = $("wallet-label");
     var btn = $("connect-btn");
     if (!lbl || !btn) return;

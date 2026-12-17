@@ -578,3 +578,245 @@ a { color: var(--purple); }
   .files-row { padding: 9px 6px; }
   .files-notepad { max-height: 56vh; font-size: 12.5px; }
 }
+
+/* ===== dex.js: MNST DEX (State Exchange) ===== */
+#win-dex .window-body { padding: 6px; }
+@media (min-width: 701px) { #win-dex { max-width: calc(100vw - 204px); } }
+.dex-root {
+  font-size: 14px; line-height: 1.4; color: #000; min-width: 0;
+  overflow-x: hidden; user-select: text; -webkit-user-select: text;
+}
+.dex-root .dex-num, .dex-monospace {
+  font-family: ui-monospace, Consolas, "Courier New", monospace;
+}
+.dex-header {
+  padding: 6px; margin-bottom: 8px; min-width: 0;
+  border-top: 2px solid var(--white); border-left: 2px solid var(--white);
+  border-right: 2px solid var(--gray-dark); border-bottom: 2px solid var(--gray-dark);
+  background: var(--gray);
+}
+.dex-header-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.dex-pair-title { font-size: 18px; font-weight: bold; font-family: ui-monospace, Consolas, "Courier New", monospace; }
+.dex-quote-price, .dex-quote-change { font-size: 14px; font-weight: bold; }
+.dex-pill {
+  padding: 2px 8px; border: 2px solid #000; font-size: 14px; font-weight: bold;
+  white-space: nowrap; line-height: 1.25;
+}
+.dex-pill-pre { background: #ffff00; color: #000; }
+.dex-pill-amm { background: #ffb000; color: #000; }
+.dex-pill-live { background: #008000; color: #fff; }
+.dex-anti {
+  margin-top: 6px; padding: 5px 7px; background: #ffffcc; color: #000;
+  border: 2px solid #000; font-size: 14px; font-weight: bold; line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.dex-swap-anti { margin: 6px 0; }
+
+.dex-grid { display: flex; gap: 8px; align-items: flex-start; min-width: 0; }
+.dex-col { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.dex-col-left { flex: 3 1 0; }
+.dex-col-right { flex: 2 1 0; }
+.dex-panel { margin-top: 0; padding: 8px; min-width: 0; }
+.dex-panel-head {
+  display: flex; justify-content: space-between; align-items: center;
+  gap: 6px; margin-bottom: 6px; flex-wrap: wrap;
+}
+.dex-root .panel-title { font-size: 14px; letter-spacing: 0.2px; }
+.dex-allow-note { font-size: 14px; font-weight: bold; color: #333; }
+
+.dex-pairs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.dex-pair-btn {
+  width: 100%; min-height: 44px; padding: 4px 6px; font-size: 14px; font-weight: bold;
+  font-family: ui-monospace, Consolas, "Courier New", monospace;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.dex-pair-btn.selected {
+  background: #3b1470; color: #fff; border-color: #c88aff;
+  box-shadow: inset 0 0 0 2px #c88aff;
+}
+
+.dex-swap-row { display: flex; justify-content: space-between; align-items: flex-end; gap: 8px; }
+.dex-field-label { display: block; font-size: 14px; font-weight: bold; margin: 8px 0 2px; }
+.dex-flip {
+  min-width: 44px; min-height: 44px; padding: 0; font-size: 22px; line-height: 1;
+  font-weight: bold; flex: none;
+}
+.dex-amount-input {
+  width: 100%; min-height: 44px; padding: 6px 8px; font-size: 18px;
+  color: #000; background: #fff;
+}
+.dex-amount-input[readonly] { background: #f4f4f4; color: #000; }
+.dex-amount-input::placeholder { color: #555; opacity: 1; }
+.dex-balance-line { font-size: 14px; margin: 3px 0 4px; overflow-wrap: anywhere; }
+.dex-pct-row { display: flex; gap: 6px; margin: 4px 0 6px; flex-wrap: wrap; }
+.dex-pct-btn {
+  flex: 1 1 0; min-height: 42px; min-width: 48px; padding: 4px 2px;
+  font-size: 14px; font-weight: bold; font-family: ui-monospace, Consolas, "Courier New", monospace;
+}
+.dex-quote-note {
+  margin: 4px 0 6px; padding: 5px 7px; min-height: 30px; font-size: 14px;
+  line-height: 1.35; color: #000; background: #fff; overflow-wrap: anywhere;
+  border-top: 2px solid var(--gray-dark); border-left: 2px solid var(--gray-dark);
+  border-right: 2px solid var(--white); border-bottom: 2px solid var(--white);
+}
+.dex-slip-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+.dex-slip-row .dex-field-label { margin: 0; flex: none; }
+.dex-slip-btn {
+  min-height: 40px; min-width: 48px; padding: 4px 8px; font-size: 14px;
+  font-family: ui-monospace, Consolas, "Courier New", monospace;
+}
+.dex-slip-btn.selected { background: #3b1470; color: #fff; border-color: #c88aff; }
+.dex-slip-input { flex: 1 1 90px; min-width: 75px; min-height: 40px; font-size: 14px; padding: 4px 6px; }
+.dex-slip-note { font-size: 14px; margin: 3px 0 4px; color: #222; }
+.dex-slip-bad { color: #a00000; font-weight: bold; }
+
+.dex-details { margin-top: 4px; }
+.dex-detail-row {
+  display: flex; justify-content: space-between; align-items: baseline; gap: 8px;
+  font-size: 14px; padding: 3px 0; border-bottom: 1px solid #a8a8a8;
+  flex-wrap: wrap;
+}
+.dex-detail-row span:first-child { font-weight: bold; flex: none; }
+.dex-detail-row span:last-child { text-align: right; min-width: 0; overflow-wrap: anywhere; }
+
+.dex-approval-note {
+  margin: 6px 0; padding: 6px; font-size: 14px; line-height: 1.35; color: #000;
+  background: #fff3cd; border: 2px solid #000; overflow-wrap: anywhere;
+}
+.dex-swap-btn {
+  width: 100%; min-height: 48px; margin-top: 6px; padding: 8px 10px;
+  font-size: 16px; font-weight: bold; font-family: var(--font);
+  white-space: normal; line-height: 1.25;
+}
+.dex-swap-btn:disabled { color: #222; background: #b8b8b8; text-shadow: none; }
+.dex-swap-reason {
+  margin-top: 6px; font-size: 14px; line-height: 1.35; color: #000;
+  overflow-wrap: anywhere;
+}
+.dex-swap-reason-warn {
+  padding: 5px 6px; background: #ffffcc; border: 2px solid #000; font-weight: bold;
+}
+.dex-tx-status {
+  margin-top: 6px; padding: 6px; font-size: 14px; line-height: 1.35; color: #000;
+  background: #fff; border: 2px solid #000; overflow-wrap: anywhere;
+}
+.dex-tx-error { background: #ffe0e0; border-color: #a00000; color: #600; }
+.dex-tx-status a { font-weight: bold; color: #3b1470; }
+
+.dex-chart-title { font-size: 14px; font-weight: bold; margin-bottom: 6px; line-height: 1.35; }
+.dex-tf-group { display: flex; gap: 4px; }
+.dex-tf-btn {
+  min-height: 40px; min-width: 46px; padding: 4px 8px; font-size: 14px; font-weight: bold;
+  font-family: ui-monospace, Consolas, "Courier New", monospace;
+}
+.dex-tf-btn.selected { background: #3b1470; color: #fff; border-color: #c88aff; }
+.dex-chart-wrap {
+  position: relative; width: 100%; min-height: 232px; background: #fff;
+  border-top: 2px solid var(--gray-dark); border-left: 2px solid var(--gray-dark);
+  border-right: 2px solid var(--white); border-bottom: 2px solid var(--white);
+  overflow: hidden;
+}
+.dex-canvas { display: block; width: 100%; height: 230px; background: #fff; touch-action: pan-y; }
+.dex-chart-state {
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  text-align: center; padding: 14px; background: #fff;
+  color: #000; font-size: 14px; line-height: 1.4; overflow-wrap: anywhere;
+}
+.dex-chart-error { color: #800000; font-weight: bold; }
+.dex-chart-readout {
+  margin-top: 4px; padding: 4px 6px; min-height: 24px; font-size: 14px; color: #000;
+  background: #fff; overflow-wrap: anywhere;
+  border-top: 2px solid var(--gray-dark); border-left: 2px solid var(--gray-dark);
+  border-right: 2px solid var(--white); border-bottom: 2px solid var(--white);
+}
+
+.dex-activity {
+  font-size: 14px; line-height: 1.4; color: #000; background: #fff; padding: 6px;
+  min-height: 44px; overflow-wrap: anywhere;
+  border-top: 2px solid var(--gray-dark); border-left: 2px solid var(--gray-dark);
+  border-right: 2px solid var(--white); border-bottom: 2px solid var(--white);
+}
+.dex-act-row { display: flex; flex-direction: column; gap: 2px; padding: 4px 0; border-bottom: 1px solid #ddd; }
+.dex-act-row:last-child { border-bottom: none; }
+.dex-act-meta { font-size: 14px; color: #333; }
+.dex-act-meta a { font-weight: bold; }
+
+.dex-refresh-btn { min-height: 40px; padding: 4px 10px; font-size: 14px; font-weight: bold; }
+.dex-portfolio-note { font-size: 14px; margin-bottom: 4px; line-height: 1.35; overflow-wrap: anywhere; }
+.dex-warn { color: #800000; font-weight: bold; }
+.dex-empty {
+  font-size: 14px; line-height: 1.4; color: #000; background: #fff; padding: 8px;
+  overflow-wrap: anywhere;
+  border-top: 2px solid var(--gray-dark); border-left: 2px solid var(--gray-dark);
+  border-right: 2px solid var(--white); border-bottom: 2px solid var(--white);
+}
+.dex-connect-btn { width: 100%; min-height: 44px; margin-top: 6px; font-size: 15px; font-weight: bold; }
+.dex-portfolio { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.dex-pf-row {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas: "sym sym usd" "bal bal pct" "bar bar bar";
+  gap: 2px 6px; align-items: center; width: 100%; min-height: 44px;
+  padding: 5px 7px; text-align: left; font-size: 14px; color: #000;
+  font-family: var(--font); cursor: pointer;
+}
+.dex-pf-row:hover { background: #e6e0ff; }
+.dex-pf-sym { grid-area: sym; font-weight: bold; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dex-pf-usd { grid-area: usd; text-align: right; }
+.dex-pf-bal { grid-area: bal; overflow-wrap: anywhere; }
+.dex-pf-pct { grid-area: pct; text-align: right; }
+.dex-pf-row .dex-alloc {
+  grid-area: bar; display: block; height: 8px; background: #e2e2e2;
+  border: 1px solid #808080; overflow: hidden;
+}
+.dex-pf-row .dex-alloc-fill { display: block; height: 100%; background: #4b0082; max-width: 100%; }
+.dex-portfolio-total { font-size: 15px; font-weight: bold; margin-top: 6px; overflow-wrap: anywhere; }
+
+@media (max-width: 700px) {
+  .dex-grid { flex-direction: column; }
+  .dex-col { display: contents; }
+  .dex-swap-panel { order: 1; }
+  .dex-chart-panel { order: 2; }
+  .dex-portfolio-panel { order: 3; }
+  .dex-activity-panel { order: 4; }
+  .dex-header-line { gap: 6px; }
+  .dex-pair-title { font-size: 16px; }
+  .dex-pairs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .dex-swap-btn { min-height: 50px; }
+  .dex-anti { font-size: 14px; }
+}
+
+/* Desktop compaction (after base DEX rules so the cascade applies):
+   full swap panel incl. button + reason fits at 1280x900 without scrolling
+   the window body. Mobile rules above are untouched. */
+@media (min-width: 701px) {
+  #win-dex { max-width: calc(100vw - 204px); }
+  .dex-header { padding: 4px; margin-bottom: 6px; }
+  .dex-anti { margin-top: 4px; padding: 4px 6px; }
+  .dex-grid { gap: 6px; }
+  .dex-col { gap: 6px; }
+  .dex-panel { padding: 4px; }
+  .dex-panel-head { margin-bottom: 2px; line-height: 1.2; }
+  .dex-pairs { gap: 4px; }
+  .dex-pair-btn { min-height: 40px; padding: 2px 4px; }
+  .dex-swap-panel .dex-field-label { margin: 4px 0 1px; line-height: 1.25; }
+  .dex-flip { min-width: 40px; min-height: 40px; font-size: 20px; }
+  .dex-amount-input { min-height: 40px; padding: 4px 6px; }
+  .dex-balance-line { margin: 2px 0 3px; line-height: 1.25; }
+  .dex-pct-row { gap: 4px; margin: 2px 0 4px; }
+  .dex-pct-btn { min-height: 40px; }
+  .dex-quote-note { margin: 3px 0 4px; padding: 3px 6px; min-height: 0; line-height: 1.25; }
+  .dex-slip-row { gap: 4px; flex-wrap: nowrap; margin-top: 4px; }
+  .dex-slip-btn { min-width: 44px; min-height: 40px; padding: 2px 4px; }
+  .dex-slip-input { flex: 1 1 60px; min-width: 52px; min-height: 40px; padding: 2px 5px; }
+  .dex-slip-note { margin: 2px 0; line-height: 1.25; }
+  .dex-slip-note:not(.dex-slip-bad) { display: none; }
+  .dex-details { margin-top: 2px; }
+  .dex-detail-row { padding: 1px 0; line-height: 1.2; }
+  .dex-detail-row:last-child { border-bottom: none; }
+  .dex-swap-anti { display: none; }
+  .dex-swap-btn { min-height: 48px; margin-top: 4px; padding: 4px 8px; font-size: 15px; line-height: 1.2; }
+  .dex-swap-reason { margin-top: 4px; line-height: 1.2; }
+  .dex-swap-reason-warn { padding: 2px 4px; }
+  .dex-chart-wrap { min-height: 184px; }
+  .dex-canvas { height: 180px; }
+}

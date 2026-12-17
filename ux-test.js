@@ -65,6 +65,12 @@ function parseHTML(html) {
 /* ---------- selector matching ---------- */
 function matchSimple(el, sel) {
   if (!(el instanceof El)) return false;
+  const notRe = /:not\(([^)]+)\)/g;
+  let nm;
+  while ((nm = notRe.exec(sel))) {
+    if (matchSimple(el, nm[1])) return false;
+  }
+  sel = sel.replace(/:not\([^)]+\)/g, "");
   const tag = sel.match(/^[a-zA-Z0-9]+/);
   const idM = sel.match(/#([\w-]+)/);
   const clsM = sel.match(/\.[\w-]+/g);
@@ -254,6 +260,7 @@ window.fetch = global.fetch;
 
 eval(fs.readFileSync(path.join(dir, "config.js"), "utf8"));
 eval(fs.readFileSync(path.join(dir, "app.js"), "utf8"));
+eval(fs.readFileSync(path.join(dir, "dex.js"), "utf8"));
 
 /* ---------- CSS cascade: parse style.css, compute display ----------
  * Handles: author rules, specificity (id/class/tag), source order,
@@ -325,23 +332,32 @@ function mediaApplies(media, width) {
 function specificity(sel) {
   const ids = (sel.match(/#[\w-]+/g) || []).length;
   const clss = (sel.match(/\.[\w-]+|\[[\w-]+/g) || []).length;
-  const tags = (sel.replace(/#[\w-]+|\.[\w-]+|\[[^\]]*\]/g, "").match(/[a-zA-Z][\w-]*/g) || []).length;
+  const tags = (sel.replace(/:not\([^)]*\)/g, "").replace(/#[\w-]+|\.[\w-]+|\[[^\]]*\]/g, "").match(/[a-zA-Z][\w-]*/g) || []).length;
   return ids * 100 + clss * 10 + tags;
 }
 
 function selAppliesToDisplay(el, sel) {
-  // skip pseudo/functional selectors — not relevant for display here
-  if (/[:,(>+~]|::/.test(sel.replace(/\[hidden\]/, ""))) return false;
+  // skip pseudo/functional selectors — not relevant for display here (except :not)
+  const plain = sel.replace(/\[hidden\]/, "").replace(/:not\([^)]*\)/g, "");
+  if (/[:,(>+~]|::/.test(plain)) return false;
   try { return matchSelector(el, sel); } catch (e) { return false; }
 }
 
 const cssRules = parseCSS(fs.readFileSync(path.join(dir, "style.css"), "utf8"));
 
-// resolve var(--x) using values declared on :root anywhere in the sheet
-function resolveVar(value) {
+// resolve var(--x) using the effective :root value for the viewport width
+function resolveVar(value, width) {
+  width = width === undefined ? window.innerWidth : width;
   return value.replace(/var\((--[\w-]+)\)/g, (m, name) => {
-    const r = cssRules.find(r => r.sel === ":root" && r.prop === name);
-    return r ? resolveVar(r.value) : m;
+    let best = null;
+    for (const r of cssRules) {
+      if (r.sel !== ":root" || r.prop !== name) continue;
+      if (!mediaApplies(r.media, width)) continue;
+      const imp = r.important ? 1 : 0;
+      const bestImp = best && best.important ? 1 : 0;
+      if (!best || imp > bestImp || (imp === bestImp && r.order > best.order)) best = r;
+    }
+    return best ? resolveVar(best.value, width) : m;
   });
 }
 
@@ -378,7 +394,7 @@ function computedStyle(el, prop, width) {
     if (prop === "display") return el.tagName === "div" || el.tagName === "pre" ? "block" : "inline";
     return null;
   }
-  return resolveVar(best.value);
+  return resolveVar(best.value, width);
 }
 
 function computedDisplay(el, width) {
@@ -558,7 +574,7 @@ const spEth = $id("sp-eth"), spIdIn = $id("sp-id"), spBtn = $id("sp-btn");
 assert("sponsor inputs enabled", !spEth.disabled && !spIdIn.disabled && !spBtn.disabled);
 spEth.value = "0.001";
 spBtn.click();
-assert("below-min sponsor shows min error", dlgWin.hidden === false && $id("dlg-msg").textContent.includes("Minimum sponsorship"), $id("dlg-msg").textContent);
+assert("below-min sponsor shows pre-launch dialog (preflight before amount check)", dlgWin.hidden === false && $id("dlg-msg").textContent.includes("PRE-LAUNCH"), $id("dlg-msg").textContent);
 $id("dlg-ok").click();
 spEth.value = "0.005";
 spBtn.click();
@@ -574,7 +590,9 @@ $id("dlg-ok").click();
 // 13. leaderboard rows
 const rows = qsa($id("lb-table"), "tbody tr");
 assert("leaderboard has rows", rows.length >= 5, "rows=" + rows.length);
-assert("leaderboard uses WANTED/RESERVED status", rows.some(r => r.textContent.includes("WANTED")) && rows.some(r => r.textContent.includes("RESERVED")));
+assert("leaderboard uses current status vocabulary (RESERVED + DELISTED/WITHDRAWN/AT LARGE/PUBLISHER VANISHED)",
+  rows.some(r => r.textContent.includes("RESERVED")) &&
+  rows.some(r => /DELISTED|WITHDRAWN|AT LARGE|PUBLISHER VANISHED/.test(r.textContent)));
 assert("bounty column header renamed", qsa($id("lb-table"), "th").some(t => t.textContent.includes("Bounty")));
 
 // 14. links wired to config
@@ -584,6 +602,7 @@ assert("repo link wired", $id("sm-repo").href.includes("github.com"), $id("sm-re
 // 15. single click opens every icon target
 qsa(document, ".desktop-icon").forEach(ic => {
   const target = ic.attrs["data-open"];
+  if (!target) return; // hidden PWA install icon has no window target
   const w = $id(target);
   w.hidden = true;
   ic.click();
@@ -600,7 +619,7 @@ const MOBILE = 375, DESKTOP = 1280;
 // We verify the fixed state directly below; here verify harness honesty:
 // if [hidden]{display:none!important} were missing, win-auction hidden would
 // compute to flex. Detect regression either way.
-const winIds = ["win-manifesto", "win-auction", "win-leaderboard", "win-treasury", "win-addresses", "win-constitution", "win-dialog", "win-shard", "win-game"];
+const winIds = ["win-manifesto", "win-auction", "win-leaderboard", "win-treasury", "win-addresses", "win-constitution", "win-dialog", "win-shard", "win-game", "win-dex"];
 
 // close everything first
 for (const id of winIds) $id(id).hidden = true;
@@ -629,8 +648,9 @@ assert("outside tap collapses menu (computed, mobile)", computedDisplay(menu, MO
 
 // desktop icons visible at mobile width — the Android-reachability bug
 const icons = qsa(document, ".desktop-icon");
-assert("desktop icons exist (incl. 1071 shard + CELLAR)", icons.length === 8, "count=" + icons.length);
+assert("desktop icons exist (incl. 1071 shard + CELLAR)", icons.length === 12, "count=" + icons.length);
 icons.forEach(ic => {
+  if (ic.hidden) return; // #icon-install is a hidden PWA install icon
   const lbl = ic.querySelector(".icon-label");
   assert("icon '" + (lbl ? lbl.textContent.replace(/\\s+/g, " ").trim() : ic.attrs["data-open"]) + "' computed visible at 375px", isVisible(ic, MOBILE), "display=" + computedDisplay(ic, MOBILE));
   assert("icon computed visible at desktop width", isVisible(ic, DESKTOP));
@@ -638,6 +658,7 @@ icons.forEach(ic => {
 
 // each icon tap opens window with computed visibility at mobile
 icons.forEach(ic => {
+  if (!ic.attrs["data-open"]) return; // hidden PWA install icon has no window target
   const w = $id(ic.attrs["data-open"]);
   w.hidden = true;
   ic.click();
@@ -707,7 +728,7 @@ assert(".window-body overflow:auto rule present (scrollable windows)", wbRule);
 // window starts at left >= rail width, so no window can intercept icon taps
 // on load. Maximized windows are the user's explicit choice and may cover it.
 console.log("\n== mobile icon-rail geometry ==");
-const railRule = cssRules.find(r => r.sel === ":root" && r.prop === "--rail" && mediaApplies(r.media, MOBILE));
+const railRule = cssRules.filter(r => r.sel === ":root" && r.prop === "--rail" && mediaApplies(r.media, MOBILE)).pop();
 assert("--rail custom property declared in mobile media", !!railRule);
 const RAIL = railRule ? px(railRule.value, MOBILE) : null;
 assert("rail width parses to px", RAIL !== null, String(railRule && railRule.value));
@@ -736,6 +757,7 @@ assert("manifesto not maximized on boot (maximize is user choice)", !manWin.clas
 
 // icons: static-positioned inside the rail column, not covered, >=40px targets
 icons.forEach(ic => {
+  if (ic.hidden) return; // hidden PWA install icon is not laid out in the rail
   const pos = computedStyle(ic, "position", MOBILE);
   assert("icon " + ic.attrs["data-open"] + " static-positioned in rail at 375px", pos === "static", "position=" + pos);
   const iw = px(computedStyle(ic, "width", MOBILE), MOBILE);
@@ -747,6 +769,7 @@ icons.forEach(ic => {
 
 // desktop width: icons keep absolute positioning (rail must not leak up)
 icons.forEach(ic => {
+  if (ic.hidden) return; // hidden PWA install icon is not laid out on desktop
   const pos = computedStyle(ic, "position", DESKTOP);
   assert("icon " + ic.attrs["data-open"] + " absolute at desktop width", pos === "absolute" || pos == null, "position=" + pos);
 });
@@ -823,6 +846,53 @@ assert(".window-body computed overflow is auto/scroll at mobile (content scrolls
 // maximized windows: still exactly viewport minus taskbar in mobile cascade
 const maxRuleMobile = cssRules.filter(r => /window\.maximized/.test(r.sel) && r.prop === "height" && mediaApplies(r.media, MOBILE));
 assert("maximized height rule present in mobile cascade", maxRuleMobile.length > 0);
+
+// 19. MNST DEX
+console.log("\n== MNST DEX ==");
+const dexWin = $id("win-dex");
+assert("win-dex exists", !!dexWin);
+assert("win-dex computed display:none when hidden (desktop)", computedDisplay(dexWin, DESKTOP) === "none", "got " + computedDisplay(dexWin, DESKTOP));
+assert("win-dex computed display:none when hidden (mobile 375)", computedDisplay(dexWin, MOBILE) === "none", "got " + computedDisplay(dexWin, MOBILE));
+const dexIcon = qsa(document, ".desktop-icon").find(ic => ic.attrs["data-open"] === "win-dex");
+assert("desktop icon for win-dex exists", !!dexIcon);
+if (dexIcon) {
+  dexWin.hidden = true;
+  dexIcon.click();
+  assert("single tap desktop icon opens win-dex", dexWin.hidden === false && isVisible(dexWin, DESKTOP));
+  dexWin.querySelector(".tb-close").click();
+  assert("close hides win-dex", dexWin.hidden === true);
+}
+const dexStart = qsa(document, "#start-menu .sm-item").find(el => el.attrs["data-open"] === "win-dex");
+assert("start menu item for win-dex exists", !!dexStart);
+if (dexStart) {
+  dexWin.hidden = true;
+  $id("start-menu").hidden = false;
+  dexStart.click();
+  assert("single tap start item opens win-dex", dexWin.hidden === false);
+  assert("start item closes start menu", $id("start-menu").hidden === true);
+}
+const pairBtns = qsa(dexWin, ".dex-pair-btn");
+const pairLabels = pairBtns.map(b => b.textContent.replace(/\s+/g, " ").trim());
+assert("exactly six pair options", pairBtns.length === 6, "count=" + pairBtns.length);
+const wantPairs = ["MNST/USDC", "MNST/USDT", "MNST/ETH", "MNST/SPX6900", "MNST/MOG", "MNST/BITCOIN"];
+assert("pair options are the six allowlisted symbols", JSON.stringify(pairLabels) === JSON.stringify(wantPairs), pairLabels.join("|"));
+const dexSwapBtn = $id("dex-swap-btn");
+const dexReason = $id("dex-swap-reason");
+assert("pre-genesis swap button disabled", !!dexSwapBtn && dexSwapBtn.disabled === true);
+assert("pre-genesis swap reason visible", !!dexReason && !dexReason.hidden && /genesis|AMM seed/i.test(dexReason.textContent), dexReason && dexReason.textContent);
+assert("anti-impersonator line present (before Dec 25 2026 + CANONICAL.md)",
+  /before Dec 25 2026 is fake/i.test(dexWin.textContent) && /CANONICAL\.md/.test(dexWin.textContent));
+const dexChartTitle = $id("dex-chart-title");
+assert("pre-genesis chart title is quote-only", !!dexChartTitle && /USDC \/ USD — quote token only/.test(dexChartTitle.textContent) && /MNST has no market until genesis/.test(dexChartTitle.textContent), dexChartTitle && dexChartTitle.textContent);
+const spxBtn = pairBtns.find(b => b.textContent.trim() === "MNST/SPX6900");
+if (spxBtn) spxBtn.click();
+assert("switching pair updates chart label", !!dexChartTitle && /SPX6900 \/ USD — quote token only/.test(dexChartTitle.textContent), dexChartTitle && dexChartTitle.textContent);
+assert("switching pair updates pair title", $id("dex-pair-title").textContent.includes("SPX6900"), $id("dex-pair-title").textContent);
+const dexPf = $id("dex-portfolio");
+assert("portfolio shows no-wallet state", !!dexPf && /No wallet connected/i.test(dexPf.textContent) && /Connect wallet/i.test(dexPf.textContent), dexPf && dexPf.textContent);
+const dexOut = $id("dex-amount-out");
+assert("pre-genesis amount-out is empty (no fake quote)", !!dexOut && String(dexOut.value) === "", dexOut && dexOut.value);
+assert("pre-genesis shows no MNST price/chart", !/MNST\s*\/\s*USD\b/.test(dexWin.textContent) && !/\$\s*\d/.test(dexPf ? dexPf.textContent : ""), dexPf && dexPf.textContent);
 
 console.log("\n== " + pass + " passed, " + fail + " failed ==");
 if (typeof module !== "undefined") module.exports = { pass, fail };
