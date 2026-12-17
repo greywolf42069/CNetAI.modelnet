@@ -41,3 +41,10 @@ down. If a mirror and this file ever disagree, this file wins.
 - Beacon mirror: https://modelnet-canonical.beacon.host
 - I2P mirror: http://p2lwhh2rkox3yqrboosncmpuunfng2dlqctns4rslm7uknx7on5q.b32.i2p
   (address reserved December 16, 2026; eepsite coming online)
+- Sepolia mirror: `0xd1eac105226c6732db459481de26d745d0acb430`
+  (testnet only; the mirror page's exact bytes are the contract's
+  bytecode after a leading `0x00`, readable via `eth_getCode`.
+  Published December 16, 2026 in tx
+  `0x7d69e6c45af5fa8852f9e3b0f4b620bd18891aaa1affdc83cbb94a631e25c671`.
+  This is a testnet copy of the warning, not a ModelNet contract —
+  nothing is deployed, there is no token, see above.)
