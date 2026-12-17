@@ -51,6 +51,31 @@ class TestCbor(unittest.TestCase):
         obj = {"x": [1, 2, {"y": b"\x00\xff"}], "n": 2**40}
         self.assertEqual(cbor_det.decode(cbor_det.encode(obj)), obj)
 
+    def test_hostile_input_raises_valueerror_only(self):
+        # M1 regression: deep nesting, unhashable map keys, overlong
+        # heads, non-canonical key order, and truncated heads must all
+        # raise ValueError — never RecursionError / TypeError /
+        # IndexError escaping into verify paths.
+        deep = b"\x81" * 5000 + b"\x00"          # 5000-deep nested array
+        array_key = b"\xa1\x81\x01\x02"          # {[1]: 2}
+        map_key = b"\xa1\xa0\x02"                # {{}: 2}
+        overlong_int = b"\x18\x05"               # 5 in 1-byte head form
+        overlong_len = b"\x58\x01\x00"           # bytes(1) overlong head
+        bad_order = b"\xa2\x61\x62\x01\x61\x61\x02"   # {"b":1,"a":2}
+        dup_key = b"\xa2\x61\x61\x01\x61\x61\x02"     # {"a":1,"a":2}
+        truncated_head = b"\x18"                 # head byte missing
+        truncated_head8 = b"\x1b\x00\x01"        # 8-byte head cut short
+        for blob in (deep, array_key, map_key, overlong_int,
+                     overlong_len, bad_order, dup_key, truncated_head,
+                     truncated_head8):
+            with self.assertRaises(ValueError, msg=blob[:16].hex()):
+                cbor_det.decode(blob)
+        # Nesting at the cap still decodes; one past it does not.
+        at_cap = b"\x81" * cbor_det.MAX_DEPTH + b"\x00"
+        cbor_det.decode(at_cap)
+        with self.assertRaises(ValueError):
+            cbor_det.decode(b"\x81" * (cbor_det.MAX_DEPTH + 2) + b"\x00")
+
 
 
 def small_leaves(n):

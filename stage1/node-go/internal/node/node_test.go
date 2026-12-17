@@ -220,3 +220,45 @@ func TestHaveValidator(t *testing.T) {
 		t.Fatal("garbage have accepted")
 	}
 }
+
+// M2 regression: DHT Select equal-seq ties break by envelope bytes,
+// never arrival order — both orderings select the same record.
+func TestValidatorSelectEqualSeqDeterministic(t *testing.T) {
+	id, _ := identity.Generate()
+	artifact := bytes.Repeat([]byte{0xab}, 32)
+	mk := func(hi uint64) []byte {
+		env, err := statement.Build(id, artifact,
+			[]statement.Range{{File: 0, Lo: 0, Hi: hi}},
+			nil, nil, 5, time.Hour, time.Time{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return env
+	}
+	a, b := mk(10), mk(5)
+	v := modelnetValidator{}
+	i1, err := v.Select("/modelnet/stmt/x/y", [][]byte{a, b})
+	if err != nil {
+		t.Fatal(err)
+	}
+	i2, err := v.Select("/modelnet/stmt/x/y", [][]byte{b, a})
+	if err != nil {
+		t.Fatal(err)
+	}
+	picked1 := [][]byte{a, b}[i1]
+	picked2 := [][]byte{b, a}[i2]
+	if !bytes.Equal(picked1, picked2) {
+		t.Fatal("equal-seq Select depends on arrival order")
+	}
+	// Higher seq wins regardless of order.
+	newer, err := statement.Build(id, artifact,
+		[]statement.Range{{File: 0, Lo: 0, Hi: 3}},
+		nil, nil, 6, time.Hour, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	i3, err := v.Select("/modelnet/stmt/x/y", [][]byte{a, newer})
+	if err != nil || i3 != 1 {
+		t.Fatalf("higher seq not selected: %d %v", i3, err)
+	}
+}

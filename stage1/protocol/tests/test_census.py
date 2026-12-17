@@ -146,6 +146,47 @@ class TestSybilDiscount(unittest.TestCase):
         self.assertAlmostEqual(c.chunk_count(0, 0).effective,
                                math.sqrt(3) + 4)
 
+    def test_bridging_statement_cannot_collapse_honest_holders(self):
+        # H1 regression: 7 honest holders, distinct payouts + /24s.
+        # One attacker statement listing an addr inside EACH honest
+        # /24 must not merge them (was: effective sqrt(8) = 2.83,
+        # custody arithmetic destroyed, repair for 5 copies owed).
+        honest = full_swarm(7, [64])
+        attacker = stmt(99, [[0, 0, 64]], payout=b"",
+                        addrs=["/ip4/45.%d.1.9/tcp/4001" % (i + 1)
+                               for i in range(7)])
+        # At most one addr key per peer, however many addrs are listed.
+        addr_keys = [k for k in cen.diversity_keys(attacker)
+                     if k[0] in ("net4", "net6")]
+        self.assertEqual(len(addr_keys), 1)
+        c = cen.census_from_statements(honest + [attacker], AID, [64],
+                                       now=NOW)
+        count = c.chunk_count(0, 0)
+        self.assertEqual(count.raw, 8)
+        # Attacker joins exactly one honest component: 6 + sqrt(2).
+        self.assertAlmostEqual(count.effective, 6 + math.sqrt(2))
+        self.assertTrue(c.in_custody())
+        self.assertEqual(c.under_replicated(), [])
+        self.assertEqual(cen.generate_repair_jobs(c), [])
+
+    def test_payout_addr_chain_cannot_bridge_components(self):
+        # H1 chain variant: attacker i claims honest i's payout and an
+        # addr in honest i+1's /24, trying to chain all honest holders
+        # into one transitive component. Each holder joins one
+        # component, so the chain never forms.
+        honest = full_swarm(7, [64])
+        attackers = [
+            stmt(50 + i, [[0, 0, 64]],
+                 payout=bytes([i + 1]) * 20,
+                 addrs=["/ip4/45.%d.1.9/tcp/4001" % ((i + 1) % 7 + 1)])
+            for i in range(7)]
+        c = cen.census_from_statements(honest + attackers, AID, [64],
+                                       now=NOW)
+        count = c.chunk_count(0, 0)
+        self.assertEqual(count.raw, 14)
+        self.assertGreaterEqual(count.effective, 7.0)
+        self.assertTrue(c.in_custody())
+
     def test_relay_and_private_addrs_do_not_discount(self):
         # Shared relay IP and shared RFC1918 /24 are not one operator:
         # NATed home peers must count in full.
@@ -350,6 +391,24 @@ class TestRepairClock(unittest.TestCase):
         outcome = cen.simulate_clock(job, sybils)
         self.assertFalse(outcome.filled)
         self.assertEqual(len(outcome.acceptances), 1)
+
+    def test_same_peer_asks_do_not_fill(self):
+        # H5 regression: seven ask rows, ONE peer id, no payout/addrs
+        # to link them. One PeerId is one copy, however many rows.
+        c = self.thin_census(holders=0, chunks=4096)
+        job = cen.generate_repair_jobs(c)[0]
+        self.assertEqual(job.copies_needed, 7)
+        asks = [cen.ProviderAsk(peer=b"one-peer", ask_rate=10 + i)
+                for i in range(7)]
+        outcome = cen.simulate_clock(job, asks)
+        self.assertFalse(outcome.filled)
+        self.assertEqual(len(outcome.acceptances), 1)
+        self.assertEqual(outcome.acceptances[0].peer, b"one-peer")
+        # The peer's cheapest ask is the one considered.
+        asks.append(cen.ProviderAsk(peer=b"one-peer", ask_rate=1))
+        outcome = cen.simulate_clock(job, asks)
+        self.assertEqual(len(outcome.acceptances), 1)
+        self.assertEqual(outcome.acceptances[0].tick, 0)
 
 
 if __name__ == "__main__":

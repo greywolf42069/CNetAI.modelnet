@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -106,8 +107,12 @@ func (k *KadDHT) PublishStatement(ctx context.Context, stmt *statement.Statement
 		return errors.New("node: statement/envelope peer mismatch")
 	}
 	peerID := identity.B58Encode(stmt.Peer)
+	keys, err := stmt.Keys()
+	if err != nil {
+		return err // spans too many record keys; refuse, don't publish (H3)
+	}
 	var errs []error
-	for _, key := range stmt.Keys() {
+	for _, key := range keys {
 		c, err := providerCID(key)
 		if err != nil {
 			return err
@@ -154,7 +159,11 @@ func (k *KadDHT) FindProviders(ctx context.Context, key []byte) ([]*statement.St
 }
 
 func statementClaimsKey(stmt *statement.Statement, key []byte) bool {
-	for _, k := range stmt.Keys() {
+	keys, err := stmt.Keys()
+	if err != nil {
+		return false // over key cap: claims nothing admissible (H3)
+	}
+	for _, k := range keys {
 		if string(k) == string(key) {
 			return true
 		}
@@ -188,8 +197,9 @@ func (k *KadDHT) GetManifest(ctx context.Context, artifactID []byte) ([]byte, er
 // modelnetValidator is the store-side admission gate for PUT_VALUE
 // records (TRANSPORT.md §4.2): every node that stores a record checks
 // it first, fail-closed. Select prefers the highest-seq statement
-// (newer replaces older everywhere) and refuses ties it cannot order
-// by returning the first valid one deterministically.
+// (newer replaces older everywhere); equal-seq ties break by envelope
+// bytes (lexicographically smallest), never by arrival order, so every
+// observer holding the same value set selects the same record (M2).
 type modelnetValidator struct{}
 
 func (modelnetValidator) Validate(key string, value []byte) error {
@@ -245,7 +255,8 @@ func (modelnetValidator) Select(key string, values [][]byte) (int, error) {
 		if err != nil {
 			continue
 		}
-		if best < 0 || stmt.Seq > bestSeq {
+		if best < 0 || stmt.Seq > bestSeq ||
+			(stmt.Seq == bestSeq && bytes.Compare(v, values[best]) < 0) {
 			best, bestSeq = i, stmt.Seq
 		}
 	}

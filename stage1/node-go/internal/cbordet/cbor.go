@@ -116,7 +116,10 @@ func encodeInto(buf *bytes.Buffer, v Value) error {
 }
 
 // Decode parses exactly one CBOR item and refuses trailing bytes,
-// duplicate map keys, non-text map keys, and out-of-subset majors.
+// duplicate map keys, non-text map keys, out-of-subset majors,
+// non-canonical heads (overlong int/length encodings), and
+// non-canonical map-key order (M1: deterministic is a decoder
+// property too — one value, one byte form, matching cbor_det.py).
 // Integers decode as uint64; byte strings as []byte (copied).
 func Decode(data []byte) (Value, error) {
 	v, end, err := decodeAt(data, 0, 0)
@@ -151,6 +154,9 @@ func decodeAt(data []byte, pos, depth int) (Value, int, error) {
 		}
 		val = uint64(data[pos])
 		pos++
+		if val < 24 { // canonical head: must not fit the inline form
+			return nil, 0, fmt.Errorf("%w: non-canonical head (overlong)", ErrMalformed)
+		}
 	case info == 25, info == 26, info == 27:
 		n := 2 << (info - 25) // 2, 4, 8 bytes
 		if pos+n > len(data) {
@@ -160,6 +166,10 @@ func decodeAt(data []byte, pos, depth int) (Value, int, error) {
 			val = val<<8 | uint64(data[pos+i])
 		}
 		pos += n
+		// Canonical head: the value must not fit a shorter encoding.
+		if val < [...]uint64{1 << 8, 1 << 16, 1 << 32}[info-25] {
+			return nil, 0, fmt.Errorf("%w: non-canonical head (overlong)", ErrMalformed)
+		}
 	default: // 28-31: reserved / indefinite-length
 		return nil, 0, fmt.Errorf("%w: reserved additional info", ErrMalformed)
 	}
@@ -198,7 +208,9 @@ func decodeAt(data []byte, pos, depth int) (Value, int, error) {
 			return nil, 0, fmt.Errorf("%w: map length implausible", ErrMalformed)
 		}
 		out := make(map[string]any, val)
+		var prevKeyEnc []byte
 		for i := uint64(0); i < val; i++ {
+			keyStart := pos
 			k, next, err := decodeAt(data, pos, depth+1)
 			if err != nil {
 				return nil, 0, err
@@ -208,6 +220,16 @@ func decodeAt(data []byte, pos, depth int) (Value, int, error) {
 			if !ok {
 				return nil, 0, fmt.Errorf("%w: non-text map key", ErrMalformed)
 			}
+			// Canonical key order: strictly increasing by (encoded
+			// length, encoded bytes) — duplicates fail this too.
+			keyEnc := data[keyStart:pos]
+			if prevKeyEnc != nil &&
+				(len(keyEnc) < len(prevKeyEnc) ||
+					(len(keyEnc) == len(prevKeyEnc) &&
+						bytes.Compare(keyEnc, prevKeyEnc) <= 0)) {
+				return nil, 0, fmt.Errorf("%w: map keys not in canonical order", ErrMalformed)
+			}
+			prevKeyEnc = keyEnc
 			if _, dup := out[ks]; dup {
 				return nil, 0, fmt.Errorf("%w: duplicate map key", ErrMalformed)
 			}

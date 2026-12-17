@@ -41,6 +41,9 @@ ALPHA_MAX_BPS = 1500                # alpha <= 0.15, LOCKED §5.4
 RESERVE_DRAW_MAX_BPS = 200          # <= 2% of reserve / epoch, LOCKED §5.4
 SEAT_MULTIPLIER_MAX_BPS = 15000     # PROPOSED cap 1.5x, sim/Wolf-lock pending
 BPS = 10000
+MAX_LIVE_REPLICAS = 1_000_000       # sanity bound on asserted census count
+MAX_VERIFIED_BYTES = 1 << 42        # manifest total-size cap (4 TiB)
+MAX_PROOF_LENGTH = 64               # payout-tree depth cap for verifiers
 
 
 # --------------------------------------------------------------------------
@@ -154,6 +157,16 @@ class ProviderSlice:
     live_replicas:  census count for the ranges held (incl. self), >= 1.
     possession_bps / service_bps: challenge pass rate / audit factor.
     seat_multiplier_bps: 10000 = no seat. Applied to rarity score only.
+    file_index / range_lo / range_hi: range identity of the slice
+    (leaf range [range_lo, range_hi) of one file). All three set, or
+    all three left at the -1 "unidentified" sentinel. Identified slices
+    get duplicate/overlap rejection and a live_replicas consistency
+    check against the other claimants in the same scoring set (H4);
+    unidentified slices are limited to one per (payout, artifact), so
+    the same bytes cannot be submitted twice under two rows. Either
+    way these are caller-asserted inputs: settlement must derive them
+    from (censusHash, transcriptsRoot, stake snapshot), not trust the
+    assertion (EPOCH.md §2/§8 — epoch-money gate).
     """
     payout_address: str
     artifact_id: bytes
@@ -162,6 +175,13 @@ class ProviderSlice:
     possession_bps: int = BPS
     service_bps: int = BPS
     seat_multiplier_bps: int = BPS
+    file_index: int = -1
+    range_lo: int = -1
+    range_hi: int = -1
+
+    @property
+    def has_range_identity(self):
+        return self.file_index >= 0
 
 
 def scarcity_bps(live_replicas):
@@ -169,8 +189,12 @@ def scarcity_bps(live_replicas):
     worth 10000, the 7th (custody threshold) ~1428, the 500th 20 (~0).
     Exact curve is sim/Wolf-lock; the shape (->0 as replicas grow) is
     the §5.7 requirement."""
-    if live_replicas < 1:
-        raise ValueError("live_replicas must be >= 1 (provider itself is live)")
+    if (not isinstance(live_replicas, int)
+            or isinstance(live_replicas, bool)
+            or not 1 <= live_replicas <= MAX_LIVE_REPLICAS):
+        raise ValueError(
+            f"live_replicas must be an int in [1, {MAX_LIVE_REPLICAS}] "
+            f"(provider itself is live), got {live_replicas!r}")
     return BPS // live_replicas
 
 
@@ -198,6 +222,43 @@ def seat_multiplier_bps(staked_mnst_milli):
     return min(SEAT_MULTIPLIER_MAX_BPS, BPS + bonus)
 
 
+def _check_slice(s):
+    """Validate one ProviderSlice's asserted inputs (H4). Returns the
+    normalized payout address. Fail-closed: anything out of shape is a
+    ValueError, never a silently-scored slice."""
+    addr = _norm_address(s.payout_address)
+    if not isinstance(s.artifact_id, (bytes, bytearray)) \
+            or len(s.artifact_id) != 32:
+        raise ValueError("artifact_id must be 32 bytes")
+    _check_amount("verified_bytes", s.verified_bytes)
+    if s.verified_bytes > MAX_VERIFIED_BYTES:
+        raise ValueError("verified_bytes exceeds manifest total-size cap")
+    scarcity_bps(s.live_replicas)      # type + range validation
+    for name in ("possession_bps", "service_bps"):
+        v = getattr(s, name)
+        if not isinstance(v, int) or isinstance(v, bool) \
+                or not (0 <= v <= BPS):
+            raise ValueError(f"{name} must be an int in [0, {BPS}], got {v!r}")
+    if not isinstance(s.seat_multiplier_bps, int) \
+            or isinstance(s.seat_multiplier_bps, bool) \
+            or not (BPS <= s.seat_multiplier_bps <= SEAT_MULTIPLIER_MAX_BPS):
+        raise ValueError(
+            f"seat_multiplier_bps must be an int in [{BPS}, "
+            f"{SEAT_MULTIPLIER_MAX_BPS}], got {s.seat_multiplier_bps!r}")
+    identity = (s.file_index, s.range_lo, s.range_hi)
+    if identity != (-1, -1, -1):
+        if not all(isinstance(x, int) and not isinstance(x, bool)
+                   for x in identity) \
+                or s.file_index < 0 or not 0 <= s.range_lo < s.range_hi:
+            raise ValueError(
+                "range identity must be file_index >= 0 and "
+                "0 <= range_lo < range_hi, or all -1 (unidentified)")
+        if s.verified_bytes > (s.range_hi - s.range_lo) * _merkle.LEAF_SIZE:
+            raise ValueError(
+                "verified_bytes exceeds the identified range's size")
+    return addr
+
+
 def provider_scores(slices):
     """Aggregate slices per payout identity -> integer score.
 
@@ -207,20 +268,55 @@ def provider_scores(slices):
     multiplier to that rarity score. Capacity with zero rarity (fully
     saturated replicas / failed challenges) scores zero at any seat
     multiplier.
+
+    Duplicate/overlap discipline (H4): the same bytes must not score
+    twice. Identified slices (range identity set) may not overlap
+    another slice of the same payout+artifact+file; unidentified
+    slices are limited to one per (payout, artifact) — aggregate, or
+    identify the ranges. And an identified slice's asserted
+    live_replicas must be at least the number of distinct payout
+    identities claiming an overlapping range in this scoring set, so
+    N providers cannot each assert sole-copy scarcity (live_replicas=1)
+    for the same range. What this cannot check: claimants omitted from
+    the set, and splitting across payout identities (free addresses
+    reset concavity — EPOCH.md §2, epoch-money gate).
     """
+    slices = list(slices)
+    addrs = [_check_slice(s) for s in slices]
+
+    unidentified = set()
+    for s, addr in zip(slices, addrs):
+        if not s.has_range_identity:
+            key = (addr, bytes(s.artifact_id))
+            if key in unidentified:
+                raise ValueError(
+                    "duplicate unidentified slice for payout+artifact; "
+                    "aggregate it or give slices range identity")
+            unidentified.add(key)
+    for i, (s, addr) in enumerate(zip(slices, addrs)):
+        if not s.has_range_identity:
+            continue
+        claimants = {addr}
+        for j, (t, t_addr) in enumerate(zip(slices, addrs)):
+            if j == i or not t.has_range_identity \
+                    or bytes(t.artifact_id) != bytes(s.artifact_id) \
+                    or t.file_index != s.file_index \
+                    or t.range_lo >= s.range_hi or s.range_lo >= t.range_hi:
+                continue
+            if t_addr == addr:
+                raise ValueError(
+                    "overlapping slices for one payout+artifact+file: "
+                    "the same bytes would score twice")
+            claimants.add(t_addr)
+        if s.live_replicas < len(claimants):
+            raise ValueError(
+                f"live_replicas={s.live_replicas} asserted but "
+                f"{len(claimants)} payout identities claim overlapping "
+                f"ranges in this scoring set")
+
     rarity = {}
     seat = {}
-    for s in slices:
-        addr = _norm_address(s.payout_address)
-        _check_amount("verified_bytes", s.verified_bytes)
-        for name in ("possession_bps", "service_bps"):
-            v = getattr(s, name)
-            if not (0 <= v <= BPS):
-                raise ValueError(f"{name} must be in [0, {BPS}], got {v}")
-        if not (BPS <= s.seat_multiplier_bps <= SEAT_MULTIPLIER_MAX_BPS):
-            raise ValueError(
-                f"seat_multiplier_bps must be in [{BPS}, "
-                f"{SEAT_MULTIPLIER_MAX_BPS}], got {s.seat_multiplier_bps}")
+    for s, addr in zip(slices, addrs):
         if addr in seat and seat[addr] != s.seat_multiplier_bps:
             raise ValueError(f"inconsistent seat multiplier for {addr}")
         seat[addr] = s.seat_multiplier_bps
@@ -314,9 +410,14 @@ def _norm_address(address):
 
 def payout_leaf_hash(epoch_id, payout_address, amount_wei):
     """Domain-separated leaf binding epoch, payee, and amount, so a proof
-    cannot be replayed across epochs, payees, or amounts."""
+    cannot be replayed across epochs, payees, or amounts. Out-of-range
+    epoch/amount raise ValueError (never OverflowError)."""
     _check_amount("epoch_id", epoch_id)
     _check_amount("amount_wei", amount_wei)
+    if epoch_id >= 1 << 64:
+        raise ValueError("epoch_id must fit uint64")
+    if amount_wei >= 1 << 256:
+        raise ValueError("amount_wei must fit uint256")
     addr = _norm_address(payout_address)
     return hashlib.sha256(
         _LEAF_DOMAIN
@@ -390,14 +491,29 @@ def _root_from_leaf_hash(leaf_hash, index, proof, leaf_count):
 def verify_payout_proof(root, epoch_id, payout_address, amount_wei,
                         leaf_index, proof, leaf_count):
     """True iff (epoch, payee, amount) is the leaf at leaf_index under root.
-    Any tampering with epoch/payee/amount/index/proof returns False."""
+
+    Never raises (M5): any tampering or malformed input — out-of-range
+    epoch/amount, non-int index/count, oversized or non-bytes proof,
+    wrong-length root — returns False. Proof length is capped before
+    any recursion, so a hostile proof cannot exhaust the stack."""
     try:
-        if not (0 <= leaf_index < leaf_count):
+        if not isinstance(root, (bytes, bytearray)) or len(root) != 32:
+            return False
+        for v in (leaf_index, leaf_count):
+            if not isinstance(v, int) or isinstance(v, bool):
+                return False
+        if not (0 <= leaf_index < leaf_count) or leaf_count > (1 << 64):
+            return False
+        if not isinstance(proof, (list, tuple)) \
+                or len(proof) > MAX_PROOF_LENGTH \
+                or not all(isinstance(h, (bytes, bytearray)) and len(h) == 32
+                           for h in proof):
             return False
         leaf = payout_leaf_hash(epoch_id, payout_address, amount_wei)
-        return _root_from_leaf_hash(leaf, leaf_index, list(proof),
-                                    leaf_count) == root
-    except (ValueError, TypeError):
+        return _root_from_leaf_hash(
+            leaf, leaf_index, [bytes(h) for h in proof],
+            leaf_count) == bytes(root)
+    except (ValueError, TypeError, OverflowError, RecursionError):
         return False
 
 

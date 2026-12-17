@@ -13,6 +13,17 @@ inputs so any node deriving a census from the same statement set gets the
 same answer, and so the whole lane is testable against ground truth in a
 controlled swarm before a single real peer exists.
 
+ARITHMETIC-ONLY CUSTODY (v0.3 gate H2): the effective count and the
+in_custody() predicate are arithmetic over self-reported claims. Seven
+free PeerIds with empty payout and no addresses — or fabricated distinct
+/24s, which are never checked against anything — reach effective 7.0 and
+in_custody() == True for one operator. Effective count is therefore NOT
+custody evidence, and no downstream consumer (epoch scoring, repair
+escrow, any public claim) may treat it as such until diversity hints are
+observer-measured (observed connection address / ASN / uptime) and
+possession is challenge-verified. The word "custody" must not leave this
+prototype until then. See CENSUS.md §6.
+
 The three counts, kept distinct everywhere (conflating them is how fake
 custody happens):
 
@@ -82,16 +93,32 @@ class CensusError(ValueError):
 # --------------------------------------------------------------------------
 # Diversity keys — the Sybil discount heuristic, in full.
 #
-# Two holders of a chunk are linked into one diversity component if they
-# share ANY of:
-#   * payout address (non-empty): one operator collecting for many PeerIds
-#     is the cheapest Sybil tell there is (SPEC §5.5 names it first).
-#   * public IPv4 /24 or IPv6 /64 taken from a *direct* multiaddr in the
-#     statement: one rack / one VPS subnet fronting many PeerIds.
+# A holder carries up to three diversity keys:
 #   * an operator hint supplied by the *observer* (operator_hints mapping,
 #     e.g. ASN or correlated-uptime cluster id from Lane 3 observation).
 #     Hints are never read from the statement itself — self-reported
 #     diversity is worthless (SPEC §5.5: "as observed, never self-reported").
+#   * payout address (non-empty): one operator collecting for many PeerIds
+#     is the cheapest Sybil tell there is (SPEC §5.5 names it first).
+#   * ONE public IPv4 /24 or IPv6 /64, from the first *direct* multiaddr
+#     in the statement that carries one: one rack / one VPS subnet
+#     fronting many PeerIds. At most one addr key per peer, ever — see
+#     the anti-bridging rule below.
+#
+# ANTI-BRIDGING (v0.3 gate H1): linkage is NOT transitive union-find.
+# Each holder joins exactly ONE component, chosen by its highest-priority
+# key that at least one other holder shares (observer hint > payout >
+# addr prefix; a key nobody else shares links nothing). One statement
+# therefore cannot merge other holders into each other: an attacker
+# listing addrs inside seven honest holders' /24s contributes one addr
+# key and joins one honest component (effective 6 + sqrt(2), custody
+# arithmetic intact), instead of collapsing all seven into sqrt(8).
+# Likewise a peer carrying both a payout key and an addr key bridges
+# neither group into the other — it sits in one. The cost, stated
+# plainly: genuine chain linkage (A shares payout with B, B shares /24
+# with C) is discounted less than transitive closure would. That errs
+# toward a higher effective count, which is exactly why effective count
+# is arithmetic only, not custody evidence (H2, module docstring).
 #
 # Deliberately NOT linking:
 #   * relay addresses (/p2p-circuit): the IP is the relay's, shared by
@@ -152,8 +179,12 @@ def _addr_prefix_key(addr):
 
 
 def diversity_keys(stmt, operator_hint=None):
-    """All diversity keys for one statement's peer. Two peers sharing any
-    key land in the same component. operator_hint is observer-supplied
+    """Diversity keys for one statement's peer: at most one operator-hint
+    key, one payout key, and ONE addr-prefix key (the first direct public
+    multiaddr that carries one; the rest of the self-reported addr list
+    is ignored for diversity). The one-addr cap is the H1 anti-bridging
+    rule: a statement listing addrs in many /24s must not link those
+    /24s' holders to each other. operator_hint is observer-supplied
     (ASN, uptime cluster, ...); it is never taken from the statement."""
     keys = set()
     payout = stmt.get("payout") or b""
@@ -163,38 +194,46 @@ def diversity_keys(stmt, operator_hint=None):
         key = _addr_prefix_key(addr)
         if key is not None:
             keys.add(key)
+            break           # one addr key per peer — never bridge /24s
     if operator_hint:
         keys.add(("operator", str(operator_hint)))
     return keys
 
 
+# Component-assignment priority: observer-measured hint beats the
+# self-reported payout claim, which beats the self-reported addr prefix.
+_KEY_PRIORITY = {"operator": 0, "payout": 1, "net4": 2, "net6": 2}
+
+
 def effective_count(holders, keys_by_peer):
     """Diversity-discounted replica count for one chunk's holder set.
-    Union-find over shared diversity keys; each component of size n
-    contributes sqrt(n). Pure function of (holders, keys)."""
-    holders = list(holders)
+
+    Anti-bridging assignment (H1): each holder joins exactly one
+    component — the one named by its highest-priority diversity key
+    that at least one other holder also carries. Holders with no shared
+    key are singletons. There is no transitive closure, so no single
+    holder (however many keys it claims) can merge two other holders'
+    components; adding a holder can only join it to one existing
+    component or start its own. Each component of size n contributes
+    sqrt(n). Pure function of (holders, keys)."""
+    holders = list(dict.fromkeys(holders))   # a peer counts once
     if not holders:
         return 0.0
-    parent = {p: p for p in holders}
-
-    def find(p):
-        while parent[p] != p:
-            parent[p] = parent[parent[p]]
-            p = parent[p]
-        return p
-
-    first_with_key = {}
+    key_holders = {}
     for peer in holders:
         for key in keys_by_peer.get(peer, ()):
-            other = first_with_key.setdefault(key, peer)
-            if other != peer:
-                ra, rb = find(peer), find(other)
-                if ra != rb:
-                    parent[rb] = ra
+            key_holders.setdefault(key, []).append(peer)
     sizes = {}
     for peer in holders:
-        root = find(peer)
-        sizes[root] = sizes.get(root, 0) + 1
+        shared = [k for k in keys_by_peer.get(peer, ())
+                  if len(key_holders.get(k, ())) > 1]
+        if shared:
+            component = min(shared,
+                            key=lambda k: (_KEY_PRIORITY.get(k[0], 3),
+                                           k[0], repr(k[1])))
+        else:
+            component = ("self", peer)
+        sizes[component] = sizes.get(component, 0) + 1
     return sum(math.sqrt(n) for n in sizes.values())
 
 
@@ -336,9 +375,13 @@ class Census:
         return min(s.raw for s in segs), min(s.effective for s in segs)
 
     def in_custody(self, target=DEFAULT_TARGET):
-        """SPEC §5.7 custody: minimum per-chunk *effective* count reaches
-        target. Raw custody is deliberately not offered as a predicate —
-        it is the Sybil-inflated number."""
+        """Arithmetic predicate ONLY (H2): minimum per-chunk *effective*
+        count reaches target, over self-reported claims. This is not
+        custody evidence — seven free PeerIds satisfy it (module
+        docstring) — and must not be quoted outside the prototype as
+        "the artifact is in custody" until observer-measured diversity
+        hints and possession challenges exist. Raw custody is
+        deliberately not offered as a predicate either."""
         return self.total_chunks > 0 and self.min_counts()[1] >= target
 
     # -- rarity --------------------------------------------------------------
@@ -499,8 +542,8 @@ def census_from_store(store, artifact_id, file_leaf_counts,
     """Census from a transport.ProviderRecordStore's local view. The
     store already verified and expiry-pruned its records; the census is
     exactly as honest as that local view (a partitioned node sees a
-    smaller swarm — SPEC §3: partition degrades to fewer replicas
-    visible, never to false custody)."""
+    smaller swarm — SPEC §3: partition alone degrades to fewer replicas
+    visible; Sybil claims remain the false-custody vector, H2)."""
     stmts = store.providers_for_artifact(artifact_id, now=now)
     return census_from_statements(stmts, artifact_id, file_leaf_counts,
                                   now=now, operator_hints=operator_hints)
@@ -799,13 +842,24 @@ def simulate_clock(job, asks, max_ticks=DEFAULT_MAX_TICKS):
     sell the network a copy it already counts, and — when operator hints
     or shared payout//24 mark two askers as one operator — only the
     first of that component is accepted: a repair filled by one operator
-    wearing seven PeerIds is not filled. Pure function; no state."""
+    wearing seven PeerIds is not filled. Duplicate asks from the SAME
+    peer id count once (H5: one PeerId wearing seven ask rows is one
+    copy, however the rows differ) — the peer's cheapest ask is the one
+    considered. Pure function; no state."""
     schedule = price_schedule(job.start_rate, job.ceiling_rate,
                               job.rise_bps, max_ticks)
     pool = [a for a in asks if a.peer not in job.existing_holders]
-    # Cheapest first; an asker is only ever considered once.
-    pool.sort(key=lambda a: (a.ask_rate, a.peer))
-    accepted, accepted_keys = [], []
+    # Cheapest first (deterministic tie-breaks), then one ask per peer:
+    # an asker is only ever considered once, and a peer is one copy.
+    pool.sort(key=lambda a: (a.ask_rate, a.peer, a.payout, a.addrs,
+                             a.operator_hint or ""))
+    seen_peers, deduped = set(), []
+    for ask in pool:
+        if ask.peer not in seen_peers:
+            seen_peers.add(ask.peer)
+            deduped.append(ask)
+    pool = deduped
+    accepted, accepted_keys, accepted_peers = [], [], set()
     for tick, rate in enumerate(schedule):
         for ask in list(pool):
             if len(accepted) >= job.copies_needed:
@@ -815,10 +869,13 @@ def simulate_clock(job, asks, max_ticks=DEFAULT_MAX_TICKS):
             keys = diversity_keys(
                 {"payout": ask.payout, "addrs": list(ask.addrs)},
                 ask.operator_hint)
+            if ask.peer in accepted_peers:
+                continue        # same PeerId as an accepted copy (H5)
             if any(keys & taken for taken in accepted_keys):
                 continue        # same operator as an accepted copy
             accepted.append(Acceptance(ask.peer, rate, tick))
             accepted_keys.append(keys)
+            accepted_peers.add(ask.peer)
             pool.remove(ask)
         if len(accepted) >= job.copies_needed:
             return ClockOutcome(job, tuple(accepted), rate, tick + 1, True)

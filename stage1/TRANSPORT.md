@@ -128,6 +128,17 @@ signature = Ed25519(peerKey, "modelnet/1/provider-statement\0"
 - Caps `PROPOSED`: ≤1024 ranges, ≤16 addrs, ≤64 KiB envelope, TTL ≤24 h
   (republish before expiry; a provider that stops republishing ages out
   of discovery within a day — churn is normal, not punished).
+- Range bounds (gate H3, both implementations): `file < 4096` and
+  `hi ≤ 2^22` leaves, mirroring the manifest caps (4096 files, 1 TiB
+  per file at 256 KiB leaves) — a range must name a file and leaves
+  that could exist. Key count is computed arithmetically and a
+  statement spanning more shard keys than the per-peer cap (512) is
+  refused by counting, never by materializing keys; file/shard indices
+  therefore cannot overflow or truncate into another record's key.
+- CBOR decoding is canonical-only in both implementations (gate M1):
+  nesting ≤64, overlong heads and non-canonical map-key order refused,
+  hostile input raises the typed decode error — one value, one byte
+  form, so a statement cannot verify under two encodings.
 - A statement is a **claim**, not proof of possession. Possession is
   proven by challenges (SPEC §5.3); census counts discount statements
   accordingly (SPEC §5.5). Signing a false statement costs nothing
@@ -157,9 +168,15 @@ shardIndex   = leafIndex // 4096        // 4096 × 256 KiB = 1 GiB shards
   the k closest peers to the key.
 - **Store-side admission** (what a DHT node enforces locally; local
   policy, not consensus): signature/expiry/seq verification as above,
-  per-key cap (64 `PROPOSED`) and per-peer cap (512 keys `PROPOSED`) —
+  per-key cap (64 `PROPOSED`) and per-peer cap (512 keys `PROPOSED`,
+  checked arithmetically before any key is materialized) —
   a flooding peer's records are refused/evicted, the network's
   attention is not consumed. Expired records are pruned, never served.
+  Seq discipline (gate M2): stale seq refused; **equal seq admitted
+  only if byte-identical** to the held envelope (idempotent re-put) —
+  a captured earlier equal-seq statement cannot roll a record back,
+  and DHT value selection breaks equal-seq ties by envelope bytes,
+  never arrival order.
 
 `protocol/transport.py` implements §4.1–4.2 exactly (statement
 build/verify, key derivation, capped expiring record store, closest-peer

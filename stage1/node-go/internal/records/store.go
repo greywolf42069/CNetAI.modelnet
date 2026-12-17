@@ -9,6 +9,7 @@
 package records
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -37,6 +38,7 @@ type Store struct {
 	byKey      map[string]map[ident]entry // dht key -> ident -> entry
 	peerKeys   map[string]map[string]bool // peer -> set of dht keys occupied
 	seq        map[ident]uint64           // highest seq admitted
+	envelopes  map[ident][]byte           // admitted envelope per ident
 }
 
 func NewStore() *Store {
@@ -46,6 +48,7 @@ func NewStore() *Store {
 		byKey:      map[string]map[ident]entry{},
 		peerKeys:   map[string]map[string]bool{},
 		seq:        map[ident]uint64{},
+		envelopes:  map[ident][]byte{},
 	}
 }
 
@@ -58,12 +61,29 @@ func (s *Store) Put(envelope []byte, now time.Time) (*statement.Statement, error
 		return nil, err
 	}
 	id := ident{string(stmt.Peer), string(stmt.Artifact)}
-	keys := stmt.Keys()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if prev, ok := s.seq[id]; ok && stmt.Seq < prev {
 		return nil, fmt.Errorf("%w: stale seq, newer statement already held", ErrRefused)
+	}
+	if prev, ok := s.seq[id]; ok && stmt.Seq == prev {
+		// Equal-seq replay/equivocation (M2): admitted only if
+		// byte-identical to what is already held (idempotent re-put).
+		// A captured earlier equal-seq statement with different
+		// ranges/payout must not roll the record back.
+		if bytes.Equal(envelope, s.envelopes[id]) {
+			return stmt, nil
+		}
+		return nil, fmt.Errorf("%w: equal-seq statement conflicts with held statement", ErrRefused)
+	}
+	// Count keys arithmetically before materializing any (H3).
+	if stmt.KeyCount() > s.maxPerPeer {
+		return nil, fmt.Errorf("%w: per-peer record cap exceeded", ErrRefused)
+	}
+	keys, err := stmt.Keys()
+	if err != nil {
+		return nil, err
 	}
 	occupied := s.peerKeys[id.peer]
 	newKeys := 0
@@ -94,6 +114,7 @@ func (s *Store) Put(envelope []byte, now time.Time) (*statement.Statement, error
 		s.peerKeys[id.peer][ks] = true
 	}
 	s.seq[id] = stmt.Seq
+	s.envelopes[id] = append([]byte(nil), envelope...)
 	return stmt, nil
 }
 
@@ -155,6 +176,10 @@ func (s *Store) ProvidersForArtifact(artifactID []byte, now time.Time) []*statem
 // ProvidersForLeaf returns statements claiming the shard containing
 // this leaf, filtered to those actually covering it.
 func (s *Store) ProvidersForLeaf(artifactID []byte, fileIndex, leafIndex uint64, now time.Time) []*statement.Statement {
+	if fileIndex >= statement.MaxFilesPerArtifact ||
+		leafIndex >= statement.MaxLeavesPerFile {
+		return nil // out of bounds; never truncate into another key (H3)
+	}
 	s.PruneExpired(now)
 	key := statement.RangeKey(artifactID, uint32(fileIndex),
 		uint32(leafIndex/statement.ShardLeaves))
@@ -267,6 +292,10 @@ func (d *LocalDHT) GetManifest(_ context.Context, artifactID []byte) ([]byte, er
 // the needed leaf, filtered to statements actually covering it.
 func FindProvidersForLeaf(ctx context.Context, dht DHT, artifactID []byte,
 	fileIndex, leafIndex uint64) ([]*statement.Statement, error) {
+	if fileIndex >= statement.MaxFilesPerArtifact ||
+		leafIndex >= statement.MaxLeavesPerFile {
+		return nil, fmt.Errorf("%w: file/leaf index out of bounds", ErrRefused)
+	}
 	key := statement.RangeKey(artifactID, uint32(fileIndex),
 		uint32(leafIndex/statement.ShardLeaves))
 	stmts, err := dht.FindProviders(ctx, key)

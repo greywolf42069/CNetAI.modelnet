@@ -27,14 +27,21 @@ import (
 
 // Parameters PROPOSED in TRANSPORT.md §4 (local policy caps, not locks).
 const (
-	ShardLeaves         = 4096 // 4096 x 256 KiB = 1 GiB range-record shard
-	RecordTTLSeconds    = 24 * 3600
-	MaxRanges           = 1024
-	MaxAddrs            = 16
-	MaxStatementBytes   = 64 * 1024
-	MaxRecordsPerKey    = 64
-	MaxRecordsPerPeer   = 512
-	clockSkewTolerance  = 3600 // seconds a statement may be "from the future"
+	ShardLeaves       = 4096 // 4096 x 256 KiB = 1 GiB range-record shard
+	RecordTTLSeconds  = 24 * 3600
+	MaxRanges         = 1024
+	MaxAddrs          = 16
+	MaxStatementBytes = 64 * 1024
+	MaxRecordsPerKey  = 64
+	MaxRecordsPerPeer = 512
+	// Range bounds (v0.3 gate H3), mirroring the manifest caps
+	// (4096 files, 1 TiB/file at 256 KiB leaves): a statement range
+	// must name a file and leaves that could exist, so key derivation
+	// is bounded arithmetic, never attacker-sized materialization,
+	// and file/shard indices can never truncate into uint32 key space.
+	MaxFilesPerArtifact = 4096
+	MaxLeavesPerFile    = (1 << 40) / (256 * 1024) // 2^22
+	clockSkewTolerance  = 3600                     // seconds a statement may be "from the future"
 	statementDomain     = "modelnet/1/provider-statement\x00"
 	artifactKeyDomain   = "modelnet/1/provider/artifact"
 	rangeKeyDomain      = "modelnet/1/provider/range"
@@ -68,6 +75,12 @@ func normalizeRanges(ranges []Range) ([]Range, error) {
 	for _, r := range out {
 		if r.Hi <= r.Lo {
 			return nil, fmt.Errorf("%w: range hi must exceed lo", ErrInvalid)
+		}
+		if r.File >= MaxFilesPerArtifact {
+			return nil, fmt.Errorf("%w: range fileIndex out of bounds", ErrInvalid)
+		}
+		if r.Hi > MaxLeavesPerFile {
+			return nil, fmt.Errorf("%w: range hi out of bounds", ErrInvalid)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -309,9 +322,47 @@ func ManifestKey(artifactID []byte) []byte {
 	return h[:]
 }
 
+// KeyCount returns how many DHT keys Keys would materialize, computed
+// arithmetically (merged shard intervals per file) WITHOUT building
+// any key. Admission checks this against the per-peer cap first, so a
+// statement spanning many shards is refused by counting, not by
+// allocating (H3). Assumes ranges passed normalizeRanges (Verify/Build).
+func (s *Statement) KeyCount() int {
+	intervals := map[uint64][][2]uint64{} // file -> [firstShard, lastShard]
+	for _, r := range s.Ranges {
+		intervals[r.File] = append(intervals[r.File],
+			[2]uint64{r.Lo / ShardLeaves, (r.Hi - 1) / ShardLeaves})
+	}
+	count := 1 // the artifact key
+	for _, spans := range intervals {
+		sort.Slice(spans, func(i, j int) bool { return spans[i][0] < spans[j][0] })
+		curLo, curHi := spans[0][0], spans[0][1]
+		for _, sp := range spans[1:] {
+			if sp[0] <= curHi+1 {
+				if sp[1] > curHi {
+					curHi = sp[1]
+				}
+			} else {
+				count += int(curHi-curLo) + 1
+				curLo, curHi = sp[0], sp[1]
+			}
+		}
+		count += int(curHi-curLo) + 1
+	}
+	return count
+}
+
 // Keys returns every DHT key the statement is published under: the
-// artifact key plus each range-shard key its ranges overlap.
-func (s *Statement) Keys() [][]byte {
+// artifact key plus each range-shard key its ranges overlap. It
+// refuses (rather than materializing) a statement whose key count
+// exceeds the per-peer record cap — such a statement can never be
+// admitted to a record store or published to the DHT (H3). Range
+// bounds from normalizeRanges keep file/shard indices inside uint32,
+// so the conversions below cannot truncate.
+func (s *Statement) Keys() ([][]byte, error) {
+	if s.KeyCount() > MaxRecordsPerPeer {
+		return nil, fmt.Errorf("%w: statement spans too many record keys", ErrInvalid)
+	}
 	seen := map[string]bool{}
 	var keys [][]byte
 	add := func(k []byte) {
@@ -326,7 +377,7 @@ func (s *Statement) Keys() [][]byte {
 			add(RangeKey(s.Artifact, uint32(r.File), uint32(shard)))
 		}
 	}
-	return keys
+	return keys, nil
 }
 
 // DHTNodeID is the Kademlia keyspace ID: SHA-256(PeerId), per libp2p

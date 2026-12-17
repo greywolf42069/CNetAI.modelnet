@@ -110,6 +110,22 @@ Order is the design:
    would need a pinned fixed-point specification to stay byte-identical
    across implementations (SPEC §6.3 determinism); the rational curve is
    exactly reproducible in any language. Curve choice `PROPOSED`.
+   **Honest limit (gate H4): splitting across payout identities DOES
+   reset the tier, and nothing currently prices that.** Payout
+   addresses are free, no-seat entry is 1.0×, and no bond or
+   per-identity challenge cost exists in the prototype — an earlier
+   test comment claiming the split is "priced by bond/challenge cost
+   per identity" was wrong and has been corrected. Measured: 70 GiB
+   under one payout scores 14,280,766,259; split as 10 payouts × 7 GiB
+   scores 75,161,927,680 total — **5.26×** for identical bytes (pinned
+   by a known-limit regression test). As typed, concavity taxes only
+   honest single-identity whales and splitting is strictly optimal.
+   Before any epoch money: either price identity (bond / stake /
+   per-identity challenge cost ≥ the split gain), or explicitly accept
+   splitting as the intended small-provider preference and set
+   parameters knowing the split is the equilibrium. The pool caps
+   still bound total extraction (§5) — this is share manipulation
+   within the pool, not pool inflation.
 3. **Seat multiplier last, on the rarity score.** Bounded concave
    `1 + 0.5·s/(s+1 MNST)`, cap 1.5× (`PROPOSED` curve and cap). Because it
    multiplies the post-rarity, post-concavity score, a max-seat provider
@@ -119,6 +135,25 @@ Order is the design:
 
 Possession and service factors are challenge pass rate (§5.3) and audit
 factor (§5.4) in basis points, capped inputs, from public transcripts.
+
+**Slice identity + asserted-input validation (gate H4).**
+`ProviderSlice` carries optional range identity (`file_index`,
+`range_lo`, `range_hi`). Scoring rejects: duplicate unidentified slices
+for one payout+artifact (aggregate, or identify ranges); overlapping
+identified ranges for one payout+artifact+file (the same bytes scoring
+twice); `verified_bytes` larger than the identified range; non-int /
+out-of-bound `live_replicas` (1…1,000,000) and bps factors; and an
+identified slice whose asserted `live_replicas` is below the number of
+distinct payout identities claiming an overlapping range in the same
+scoring set — N providers cannot each assert sole-copy scarcity
+(`live_replicas=1`) for the same range. What validation cannot do:
+see claimants omitted from the set, or bind `live_replicas` /
+`verified_bytes` / `seat_multiplier_bps` to reality — they remain
+caller-asserted ints. Settlement must derive slices from
+(censusHash, transcriptsRoot, stake snapshot), not assertions; that
+derivation is an epoch-money gate (§8), and census effective counts
+feeding it are arithmetic-only until observer hints exist (CENSUS.md
+H2).
 
 ## 3. Allocation under the locked caps
 

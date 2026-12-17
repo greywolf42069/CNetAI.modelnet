@@ -74,8 +74,15 @@ func TestVerifyPythonEnvelopeAndKeys(t *testing.T) {
 		t.Fatalf("bad statement: %+v", stmt)
 	}
 	// artifact key + file0 shard0 + file1 shard0 = 3 keys
-	if got := len(stmt.Keys()); got != 3 {
+	keys, err := stmt.Keys()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(keys); got != 3 {
 		t.Fatalf("keys = %d, want 3", got)
+	}
+	if got := stmt.KeyCount(); got != 3 {
+		t.Fatalf("key count = %d, want 3", got)
 	}
 }
 
@@ -105,5 +112,42 @@ func TestBuildRejectsBadInputs(t *testing.T) {
 	}
 	if _, err := Build(id, artifact, nil, nil, nil, 0, 48*time.Hour, time.Time{}); err == nil {
 		t.Fatal("over-long ttl accepted")
+	}
+}
+
+// H3 regression: range hi/fileIndex bounded (manifest caps), key count
+// arithmetic, Keys refuses over-cap instead of materializing.
+func TestRangeBoundsAndKeyCap(t *testing.T) {
+	id := vectorIdentity(t)
+	artifact := bytes.Repeat([]byte{0xab}, 32)
+	for _, r := range []Range{
+		{0, 0, 1 << 63},
+		{0, 0, MaxLeavesPerFile + 1},
+		{MaxFilesPerArtifact, 0, 1},
+		{1 << 32, 0, 1},
+	} {
+		if _, err := Build(id, artifact, []Range{r}, nil, nil, 0,
+			time.Hour, time.Time{}); err == nil {
+			t.Fatalf("out-of-bounds range accepted: %+v", r)
+		}
+	}
+	// Boundary values accepted; wide statement verifies but its key
+	// count (1 + 1024 shards) exceeds the per-peer cap, so Keys
+	// refuses rather than materializing 1025 keys.
+	env, err := Build(id, artifact,
+		[]Range{{MaxFilesPerArtifact - 1, 0, MaxLeavesPerFile}},
+		nil, nil, 0, time.Hour, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmt, err := Verify(env, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := stmt.KeyCount(); got != 1025 {
+		t.Fatalf("key count = %d, want 1025", got)
+	}
+	if _, err := stmt.Keys(); err == nil {
+		t.Fatal("Keys materialized over-cap statement")
 	}
 }

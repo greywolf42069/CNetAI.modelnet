@@ -1,9 +1,21 @@
 # ModelNet Stage 1 — Census + Repair Design (Lane 4)
 
-**Status:** DESIGN + arithmetic prototype (2026-12-16).
+**Status:** DESIGN + arithmetic prototype (2026-12-16; v0.3 gate fixes
+H1/H2/H5 applied 2026-12-16).
 `protocol/census.py` implements and tests the census/repair math in
 dependency-free Python; `protocol/tests/test_census.py` checks it against
-ground truth in a controlled swarm (18 tests).
+ground truth in a controlled swarm (21 tests).
+
+> **ARITHMETIC-ONLY CUSTODY (gate H2).** The effective count and
+> `in_custody()` are arithmetic over self-reported claims, **not custody
+> evidence**. Seven free PeerIds with empty payout and no addresses — or
+> advertising fabricated distinct /24s, which are never checked against
+> anything — reach effective 7.0 and `in_custody() == True` for one
+> operator. No downstream consumer (epoch scoring, repair escrow, any
+> public claim) may treat effective count as custody until diversity
+> hints are observer-measured (observed connection address / ASN /
+> uptime) and possession is challenge-verified. The word "custody" must
+> not leave this prototype until then; §6 states the bypasses in full.
 
 **What does not exist yet:** a live census. No gossip collection, no DHT
 crawl, no job announcement on `/modelnet/1/jobs`, no escrow, no bond, no
@@ -33,11 +45,13 @@ For every chunk (256 KiB Merkle leaf) of every file, the census derives:
 | **effective** | holders grouped into diversity components (§2); a component of *n* contributes √*n* | custody, under-replication, rarity, repair sizing |
 | **rarity** | `((target − effective)/target)²`, 0 at/above target, 1 at zero | §5.7 chunkWeight shape; repair priority; Lane 5 scoring input |
 
-Custody is SPEC §5.7's definition with the discount applied: an artifact
-is in custody when its **minimum per-chunk effective count** reaches the
-target (default **7**). There is deliberately no raw-custody predicate in
-the API — seven PeerIds on one subnet are raw 7, effective √7 ≈ 2.65,
-and not custody. That case is a test, not a hope.
+The custody *predicate* is SPEC §5.7's definition with the discount
+applied: `in_custody()` is true when the **minimum per-chunk effective
+count** reaches the target (default **7**). There is deliberately no
+raw-custody predicate in the API — seven PeerIds on one subnet are raw 7,
+effective √7 ≈ 2.65, and not custody. That case is a test, not a hope.
+But per the H2 banner above, the predicate passing is arithmetic over
+claims, not evidence any bytes are held by seven independent operators.
 
 Representation is constant-holder **segments** per file (sweep line over
 statement ranges), so census size scales with statement count, not
@@ -59,17 +73,38 @@ Input hygiene, all fail-closed or explicitly counted:
 
 ## 2. Sybil discount: the diversity heuristic, in full
 
-Two holders of a chunk are linked into one diversity component if they
-share **any** of:
+Each holder carries up to three diversity keys and joins **exactly one**
+component — the one named by its highest-priority key that at least one
+other holder shares (a key nobody else shares links nothing):
 
-1. **Payout address** (non-empty). One operator collecting for many
-   PeerIds is the cheapest Sybil tell; SPEC §5.5 names it first.
-2. **Public IPv4 /24 or IPv6 /64** from a *direct* multiaddr in the
-   statement. One rack / one VPS subnet fronting many PeerIds.
-3. **An observer-supplied operator hint** (`operator_hints`: ASN,
+1. **An observer-supplied operator hint** (`operator_hints`: ASN,
    correlated-uptime cluster, …). Hints come from the observer, never
    from the statement — self-reported diversity is worthless
-   (SPEC §5.5: "as observed, never self-reported").
+   (SPEC §5.5: "as observed, never self-reported"). Highest priority
+   because it is the only observed (not self-reported) signal.
+2. **Payout address** (non-empty). One operator collecting for many
+   PeerIds is the cheapest Sybil tell; SPEC §5.5 names it first.
+3. **One public IPv4 /24 or IPv6 /64**, from the first *direct*
+   multiaddr in the statement that carries one. One rack / one VPS
+   subnet fronting many PeerIds. At most one addr key per peer, however
+   many addrs the statement lists.
+
+**Anti-bridging (gate H1).** Linkage is deliberately *not* transitive
+union-find. Under transitive closure, one attacker statement listing an
+addr inside each of seven honest holders' /24s merged all seven into
+one component: effective 7.0 → √8 ≈ 2.83, custody arithmetic destroyed,
+a repair job for five copies generated, rarity inflated — a griefing +
+repair-spend + rarity-pay primitive costing one free PeerId. With
+single-component assignment that statement contributes one addr key and
+joins one honest component (effective 6 + √2 ≈ 7.41, no repair owed);
+likewise a peer carrying both a payout key and an addr key bridges
+neither group into the other, and claiming a victim's payout joins only
+the victim's component. No single holder can merge two other holders'
+components. The cost, stated plainly: genuine chain linkage (A shares
+payout with B, B shares /24 with C) is discounted less than transitive
+closure would — the discount errs toward a higher effective count,
+which is one more reason effective count is arithmetic only (H2).
+Bridging and payout/addr-chain attacks are regression tests.
 
 Deliberately **not** linking:
 
@@ -85,11 +120,7 @@ A component of *n* contributes **√n** (`PROPOSED` exponent): 1→1.0,
 2→1.41, 4→2.0, 7→2.65, 49→7.0. Concave, so splitting one operator into
 more PeerIds buys ever less census, but never zero — a genuinely large
 honest operator (university, co-op, archive) still counts for something.
-Linkage is transitive (union-find): sharing a payout with A and a /24
-with B merges all three. That can over-merge honest peers who share a
-/24 with a Sybil farm; the discount is a scarcity-pricing input, not an
-accusation, and over-merging errs toward buying more repair, not toward
-false custody.
+The discount is a scarcity-pricing input, not an accusation.
 
 ## 3. Under-replication detection
 
@@ -161,7 +192,10 @@ exclusions are structural, not simulated politeness:
 - existing holders of the range cannot sell back a copy already counted;
 - askers sharing a diversity component (payout / /24 / operator hint)
   count once — a repair "filled" by one operator wearing seven PeerIds
-  is not filled, and the simulation refuses to call it filled.
+  is not filled, and the simulation refuses to call it filled;
+- duplicate asks from the **same PeerId** count once (gate H5) — one
+  PeerId wearing seven ask rows is one copy; its cheapest ask is the
+  one considered.
 
 `apply_simulated_repair` folds acceptances back into a fresh census so
 "the repair job filled the range" is a checkable statement (min effective
@@ -170,29 +204,42 @@ asserts end-to-end.
 
 ## 6. Honest limits
 
-- **Claims, not custody.** The census counts signed statements. A peer
-  can claim ranges it does not hold at zero cost until §5.3 possession
-  challenges and bonds exist (Lane 5). Payment must never trust this
-  census directly — only the verified transcripts behind it (SPEC §5.7).
-- **The discount is only as good as observed hints.** Statement addrs are
-  self-reported in this prototype; a Sybil that omits payout, advertises
-  no direct address (relay-only), and rotates residential IPs dodges the
-  discount entirely and counts 1.0 per PeerId. Closing that needs
-  observer-side data from a live transport — observed connection address,
-  ASN, uptime correlation — which Lane 3's node will have and this
-  prototype does not. `operator_hints` is the seam where that data plugs
-  in. Until then the discount catches lazy Sybils, not determined ones,
-  and custody numbers must be read that way.
+- **Claims, not custody — arithmetic only (gate H2).** The census counts
+  signed statements. A peer can claim ranges it does not hold at zero
+  cost until §5.3 possession challenges and bonds exist (Lane 5).
+  Payment must never trust this census directly — only the verified
+  transcripts behind it (SPEC §5.7). `in_custody()` passing means the
+  arithmetic over claims reached target; it is not evidence of custody
+  and must not be quoted as such outside the prototype.
+- **The Sybil discount is voluntary.** Measured at the v0.3 gate, all of
+  these reach effective 7.0 / `in_custody() == True` for one operator:
+  (a) seven PeerIds, empty payout, no addrs; (b) seven PeerIds
+  advertising *fabricated* distinct public /24s — statement addrs are
+  self-reported and checked against nothing, so no IP rotation is even
+  needed, just lying; (c) one real /24 with addr-format opt-outs
+  (uppercase `/IP4/…`, leading-zero octets, `/dns4/…`, reordered
+  components, `/p2p-circuit` suffix) dodging the prefix key; (d) payout
+  rotation — linking only triggers on a *shared* payout. So
+  `in_custody`, rarity, and repair sizing are attacker-controlled
+  numbers until observer-side hints exist. Closing that needs
+  observer-measured data from a live transport — observed connection
+  address (one per peer, never the self-reported list), ASN, uptime
+  correlation — which Lane 3's node will have and this prototype does
+  not. `operator_hints` is the seam where that data plugs in. Until
+  then the discount catches lazy Sybils, not determined ones, and every
+  custody-shaped number must be read that way. What the discount *does*
+  now guarantee (H1) is the other direction: no single statement can
+  collapse honest holders' effective count by bridging them.
 - **Reachability is not counted.** A replica nobody can fetch from
   (relay-only, churning) is weaker custody than a direct one
   (TRANSPORT.md §5). The census does not yet weight by reachability
   class; that needs live observation too.
 - **Local view, not global truth.** A partitioned or eclipsed node sees
-  a smaller swarm and derives more repair — degradation is toward
-  over-buying, never false custody — but two nodes *will* disagree on
-  the census, and job derivation inherits that disagreement. Epoch
-  settlement (Lane 5) must define which census, if any, is canonical;
-  this module deliberately does not.
+  a smaller swarm and derives more repair — partition alone degrades
+  toward over-buying (Sybil claims are the false-custody vector, above)
+  — but two nodes *will* disagree on the census, and job derivation
+  inherits that disagreement. Epoch settlement (Lane 5) must define
+  which census, if any, is canonical; this module deliberately does not.
 - **Simulated acceptance is not an acceptance protocol.** No races, no
   front-running, no signed commitments, no bond, no proof the acceptor
   fetched or holds a single byte. SPEC §5.1 requires that analysis

@@ -130,13 +130,83 @@ class TestScoring(unittest.TestCase):
 
     def test_concavity_is_per_identity_not_per_slice(self):
         # Splitting 70 GiB across artifacts under one identity does not
-        # reset the tier; splitting across identities does (priced by
-        # bond/challenge cost per identity — EPOCH.md §5).
+        # reset the tier. Splitting across payout identities DOES —
+        # see test_payout_splitting_resets_concavity_known_limit.
         one = epoch.provider_scores([slice_(A, 70)])
         split_art = epoch.provider_scores([
             ProviderSlice(A, ART, 35 * GIB, 1),
             ProviderSlice(A, ART2, 35 * GIB, 1)])
         self.assertEqual(one[A], split_art[A])
+
+    def test_payout_splitting_resets_concavity_known_limit(self):
+        # H4 known limit, pinned so nobody inherits it as solved:
+        # payout addresses are free and no bond/per-identity cost
+        # exists, so splitting 70 GiB across 10 payouts scores ~5.26x
+        # the single-identity score for identical bytes. Concavity
+        # currently taxes only honest single-identity whales. Pricing
+        # identity (bond/stake/challenge cost) or accepting the split
+        # as intended small-provider preference is an epoch-money gate
+        # decision (EPOCH.md §2), NOT a property this prototype has.
+        one = epoch.provider_scores([slice_(A, 70)])[A]
+        split = epoch.provider_scores([
+            ProviderSlice("0x" + "%02x" % (0x40 + i) * 20, ART, 7 * GIB, 1)
+            for i in range(10)])
+        total = sum(split.values())
+        self.assertGreater(total, 5 * one)
+        self.assertLess(total, 6 * one)
+
+    def test_duplicate_slices_rejected(self):
+        # H4: the same bytes submitted twice must not score twice.
+        # Unidentified: one slice per (payout, artifact).
+        with self.assertRaises(ValueError):
+            epoch.provider_scores([slice_(A, 7), slice_(A, 7)])
+        with self.assertRaises(ValueError):
+            epoch.provider_scores([slice_(A, 7), slice_(A, 3)])
+        # Identified: overlapping ranges for one payout+artifact+file.
+        leaves = 7 * GIB // 262144
+        s1 = ProviderSlice(A, ART, 7 * GIB, 1,
+                           file_index=0, range_lo=0, range_hi=leaves)
+        s2 = ProviderSlice(A, ART, 7 * GIB, 1,
+                           file_index=0, range_lo=0, range_hi=leaves)
+        with self.assertRaises(ValueError):
+            epoch.provider_scores([s1, s2])
+        with self.assertRaises(ValueError):   # same object twice
+            epoch.provider_scores([s1, s1])
+        overlap = ProviderSlice(A, ART, GIB, 1, file_index=0,
+                                range_lo=leaves - 1, range_hi=leaves + 10)
+        with self.assertRaises(ValueError):
+            epoch.provider_scores([s1, overlap])
+        # Disjoint identified ranges for one payout are fine.
+        disjoint = ProviderSlice(A, ART, GIB, 1, file_index=0,
+                                 range_lo=leaves,
+                                 range_hi=leaves + GIB // 262144)
+        scores = epoch.provider_scores([s1, disjoint])
+        self.assertGreater(scores[A], 0)
+        # verified_bytes larger than the identified range: refused.
+        with self.assertRaises(ValueError):
+            epoch.provider_scores([ProviderSlice(
+                A, ART, 8 * GIB, 1, file_index=0, range_lo=0,
+                range_hi=leaves)])
+
+    def test_live_replicas_validation(self):
+        # H4: live_replicas is a typed, bounded int...
+        for bad in (0, -1, True, 1.5, "3", epoch.MAX_LIVE_REPLICAS + 1):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                epoch.provider_scores([slice_(A, 7, replicas=bad)])
+        # ...and, for identified slices, at least the number of
+        # distinct payout identities claiming an overlapping range:
+        # N providers cannot each assert sole-copy scarcity.
+        leaves = 7 * GIB // 262144
+        sole = [ProviderSlice("0x" + "%02x" % (0x60 + i) * 20, ART,
+                              7 * GIB, 1, file_index=0, range_lo=0,
+                              range_hi=leaves)
+                for i in range(5)]
+        with self.assertRaises(ValueError):
+            epoch.provider_scores(sole)
+        honest = [ProviderSlice(s.payout_address, ART, 7 * GIB, 5,
+                                file_index=0, range_lo=0, range_hi=leaves)
+                  for s in sole]
+        self.assertEqual(len(epoch.provider_scores(honest)), 5)
 
     def test_rarity_beats_capacity(self):
         # 7 GiB of sole-copy ranges outscores 70 GiB of 500-replica ranges.
@@ -187,6 +257,29 @@ class TestPayoutTree(unittest.TestCase):
                        {"root": epoch.PayoutTree(3, {A: 1}).root}):
             bad = {**args, **tamper}
             self.assertFalse(epoch.verify_payout_proof(**bad), tamper)
+
+    def test_verify_payout_proof_never_raises(self):
+        # M5 regression: hostile inputs return False, never raise —
+        # epoch_id=2^64 and amount=2^256 used to OverflowError, a
+        # 5000-deep proof RecursionError.
+        p = self.tree.proof_for(B)
+        base = dict(root=self.tree.root, epoch_id=3, payout_address=B,
+                    amount_wei=250, leaf_index=p["leaf_index"],
+                    proof=p["proof"], leaf_count=p["leaf_count"])
+        self.assertTrue(epoch.verify_payout_proof(**base))
+        hostile = (
+            {"epoch_id": 1 << 64}, {"epoch_id": -1}, {"epoch_id": "3"},
+            {"amount_wei": 1 << 256}, {"amount_wei": -5},
+            {"proof": [b"\x00" * 32] * 5000},
+            {"proof": [b"short"]}, {"proof": "not-a-proof"},
+            {"proof": None}, {"leaf_index": True},
+            {"leaf_index": 1 << 70}, {"leaf_count": 0},
+            {"leaf_count": 1 << 100}, {"root": b"short"},
+            {"root": None}, {"payout_address": "garbage"},
+        )
+        for tamper in hostile:
+            self.assertFalse(
+                epoch.verify_payout_proof(**{**base, **tamper}), tamper)
 
     def test_duplicate_and_zero_leaves_rejected(self):
         with self.assertRaises(ValueError):

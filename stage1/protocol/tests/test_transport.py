@@ -97,6 +97,70 @@ class TestProviderStatement(unittest.TestCase):
         with self.assertRaises(tr.TransportError):
             tr.verify_provider_statement(self.stmt(), now=NOW - 7200)
 
+    def test_range_bounds_fail_closed(self):
+        # H3 regression: hi / fileIndex are bounded at build AND verify
+        # (manifest caps: <4096 files, <=2^22 leaves per file). A
+        # statement claiming [[0,0,2^63]] must be refused by schema,
+        # never reach key derivation.
+        a = ident()
+        for ranges in ([[0, 0, 1 << 63]],
+                       [[0, 0, tr.MAX_LEAVES_PER_FILE + 1]],
+                       [[tr.MAX_FILES_PER_ARTIFACT, 0, 1]],
+                       [[1 << 32, 0, 1]]):
+            with self.assertRaises(tr.TransportError):
+                tr.build_provider_statement(a, AID, ranges, now=NOW)
+        # Boundary values are accepted.
+        env = tr.build_provider_statement(
+            a, AID, [[tr.MAX_FILES_PER_ARTIFACT - 1, 0,
+                      tr.MAX_LEAVES_PER_FILE]], now=NOW)
+        s = tr.verify_provider_statement(env, now=NOW)
+        self.assertEqual(s["ranges"][0][2], tr.MAX_LEAVES_PER_FILE)
+        # A forged-but-signed out-of-bounds statement (signed by hand,
+        # bypassing build) is refused at verify.
+        stmt = {"v": 1, "peer": a.peer_id, "pub": a.pubkey, "payout": b"",
+                "artifact": AID, "ranges": [[0, 0, 1 << 63]], "addrs": [],
+                "issued": NOW, "expires": NOW + 3600, "seq": 0}
+        stmt_bytes = cbor_det.encode(stmt)
+        sig = a.sign(b"modelnet/1/provider-statement\x00" + stmt_bytes)
+        forged = cbor_det.encode([1, stmt_bytes, sig])
+        with self.assertRaises(tr.TransportError):
+            tr.verify_provider_statement(forged, now=NOW)
+        store = tr.ProviderRecordStore()
+        with self.assertRaises(tr.TransportError):
+            store.put(forged, now=NOW)
+        self.assertEqual(len(store), 0)
+
+    def test_key_count_arithmetic_and_cap(self):
+        # H3: key count is computed without materializing; a statement
+        # spanning more shards than the per-peer cap is refused by
+        # counting (store put + statement_keys), not by allocating.
+        a = ident()
+        wide = tr.verify_provider_statement(
+            tr.build_provider_statement(
+                a, AID, [[0, 0, tr.MAX_LEAVES_PER_FILE]], now=NOW),
+            now=NOW)
+        # 1 artifact key + 1024 shard keys (1 TiB / 1 GiB shards).
+        self.assertEqual(tr.statement_key_count(wide), 1025)
+        with self.assertRaises(tr.TransportError):
+            tr.statement_keys(wide)
+        store = tr.ProviderRecordStore()
+        with self.assertRaises(tr.TransportError):
+            store.put(tr.build_provider_statement(
+                a, AID, [[0, 0, tr.MAX_LEAVES_PER_FILE]], now=NOW),
+                now=NOW)
+        self.assertEqual(len(store), 0)
+        # Overlapping shard spans from adjacent ranges count once.
+        s = {"artifact": AID, "ranges": [[0, 0, 100], [0, 200, 300],
+                                         [0, 4096, 4200], [1, 0, 10]]}
+        self.assertEqual(tr.statement_key_count(s), 4)
+        self.assertEqual(len(tr.statement_keys(s)), 4)
+        # Out-of-bounds key derivation is a TransportError, never an
+        # OverflowError or a truncated collision.
+        with self.assertRaises(tr.TransportError):
+            tr.range_record_key(AID, 1 << 32, 0)
+        with self.assertRaises(tr.TransportError):
+            tr.range_record_key(AID, 0, 1 << 32)
+
     def test_bad_inputs_fail_closed(self):
         a = ident()
         for ranges in ([[0, 5, 5]], [[0, 0, 10], [0, 5, 15]], [[0, -1, 5]]):
@@ -150,6 +214,33 @@ class TestProviderRecordStore(unittest.TestCase):
             len(store.providers_for_leaf(AID, 0, 150, now=NOW)), 1)
         with self.assertRaises(tr.TransportError):
             self.put(store, a, ranges=((0, 0, 100),), seq=1)
+
+    def test_equal_seq_replay_refused_identical_idempotent(self):
+        # M2 regression: publish seq=5 ranges [0,10) payout B, then
+        # replay a captured seq=5 with ranges [0,5) payout A. The held
+        # record must not roll back; only a byte-identical re-put of
+        # the held envelope is admitted (idempotent).
+        store = tr.ProviderRecordStore()
+        a = ident(1)
+        held = tr.build_provider_statement(
+            a, AID, [[0, 0, 10]], payout=b"\xbb" * 20, seq=5, now=NOW)
+        store.put(held, now=NOW)
+        replay = tr.build_provider_statement(
+            a, AID, [[0, 0, 5]], payout=b"\xaa" * 20, seq=5, now=NOW)
+        with self.assertRaises(tr.TransportError):
+            store.put(replay, now=NOW)
+        got = store.providers_for_artifact(AID, now=NOW)
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]["ranges"], [[0, 0, 10]])
+        self.assertEqual(got[0]["payout"], b"\xbb" * 20)
+        # Byte-identical re-put is fine and changes nothing.
+        store.put(held, now=NOW)
+        self.assertEqual(len(store), 1)
+        # A genuinely newer seq still replaces.
+        self.put(store, a, ranges=((0, 0, 5),), seq=6)
+        self.assertEqual(
+            store.providers_for_artifact(AID, now=NOW)[0]["ranges"],
+            [[0, 0, 5]])
 
     def test_expiry_prunes(self):
         store = tr.ProviderRecordStore()

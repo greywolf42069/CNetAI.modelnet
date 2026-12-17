@@ -70,6 +70,13 @@ MAX_RECORDS_PER_KEY = 64
 MAX_RECORDS_PER_PEER = 512
 MAX_STATEMENT_BYTES = 64 * 1024
 MAX_CHUNK_LEAVES = 4         # SPEC §2.3 transfer unit: <=4 leaves/request
+# Range bounds (v0.3 gate H3), mirroring the manifest caps
+# (manifest.MAX_FILES / MAX_FILE_SIZE at 256 KiB leaves): a statement
+# range must name a file that could exist and leaves that could exist,
+# so key derivation is bounded arithmetic, never an attacker-sized
+# materialization. fileIndex < 4096, hi <= 2^22 leaves (1 TiB file).
+MAX_FILES_PER_ARTIFACT = 4096
+MAX_LEAVES_PER_FILE = (1 << 40) // merkle.LEAF_SIZE   # 2^22
 
 _STMT_DOMAIN = b"modelnet/1/provider-statement\x00"
 _HAVE_DOMAIN = b"modelnet/1/have-summary\x00"
@@ -310,6 +317,10 @@ def _norm_ranges(ranges):
         fi, lo, hi = r
         if hi <= lo:
             raise TransportError("range hi must exceed lo")
+        if fi >= MAX_FILES_PER_ARTIFACT:
+            raise TransportError("range fileIndex out of bounds")
+        if hi > MAX_LEAVES_PER_FILE:
+            raise TransportError("range hi out of bounds")
         out.append([fi, lo, hi])
     out.sort()
     for prev, cur in zip(out, out[1:]):
@@ -439,14 +450,51 @@ def artifact_record_key(artifact_id: bytes) -> bytes:
 
 def range_record_key(artifact_id: bytes, file_index: int,
                      shard_index: int) -> bytes:
+    if not (isinstance(file_index, int) and not isinstance(file_index, bool)
+            and 0 <= file_index < MAX_FILES_PER_ARTIFACT):
+        raise TransportError("fileIndex out of bounds")
+    max_shard = MAX_LEAVES_PER_FILE // SHARD_LEAVES
+    if not (isinstance(shard_index, int)
+            and not isinstance(shard_index, bool)
+            and 0 <= shard_index < max_shard):
+        raise TransportError("shardIndex out of bounds")
     return hashlib.sha256(
         b"modelnet/1/provider/range" + artifact_id
         + file_index.to_bytes(4, "big")
         + shard_index.to_bytes(4, "big")).digest()
 
 
+def statement_key_count(stmt: dict) -> int:
+    """How many DHT keys statement_keys() would materialize, computed
+    arithmetically (merged shard intervals per file) WITHOUT building
+    any key. Admission checks this against the per-peer cap first, so a
+    statement spanning many shards is refused by counting, not by
+    allocating (H3)."""
+    intervals = {}    # file_index -> [(first_shard, last_shard)]
+    for fi, lo, hi in stmt["ranges"]:
+        intervals.setdefault(fi, []).append(
+            (lo // SHARD_LEAVES, (hi - 1) // SHARD_LEAVES))
+    count = 1         # the artifact key
+    for spans in intervals.values():
+        spans.sort()
+        cur_lo, cur_hi = spans[0]
+        for lo, hi in spans[1:]:
+            if lo <= cur_hi + 1:
+                cur_hi = max(cur_hi, hi)
+            else:
+                count += cur_hi - cur_lo + 1
+                cur_lo, cur_hi = lo, hi
+        count += cur_hi - cur_lo + 1
+    return count
+
+
 def statement_keys(stmt: dict):
-    """All DHT keys a statement is published under."""
+    """All DHT keys a statement is published under. Refuses (rather
+    than materializing) a statement whose key count exceeds the
+    per-peer record cap — such a statement can never be admitted to a
+    record store or published to the DHT (H3)."""
+    if statement_key_count(stmt) > MAX_RECORDS_PER_PEER:
+        raise TransportError("statement spans too many record keys")
     keys = {artifact_record_key(stmt["artifact"])}
     for fi, lo, hi in stmt["ranges"]:
         for shard in range(lo // SHARD_LEAVES, (hi - 1) // SHARD_LEAVES + 1):
@@ -468,12 +516,26 @@ class ProviderRecordStore:
         self._by_key = {}        # dht key -> {(peer, artifact): (stmt, env)}
         self._peer_keys = {}     # peer -> set of dht keys it occupies
         self._seq = {}           # (peer, artifact) -> highest seq admitted
+        self._envelopes = {}     # (peer, artifact) -> admitted envelope
 
     def put(self, envelope: bytes, now=None) -> dict:
         stmt = verify_provider_statement(envelope, now=now)
         ident = (stmt["peer"], stmt["artifact"])
-        if stmt["seq"] < self._seq.get(ident, -1):
+        prev_seq = self._seq.get(ident)
+        if prev_seq is not None and stmt["seq"] < prev_seq:
             raise TransportError("stale seq: newer statement already held")
+        if prev_seq is not None and stmt["seq"] == prev_seq:
+            # Equal-seq replay/equivocation (M2): admitted only if
+            # byte-identical to what is already held (idempotent
+            # re-put). A captured earlier equal-seq statement with
+            # different ranges/payout must not roll the record back.
+            if bytes(envelope) == self._envelopes.get(ident):
+                return stmt
+            raise TransportError(
+                "equal-seq statement conflicts with held statement")
+        # Count keys arithmetically before materializing any (H3).
+        if statement_key_count(stmt) > self.max_per_peer:
+            raise TransportError("per-peer record cap exceeded")
         keys = statement_keys(stmt)
         new_keys = keys - self._peer_keys.get(stmt["peer"], set())
         if len(self._peer_keys.get(stmt["peer"], set())) + len(new_keys) \
@@ -490,6 +552,7 @@ class ProviderRecordStore:
             self._by_key.setdefault(key, {})[ident] = (stmt, envelope)
             self._peer_keys.setdefault(stmt["peer"], set()).add(key)
         self._seq[ident] = stmt["seq"]
+        self._envelopes[ident] = bytes(envelope)
         return stmt
 
     def _remove(self, ident):
