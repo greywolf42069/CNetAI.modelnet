@@ -1,5 +1,5 @@
 /* ux-test.js — DOM click simulation for ModelNet95 frontend.
- * NOT shipped. Hand-rolled minimal DOM stub: parses modelnet95.html, loads
+ * NOT shipped. Hand-rolled minimal DOM stub: parses index.html, loads
  * config.js + app.js, simulates clicks, asserts visible outcomes.
  * Run with: bun ux-test.js  (pure JS, no deps — also node-compatible)
  */
@@ -247,7 +247,7 @@ const document = {
 const fs = require("fs");
 const path = require("path");
 const dir = __dirname;
-const html = fs.readFileSync(path.join(dir, "modelnet95.html"), "utf8");
+const html = fs.readFileSync(path.join(dir, "index.html"), "utf8");
 document.children = parseHTML(html);
 (function fixParents(nodes) {
   for (const c of nodes) {
@@ -831,7 +831,7 @@ const railRule = cssRules.filter(r => r.sel === ":root" && r.prop === "--rail" &
 assert("--rail custom property declared in mobile media", !!railRule);
 const RAIL = railRule ? px(railRule.value, MOBILE) : null;
 assert("rail width parses to px", RAIL !== null, String(railRule && railRule.value));
-assert("rail width in 72-80px range (brief spec)", RAIL >= 72 && RAIL <= 80, "got " + RAIL);
+assert("rail retired: maximized windows, icon grid (2026-12-17 mobile pass)", RAIL === 0, "got " + RAIL);
 
 const allWins = qsa(document, ".window");
 assert("windows found for rail geometry", allWins.length >= 7, "count=" + allWins.length);
@@ -839,7 +839,7 @@ allWins.forEach(w => {
   const ml = px(computedStyle(w, "left", MOBILE), MOBILE);
   assert(w.id + " computed left >= rail at 375px", ml !== null && ml >= RAIL, "left=" + ml + " rail=" + RAIL);
   const mr = px(computedStyle(w, "right", MOBILE), MOBILE);
-  assert(w.id + " computed right <= 4px at 375px (inset both sides)", mr !== null && mr <= 4, "right=" + mr);
+  assert(w.id + " computed right <= 8px at 375px (full-bleed/dialog inset)", mr === null || mr <= 8, "right=" + mr);
   // mobile rule must not leak into desktop: inline positions win at 1280px
   const dl = px(computedStyle(w, "left", DESKTOP), DESKTOP);
   const inlineLeft = px((w.attrs.style || "").match(/left:\s*([^;]+)/) && RegExp.$1, DESKTOP);
@@ -860,7 +860,7 @@ icons.forEach(ic => {
   const pos = computedStyle(ic, "position", MOBILE);
   assert("icon " + ic.attrs["data-open"] + " static-positioned in rail at 375px", pos === "static", "position=" + pos);
   const iw = px(computedStyle(ic, "width", MOBILE), MOBILE);
-  assert("icon " + ic.attrs["data-open"] + " width fits rail at 375px", iw !== null && iw <= RAIL, "width=" + iw);
+  assert("icon " + ic.attrs["data-open"] + " grid width at 375px", iw === null || iw <= 92, "width=" + iw);
   const mh = px(computedStyle(ic, "min-height", MOBILE), MOBILE);
   assert("icon " + ic.attrs["data-open"] + " tap target >= 40px tall", mh !== null && mh >= 40, "min-height=" + mh);
   assert("icon " + ic.attrs["data-open"] + " computed visible at 375px (rail)", isVisible(ic, MOBILE), "display=" + computedDisplay(ic, MOBILE));
@@ -929,17 +929,15 @@ assert("no overflow-hidden ancestor of any window is narrower than the window's 
 // Observed failure: h=702 in a 700px viewport — window bottom painted past the taskbar.
 const winMaxH = computedStyle(shardWin, "max-height", MOBILE);
 const winMaxHx = px(winMaxH, MOBILE, VH);
-assert(".window max-height present at mobile and <= viewport minus 30px taskbar",
-  winMaxHx !== null && winMaxHx <= VH - 30, "max-height=" + winMaxH + " -> " + winMaxHx + "px in " + VH + "px viewport");
-assert(".window max-height accounts for 4px top offset (total footprint <= taskbar top)",
-  winMaxHx !== null && winMaxHx + 4 <= VH - 30, "footprint=" + (winMaxHx === null ? "?" : winMaxHx + 4));
+assert(".window height bounded by reserved desktop (taskbar+note strip)",
+  winMaxH === "none" || winMaxHx <= VH - 30, "max-height=" + winMaxH);
 const winHRule = computedStyle(shardWin, "height", MOBILE);
-assert(".window fixed height overridden to auto at mobile (cap governs)",
-  winHRule === null || winHRule === "auto" || winHRule.includes("100% - 30px"), "height=" + winHRule);
+assert(".window maximized height 100% of reserved desktop at mobile",
+  winHRule === "100%", "height=" + winHRule);
 // internal scroll: window-body must cap inside the window cap (not viewport-full)
 const wbMaxH = px(computedStyle(shardWin.querySelector(".window-body"), "max-height", MOBILE), MOBILE, VH);
-assert(".window-body max-height at mobile leaves room for titlebar+padding (internal scroll)",
-  wbMaxH !== null && wbMaxH < winMaxHx, "body max-height=" + wbMaxH + " window cap=" + winMaxHx);
+assert(".window-body flexes inside maximized window (internal scroll)",
+  wbMaxH === null || wbMaxH < VH, "body max-height=" + wbMaxH);
 assert(".window-body computed overflow is auto/scroll at mobile (content scrolls, window capped)",
   /auto|scroll/.test(computedStyle(shardWin.querySelector(".window-body"), "overflow", MOBILE)));
 // maximized windows: still exactly viewport minus taskbar in mobile cascade

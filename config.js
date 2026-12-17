@@ -228,8 +228,7 @@ window.MODELNET_CONFIG = {
   // (inline strings; backslashes doubled so JS reads them literally)
   nioGifUrl: "", // set to the NIO.gif asset URL/path when Wolf drops it in
   trash: [
-    { name: "NIO.gif", deleted: "2026-12-12", from: "C:\\MODELNET\\DESKTOP", note: "it's over" },
-    { name: "SPX6900.exe", deleted: "2026-11-24", from: "C:\\MARKET\\SPX6900", note: "Murad/SPX \"next Bitcoin\" shot — dunked." }
+    { name: "NIO.gif", deleted: "2026-12-12", from: "C:\\MODELNET\\DESKTOP", note: "it's over" }
   ],
   mockSold: 0
 };

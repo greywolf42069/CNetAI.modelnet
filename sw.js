@@ -11,7 +11,7 @@
  * That unregisters itself, wipes caches, and reloads clients clean.
  */
 "use strict";
-var VERSION = "modelnet-v18"; // bumped 2026-12-17: dex.js stale-candle h24 guard + hanging-body timeout fix
+var VERSION = "modelnet-v19"; // bumped 2026-12-17: mobile optimization pass + SPX out of Recycle Bin
 var SHELL_CACHE = VERSION + "-shell";
 var STATIC_CACHE = VERSION + "-static";
 /* Config/board cache deliberately survives shell version bumps: the

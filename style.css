@@ -835,3 +835,170 @@ a { color: var(--purple); }
   .dex-chart-wrap { min-height: 184px; }
   .dex-canvas { height: 180px; }
 }
+
+/* ===== mobile optimization pass 2026-12-17 (Wolf screenshot + vWolf review) =====
+   Phone-native Win95: open window = maximized window, disclaimer gets a
+   reserved strip (never overlays content), dvh + safe-area, 44px targets,
+   16px inputs (no iOS zoom), icon grid instead of clipped rail. */
+@media (max-width: 700px), (max-height: 500px) and (orientation: landscape) {
+  :root { --rail: 0px; --taskbar-h: calc(48px + env(safe-area-inset-bottom, 0px)); --note-h: 30px; }
+  body { font-size: 14px; }
+  #desktop {
+    top: env(safe-area-inset-top, 0px);
+    bottom: calc(var(--taskbar-h) + var(--note-h));
+    display: flex; flex-direction: row; flex-wrap: wrap;
+    align-content: flex-start; align-items: flex-start;
+    gap: 6px 2px; padding: 14px 8px; overflow: hidden;
+  }
+  #desktop::after { display: none; }
+  .desktop-icon {
+    position: static; width: calc(25% - 2px); max-width: 92px;
+    min-height: 72px; padding: 6px 2px; flex: none;
+  }
+  .icon-glyph { font-size: 30px; }
+  .desktop-icon .icon-glyph img { max-width: 32px; max-height: 32px; }
+  .icon-label { font-size: 11px; line-height: 1.25; }
+
+  /* open window = maximized window (native Win95 state), no rail tax */
+  .window {
+    left: 0 !important; right: 0 !important; top: 0 !important;
+    width: auto !important; max-width: none; min-width: 0;
+    height: 100% !important; max-height: none;
+  }
+  .window-body { max-height: none; min-height: 0; padding: 8px; }
+  .window-body::-webkit-scrollbar { width: 6px; height: 6px; }
+  .window-body { scrollbar-width: thin; }
+  /* dialogs stay dialogs: inset sheet, not full-bleed */
+  .window.win-dialog, #win-pwa-dialog {
+    left: 8px !important; right: 8px !important; top: 10% !important;
+    width: auto !important; height: auto !important;
+    max-height: 78dvh; transform: none !important;
+  }
+  .titlebar { height: 34px; padding: 3px 3px 3px 8px; }
+  .tb-title { font-size: 13px; }
+  .tb-btns { gap: 4px; }
+  .tb-btn { width: 34px; height: 28px; font-size: 13px; }
+  .statusbar { font-size: 11.5px; }
+  .statusbar span { padding: 3px 6px; }
+
+  /* disclaimer: reserved strip above taskbar, tap = full doctrine dialog */
+  #wallet-note {
+    left: 0; right: 0; bottom: var(--taskbar-h); height: var(--note-h);
+    display: flex; align-items: center; justify-content: center;
+    font-size: 11.5px; font-weight: bold; color: #ffff00;
+    background: #1a0533; padding: 0 8px; text-align: center;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    pointer-events: auto; cursor: pointer; z-index: 9999;
+  }
+
+  #taskbar { height: var(--taskbar-h); padding: 4px 6px calc(4px + env(safe-area-inset-bottom, 0px)); gap: 6px; }
+  .start-btn { height: 40px; padding: 1px 14px; font-size: 14px; }
+  #taskbar-windows { overflow-x: auto; scrollbar-width: none; }
+  .task-btn { height: 40px; min-width: 96px; max-width: 140px; font-size: 12px; flex: none; }
+  #taskbar-right { height: 40px; padding: 0 4px; }
+  #taskbar-clock { display: none; }
+  #wallet-chip .win95-btn { height: 36px; padding: 0 12px; font-size: 12px; }
+
+  #start-menu {
+    bottom: calc(var(--taskbar-h) + var(--note-h)); left: 4px;
+    width: min(88vw, 320px); max-height: calc(100dvh - var(--taskbar-h) - var(--note-h) - 8px);
+    overflow-y: auto;
+  }
+  .sm-item { min-height: 44px; display: flex; align-items: center; font-size: 14px; padding: 8px 12px; }
+
+  .win95-btn { min-height: 42px; font-size: 14px; padding: 6px 16px; }
+  .win-input, input, select, textarea { font-size: 16px !important; min-height: 42px; }
+  .stepper-btn { width: 42px; min-height: 42px; }
+  #auc-qty { width: 72px; }
+  .hint { font-size: 11.5px; }
+  .mock-tag { font-size: 11px; }
+  .panel-title { font-size: 12.5px; }
+  .txtfile { font-size: 13.5px; line-height: 1.5; padding: 10px; }
+  .countdown-clock { font-size: 26px; }
+  /* genesis clock first on phone, manifesto text after */
+  #win-manifesto .window-body { display: flex; flex-direction: column; }
+  #win-manifesto .countdown-panel { order: -1; margin: 0 0 8px; }
+
+  .win-table { font-size: 12.5px; }
+  .win-table th { white-space: normal; font-size: 11.5px; padding: 5px; }
+  .win-table td { padding: 6px 5px; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+  .verify-list { font-size: 12.5px; }
+  .prelaunch-banner, .live-banner { font-size: 12.5px; padding: 7px; line-height: 1.35; }
+  .fs-row, .files-row { min-height: 44px; }
+  .files-tree { flex-basis: 104px; }
+}
+@media (min-width: 701px) and (max-width: 900px) {
+  .window { max-width: calc(100vw - var(--rail) - 8px); min-width: 0; }
+}
+@media (max-width: 700px) { .sh95-tray { display: none !important; } #bbs-tray { padding: 8px 6px !important; } }
+
+/* DEX layout 2026-12-17: chart top, horizontal swap under, button no-scroll */
+.dex-io { display: flex; flex-direction: column; }
+.dex-io .dex-flip { align-self: flex-end; margin: 2px 0; }
+.dex-portfolio-jump { min-height: 36px; font-weight: bold; margin-left: auto; }
+@media (max-width: 700px) {
+  .dex-header { padding: 5px; margin-bottom: 6px; }
+  .dex-pair-title { font-size: 16px; }
+  .dex-anti { font-size: 12.5px; padding: 4px 6px; margin-top: 4px; }
+  .dex-grid { gap: 6px; }
+  .dex-chart-panel { order: 1; }
+  .dex-swap-panel { order: 2; }
+  .dex-portfolio-panel { order: 3; }
+  .dex-activity-panel { order: 4; }
+  .dex-panel { padding: 6px; }
+  .dex-panel-head { margin-bottom: 3px; }
+  .dex-chart-title { font-size: 12.5px; margin-bottom: 3px; }
+  .dex-chart-wrap { min-height: 138px; }
+  .dex-canvas { height: 138px; }
+  .dex-tf-btn { min-height: 36px; min-width: 42px; }
+  .dex-chart-readout { min-height: 20px; font-size: 12px; padding: 2px 5px; }
+  .dex-pairs { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
+  .dex-pair-btn { min-height: 38px; font-size: 12px; padding: 2px; }
+  .dex-io { flex-direction: row; align-items: flex-start; gap: 4px; }
+  .dex-io-col { flex: 1 1 0; min-width: 0; }
+  .dex-io .dex-flip { align-self: center; min-width: 38px; min-height: 44px; margin-top: 18px; }
+  .dex-field-label { font-size: 12.5px; margin: 5px 0 2px; }
+  .dex-amount-input { min-height: 44px; font-size: 16px; padding: 4px 6px; }
+  .dex-balance-line { font-size: 12px; margin: 2px 0; }
+  .dex-pct-row { gap: 3px; margin: 2px 0; flex-wrap: nowrap; }
+  .dex-pct-btn { min-height: 36px; min-width: 0; font-size: 12px; }
+  .dex-quote-note { font-size: 12px; min-height: 0; padding: 4px 5px; margin: 4px 0 0; }
+  .dex-slip-row { margin-top: 4px; gap: 4px; flex-wrap: nowrap; }
+  .dex-slip-btn { min-height: 38px; min-width: 42px; font-size: 12.5px; }
+  .dex-slip-input { min-height: 38px; font-size: 16px; }
+  .dex-slip-note { display: none; }
+  .dex-details { display: grid; grid-template-columns: 1fr 1fr; gap: 0 10px; margin-top: 2px; }
+  .dex-detail-row { font-size: 12px; padding: 2px 0; }
+  .dex-swap-anti { display: none; }
+  .dex-swap-btn { min-height: 48px; margin-top: 5px; font-size: 15px; }
+  .dex-swap-reason { font-size: 12px; margin-top: 3px; }
+}
+@media (max-width: 700px) {
+  .dex-grid, .dex-panel, .dex-pairs, .dex-io { max-width: 100%; min-width: 0; }
+  .dex-pair-btn { min-width: 0; }
+  .dex-chart-wrap { min-height: 112px; }
+  .dex-canvas { height: 112px; }
+  .dex-anti { font-size: 11.5px; }
+  .dex-pill { font-size: 12px; padding: 1px 6px; }
+  .dex-portfolio-jump { min-height: 34px; padding: 2px 10px; }
+  .dex-quote-price { font-size: 13px; }
+  .dex-price-source { font-size: 11.5px; }
+}
+@media (max-width: 700px) {
+  .dex-chart-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .dex-chart-readout { display: none; }
+  .dex-chart-wrap { min-height: 96px; }
+  .dex-canvas { height: 96px; }
+  .dex-pairs { display: flex; overflow-x: auto; scrollbar-width: none; padding-bottom: 2px; }
+  .dex-pair-btn { flex: 0 0 104px; }
+  .dex-swap-panel .dex-panel-head { display: none; }
+  .dex-swap-reason { display: none; }
+  .dex-swap-btn { position: sticky; bottom: 0; z-index: 3; box-shadow: 0 -4px 0 var(--gray); }
+}
+@media (max-width: 700px) {
+  .dex-swap-btn {
+    position: fixed; left: 10px; right: 10px; width: auto;
+    bottom: calc(var(--taskbar-h) + var(--note-h) + 40px); z-index: 50;
+  }
+  .dex-grid { padding-bottom: 64px; }
+}

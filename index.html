@@ -294,9 +294,10 @@ Pick your model. Hold your slice. The bytes stay up.</pre>
           <button class="win95-btn" id="sp-withdraw-btn">Withdraw</button>
         </div>
         <div class="row">
-          <input class="win-input" id="sp-uri" placeholder="manifest URI (optional, https:// or ipfs://, max 256 chars)" size="34">
+          <input class="win-input" id="sp-uri" placeholder="manifest URI or magnet:?xt=urn:btih:… (optional)" size="34">
         </div>
-        <div class="hint">Sponsorship terms (immutable): <b>111-day lock</b>, <b>3% fee</b> at deposit,
+        <div class="hint" id="sp-magnet-note" style="word-break:break-all"></div>
+        <div class="hint">Paste a <b>magnet link</b> and the artifact id is derived from its infohash (v2 = SHA-256 infohash itself; v1 = keccak256 of domain + SHA-1 infohash). Sponsorship terms (immutable): <b>111-day lock</b>, <b>3% fee</b> at deposit,
           <b>0.005 ETH minimum</b>.
           The deposit escrows a future replication bounty and is a vote — the deposit is the marketing. Stage 0 pays no providers yet; the mesh is Stage 1.
           Sponsoring never requests a token approval, message signature, or permit. Topping up re-locks the whole position for 111 days.</div>
@@ -584,6 +585,7 @@ $MDINU. Purple is their light — we follow it.</pre>
             <span id="dex-quote-price" class="dex-num dex-quote-price">Quote USD: —</span>
             <span id="dex-quote-change" class="dex-num dex-quote-change"></span>
             <span id="dex-market-pill" class="dex-pill dex-pill-pre">PRE-GENESIS</span>
+            <button type="button" class="win95-btn dex-portfolio-jump" id="dex-portfolio-jump">Portfolio ↓</button>
           </div>
           <div id="dex-anti-header" class="dex-anti">Anything trading before Dec 25 2026 is fake. Canonical addresses live only in the repo's CANONICAL.md — verify before you trust.</div>
         </div>
