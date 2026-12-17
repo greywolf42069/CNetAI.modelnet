@@ -513,12 +513,30 @@ assert("qty input updates quote live", q1 !== q4, q1 + " vs " + q4);
 $id("auc-quote-btn").click();
 assert("quote button flashes quote value", quote.classList.contains("quote-pulse"));
 
-// 9. steppers
+// 9. steppers + presets (0.1 increments, float-safe)
 qty.value = "4";
 $id("auc-qty-minus").click();
-assert("minus stepper decrements", String(qty.value) === "3", "got " + qty.value);
+assert("minus stepper decrements by 0.1", String(qty.value) === "3.9", "got " + qty.value);
 $id("auc-qty-plus").click();
-assert("plus stepper increments", String(qty.value) === "4", "got " + qty.value);
+assert("plus stepper increments by 0.1 (no float artifact)", String(qty.value) === "4", "got " + qty.value);
+qty.value = "0.1";
+$id("auc-qty-plus").click();
+assert("plus from 0.1 gives 0.2", String(qty.value) === "0.2", "got " + qty.value);
+qty.value = "0.1";
+$id("auc-qty-minus").click();
+assert("minus floors at 0.1", String(qty.value) === "0.1", "got " + qty.value);
+qty.value = "";
+$id("auc-qty-plus").click();
+assert("plus from empty gives 0.1", String(qty.value) === "0.1", "got " + qty.value);
+qty.value = "";
+$id("auc-qty-minus").click();
+assert("minus from empty gives 0.1", String(qty.value) === "0.1", "got " + qty.value);
+$id("auc-qty-preset-05").click();
+assert("preset 0.5 sets quantity", String(qty.value) === "0.5", "got " + qty.value);
+$id("auc-qty-preset-1").click();
+assert("preset 1 sets quantity", String(qty.value) === "1", "got " + qty.value);
+$id("auc-qty-preset-01").click();
+assert("preset 0.1 sets quantity", String(qty.value) === "0.1", "got " + qty.value);
 
 // 10. buy pre-launch: enabled, click shows dialog
 const buyBtn = $id("auc-buy-btn");

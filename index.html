@@ -234,14 +234,21 @@ Pick your model. Hold your slice. The bytes stay up.</pre>
         <div class="row">
           <label for="auc-qty">Quantity:</label>
           <button class="win95-btn stepper-btn" id="auc-qty-minus">&#8722;</button>
-          <input id="auc-qty" type="number" min="0" step="any" value="1" class="win-input">
+          <input id="auc-qty" type="number" min="0.1" step="0.1" value="0.1" class="win-input">
           <button class="win95-btn stepper-btn" id="auc-qty-plus">+</button>
           <button class="win95-btn" id="auc-quote-btn">Get Quote</button>
+        </div>
+        <div class="row">
+          <span>Presets:</span>
+          <button class="win95-btn" id="auc-qty-preset-01">0.1</button>
+          <button class="win95-btn" id="auc-qty-preset-05">0.5</button>
+          <button class="win95-btn" id="auc-qty-preset-1">1</button>
         </div>
         <div class="row"><span>Estimated cost:</span><span class="big-num" id="auc-quote">—</span></div>
         <div class="row"><span>vs. naive q × spot:</span><span id="auc-quote-naive">—</span></div>
         <div class="hint">Integral estimate along the linear-multiplier curve, clamped at the 10x cap.
           Final execution price is set by the immutable contract, not by this page.</div>
+        <div class="hint" id="auc-qty-hint">Seats are divisible — 0.1 seat is the minimum stake. Start small; the curve does not care.</div>
         <div class="row" style="margin-top:6px">
           <button class="win95-btn win95-btn-primary" id="auc-buy-btn">Buy Seats</button>
         </div>
