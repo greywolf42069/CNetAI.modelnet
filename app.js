@@ -170,9 +170,10 @@
     if (m) m.textContent = msg;
     if (holder) {
       holder.innerHTML = "";
-      (buttons && buttons.length ? buttons : [{ label: "OK" }]).forEach(function (b) {
+      (buttons && buttons.length ? buttons : [{ id: "dlg-ok", label: "OK" }]).forEach(function (b) {
         var btn = document.createElement("button");
         btn.className = "win95-btn" + (b.primary ? " win95-btn-primary" : "");
+        if (b.id) btn.setAttribute("id", b.id);
         btn.textContent = b.label;
         btn.addEventListener("click", function () {
           suppressDlgCloseHook = true;
