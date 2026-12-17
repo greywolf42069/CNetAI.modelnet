@@ -1,1 +1,3 @@
 __pycache__/
+stage1/first_citizen/qwen-ingest/
+*.safetensors

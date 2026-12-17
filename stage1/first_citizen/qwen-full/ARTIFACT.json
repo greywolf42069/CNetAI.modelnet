@@ -1,0 +1,63 @@
+{
+  "artifactId": "77f7b2fcaeedd2c47e6d8505d551ef4ae4923e427065f65aaf90fea6dfba2fa5",
+  "files": [
+    {
+      "leafCount": 1,
+      "merkleRoot": "7238b67bcd5d7542f12b670b0347e0215cb31ff8d2b2c2c5e17e9fc15ca4fcd7",
+      "path": "LICENSE",
+      "size": 11343
+    },
+    {
+      "leafCount": 1,
+      "merkleRoot": "37dca7e24d26c045818221cc004cded00767ee449d52be9b811ac6ba05f00bd3",
+      "path": "README.md",
+      "size": 4917
+    },
+    {
+      "leafCount": 1,
+      "merkleRoot": "1cc966d6445893ef7b845d13ccfbee1f706b106fe56e5009fd313a9872eed76f",
+      "path": "config.json",
+      "size": 660
+    },
+    {
+      "leafCount": 1,
+      "merkleRoot": "c4d9a10ceb24bc03dd69bdce0bb340f74ce0534babbfad6e77300197266d173b",
+      "path": "generation_config.json",
+      "size": 242
+    },
+    {
+      "leafCount": 7,
+      "merkleRoot": "def8ee33db3950e0b2bacec9f5ca32f98de3e120f15beffe2cba77eaf666f1b9",
+      "path": "merges.txt",
+      "size": 1671839
+    },
+    {
+      "leafCount": 27,
+      "merkleRoot": "f07058ee18281e7890b7eba213db9d177fb08362b07327e027d21c0a853e889f",
+      "path": "tokenizer.json",
+      "size": 7031645
+    },
+    {
+      "leafCount": 1,
+      "merkleRoot": "3f3c44b4493551b53308dcace88e0f89ed168d7ae170d45d6355770d84c47bc0",
+      "path": "tokenizer_config.json",
+      "size": 7305
+    },
+    {
+      "leafCount": 11,
+      "merkleRoot": "e4a7950cc7ace6d49edcecf441b45a412e7bd4d0b7fffbde7b63ed6c531a5e5c",
+      "path": "vocab.json",
+      "size": 2776833
+    },
+    {
+      "leafCount": 11778,
+      "merkleRoot": "12c9629214ec028186b2d3bd506d62f78f379b3b388ea548eac9c135a189c455",
+      "path": "model.safetensors",
+      "size": 3087467144
+    }
+  ],
+  "gshellLeaves": 512,
+  "pinnedRevision": "989aa7980e4cf806f80c7fef2b1adb7bc71aa306",
+  "vmLeaves": 11266,
+  "weightsLfsSha256": "dd924a11b4c220f385b51ffa522daea7c9f3d850e31b162bb5661df483c6d3ee"
+}

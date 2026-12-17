@@ -303,6 +303,7 @@ class _ArtifactDiskStore(SliceStore):
             return False
         if not isinstance(leaf, bytes) or len(leaf) > LEAF_SIZE:
             return False
+        known_hash = self.leaf_hashes.get(file_index, {}).get(index)
         if not super().store_leaf(file_index, index, leaf, proof):
             return False
         fdir = self._file_dir(file_index)
@@ -312,7 +313,11 @@ class _ArtifactDiskStore(SliceStore):
             atomic_write(fdir / "leaves" / f"{index}.proof",
                          cbor_encode(list(proof)))
             atomic_write(fdir / "leaves" / f"{index}.leaf", leaf)
-            self._persist_hashes(file_index)
+            # Only re-persist hash list when this leaf's hash is new;
+            # pre-registered full lists would otherwise make ingest
+            # O(n^2) in hash-file writes (found at 11,778-leaf scale).
+            if known_hash != self.leaf_hashes[file_index].get(index):
+                self._persist_hashes(file_index)
         except OSError:
             # fail-closed: unpersisted state must not be served after restart;
             # keep memory consistent by dropping the in-memory copy too
