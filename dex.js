@@ -23,8 +23,27 @@
   var ZERO = "0x0000000000000000000000000000000000000000";
   var ZERO_ADDR_WORD = "000000000000000000000000";
   var GT = "https://api.geckoterminal.com/api/v2";
+  var DEXSCREENER_TOKENS = "https://api.dexscreener.com/latest/dex/tokens/";
   var ETHERSCAN_TX = "https://etherscan.io/tx/";
   var PRICE_DP = 12;
+  var PRICE_TTL_MS = 60000;
+  var PRICE_FORCE_MIN_MS = 15000;
+  var PRICE_FAIL_TTL_MS = 15000;      // total-failure backoff: recovery is never blocked a full TTL
+  var RETRY_DELAYS_MS = [3000, 8000];
+  var RETRY_AFTER_CAP_MS = 15000;
+  var RETRY_AFTER_CHART_CAP_MS = 60000;
+  var FETCH_TIMEOUT_MS = 9000;        // AbortController timeout for GeckoTerminal/DexScreener JSON fetches
+  var CHART_FORCE_MIN_MS = 15000;
+  var CHART_TTL_MS = { "1H": 60000, "1D": 300000, "1W": 900000 };
+  var CANDLE_LS_KEY = "modelnet.dex.candles.v1";
+  var CANDLE_MAX_ENTRIES = 24;
+  var CANDLE_MAX_ROWS = 120;
+  var CANDLE_MAX_CHARS = 180000;
+  var CANDLE_CACHE_MAX_AGE_MS = 7 * 86400000;
+  var H24_TTL_MS = 3600000;
+  var H24_CACHE_MAX_AGE_MS = 3600000;
+  var H24_LAST_CANDLE_MAX_AGE_MS = 7200000;
+  var DEX_LIQ_FLOOR_USD = 50000;
   // keccak256("Swap(address,uint256,uint256,uint256,uint256,address)")
   // verified locally; Uniswap V2 Pair Swap event topic.
   var SWAP_TOPIC = "0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822";
@@ -212,12 +231,183 @@
     var t = CFG.rpcTimeoutMs;
     return (typeof t === "number" && t >= 500 && t <= 30000) ? t : 5000;
   }
+  function parseRetryAfterHeader(value, capMs) {
+    var cap = (typeof capMs === "number" && capMs > 0) ? capMs : RETRY_AFTER_CAP_MS;
+    if (value == null) return null;
+    var s = String(value).trim();
+    if (!s) return null;
+    if (/^\d+(\.\d+)?$/.test(s)) {
+      var sec = Number(s);
+      if (isFinite(sec) && sec >= 0) return Math.min(Math.round(sec * 1000), cap);
+    }
+    var t = Date.parse(s);
+    if (isFinite(t)) return Math.min(Math.max(0, t - nowMs()), cap);
+    return null;
+  }
   function fetchJson(url, opts) {
-    if (typeof fetch !== "function") return Promise.reject(new Error("network unavailable"));
-    return fetch(url, opts).then(function (r) {
-      if (!r || !r.ok) throw new Error("HTTP " + (r ? r.status : "?"));
-      return r.json();
+    if (typeof fetch !== "function") {
+      var noFetch = new Error("network unavailable");
+      noFetch.retryable = true;
+      return Promise.reject(noFetch);
+    }
+    // Every non-RPC JSON fetch gets a hard timeout; a caller-supplied signal
+    // (chart supersede abort) still wins by aborting the same request first.
+    var cap = RETRY_AFTER_CAP_MS;
+    var init = {};
+    if (opts) {
+      for (var ok in opts) {
+        if (!Object.prototype.hasOwnProperty.call(opts, ok)) continue;
+        if (ok === "retryAfterCapMs") { cap = opts.retryAfterCapMs; continue; }
+        init[ok] = opts[ok];
+      }
+    }
+    var ctrl = (typeof AbortController !== "undefined") ? new AbortController() : null;
+    var timer = null;
+    var timedOut = false;
+    if (ctrl) {
+      init.signal = ctrl.signal;
+      var callerSignal = opts && opts.signal;
+      if (callerSignal && typeof callerSignal.addEventListener === "function") {
+        if (callerSignal.aborted) { try { ctrl.abort(); } catch (e0) { /* ignore */ } }
+        else callerSignal.addEventListener("abort", function () { try { ctrl.abort(); } catch (e1) { /* ignore */ } });
+      }
+      timer = setTimeout(function () { timedOut = true; try { ctrl.abort(); } catch (e2) { /* ignore */ } }, FETCH_TIMEOUT_MS);
+    }
+    return fetch(url, init).then(function (r) {
+      if (!r || !r.ok) {
+        if (timer) { clearTimeout(timer); timer = null; }
+        var status = r && typeof r.status === "number" ? r.status : 0;
+        var err = new Error("HTTP " + (r ? r.status : "?"));
+        err.status = status;
+        err.retryable = (status === 429 || (status >= 500 && status <= 599));
+        if (r && r.headers && typeof r.headers.get === "function") {
+          var ra = parseRetryAfterHeader(r.headers.get("retry-after"), cap);
+          if (ra != null) err.retryAfterMs = ra;
+        }
+        throw err;
+      }
+      // the timeout timer stays armed until the body is fully parsed: a
+      // response whose headers arrive but whose body stream hangs must hit
+      // the same 9s abort, or the caller wedges forever.
+      return r.json().then(function (body) {
+        if (timer) { clearTimeout(timer); timer = null; }
+        return body;
+      }, function (parseErr) {
+        if (timer) { clearTimeout(timer); timer = null; }
+        var callerAborted = !!(opts && opts.signal && opts.signal.aborted) && !timedOut;
+        if (timedOut || callerAborted) {
+          var te = new Error(timedOut ? "request timed out after " + (FETCH_TIMEOUT_MS / 1000) + "s" :
+            ((parseErr && parseErr.message) || "network error"));
+          te.network = true;
+          te.timeout = timedOut === true;
+          if (callerAborted) te.superseded = true;
+          te.retryable = !callerAborted;
+          throw te;
+        }
+        var je = new Error("malformed JSON response");
+        je.retryable = true;
+        je.cause = parseErr;
+        throw je;
+      });
+    }, function (netErr) {
+      if (timer) { clearTimeout(timer); timer = null; }
+      var callerAborted = !!(opts && opts.signal && opts.signal.aborted) && !timedOut;
+      var e = new Error(timedOut ? "request timed out after " + (FETCH_TIMEOUT_MS / 1000) + "s" :
+        ((netErr && netErr.message) || "network error"));
+      e.network = true;
+      e.timeout = timedOut === true;
+      if (callerAborted) e.superseded = true;
+      e.retryable = !callerAborted;
+      throw e;
     });
+  }
+  function errDetail(err) {
+    if (!err) return "unknown";
+    return (err.status ? "HTTP " + err.status + " " : "") + (err.message || String(err));
+  }
+  function isRetryableError(err) {
+    if (!err) return false;
+    if (err.superseded) return false;
+    if (typeof err.retryable === "boolean") return err.retryable;
+    if (err.status === 429 || (err.status >= 500 && err.status <= 599)) return true;
+    return !err.status; // bare network/TypeError (no HTTP status) is retryable
+  }
+  // shared 429 cooldown: both the price and chart loops stamp this when a feed
+  // tells us to back off, and both delay their first attempt until it passes.
+  var rateLimitedUntil = 0;
+  function fullJitterMs(base) {
+    return base + Math.floor(Math.random() * Math.max(1, base * 0.5));
+  }
+  function retryDelayMs(attempt, err) {
+    var base = RETRY_DELAYS_MS[Math.min(attempt, RETRY_DELAYS_MS.length - 1)] || 8000;
+    if (err && typeof err.retryAfterMs === "number" && isFinite(err.retryAfterMs)) {
+      // Retry-After is a floor, never below the base backoff; jitter applies on top.
+      return fullJitterMs(Math.max(base, err.retryAfterMs));
+    }
+    return fullJitterMs(base);
+  }
+  function supersededError() {
+    var e = new Error("request superseded");
+    e.superseded = true;
+    return e;
+  }
+  function withRetry(task, opts) {
+    opts = opts || {};
+    var maxRetries = opts.retries == null ? 2 : opts.retries;
+    var attempt = 0;
+    var timer = null;
+    var rejectWait = null;
+    var cancelled = false;
+    function isCancelled() {
+      return cancelled || (typeof opts.isCurrent === "function" && !opts.isCurrent());
+    }
+    function scheduleRetry(delay, err, attempt) {
+      if (typeof opts.onRetry === "function") {
+        try { opts.onRetry(attempt, err, delay); } catch (e) { /* UI callback must not break retry */ }
+      }
+      return new Promise(function (resolve, reject) {
+        rejectWait = reject;
+        timer = setTimeout(function () {
+          timer = null;
+          rejectWait = null;
+          if (isCancelled()) { reject(supersededError()); return; }
+          run().then(resolve, reject);
+        }, delay);
+      });
+    }
+    function run() {
+      if (isCancelled()) return Promise.reject(supersededError());
+      if (attempt === 0 && rateLimitedUntil > nowMs()) {
+        // shared 429 cooldown active: hold even the first attempt until it passes
+        var coolErr = new Error("price feed cooling down");
+        coolErr.status = 429;
+        coolErr.retryable = true;
+        return scheduleRetry(rateLimitedUntil - nowMs(), coolErr, 1);
+      }
+      return Promise.resolve().then(task).catch(function (err) {
+        if (err && err.superseded) throw err;
+        if (isCancelled()) throw supersededError();
+        if (attempt >= maxRetries || !isRetryableError(err)) throw err;
+        var delay = retryDelayMs(attempt, err);
+        if (err && err.status === 429) {
+          var until = nowMs() + delay;
+          if (until > rateLimitedUntil) rateLimitedUntil = until;
+        }
+        attempt++;
+        return scheduleRetry(delay, err, attempt);
+      });
+    }
+    var p = run();
+    p.cancel = function () {
+      cancelled = true;
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (rejectWait) {
+        var r = rejectWait;
+        rejectWait = null;
+        r(supersededError());
+      }
+    };
+    return p;
   }
   function fetchRpc(url, method, params) {
     var ctrl = (typeof AbortController !== "undefined") ? new AbortController() : null;
@@ -299,10 +489,20 @@
     quoteTimer: null,
     balances: null,             // map key -> BigInt | null
     balancesLoading: false,
-    prices: null,               // { ts, map: { lowerAddr: { raw, scaled } } }
-    poolInfo: {},               // key -> { ts, pool, h24 }
+    prices: null,               // { ts, map: { lowerAddr: { raw, scaled } }, includesMnst, source }
+    pricesInflight: null,
+    priceRetrying: false,
+    lastPriceForceTs: 0,
+    pricesFailedTs: 0,          // last total-failure time (short backoff, retained map)
+    lastChartForceTs: 0,        // manual chart force/retry gate (15s)
+    h24ByPool: {},              // chartPool id -> { ts, h24 } derived from 1D candles only
     chart: { candles: [], seq: 0, timeframe: "1H", loading: false, error: "",
-             hoverIndex: null, hoverY: null, title: "" },
+             hoverIndex: null, hoverY: null, title: "", key: "", timer: null,
+             cached: false, cachedTs: 0, retrying: false },
+    chartInflight: {},          // chart key -> shared in-flight promise
+    chartActive: null,          // { key, cancel } active chart request (aborted on supersede)
+    poolVerify: {},             // session cache: AMM pool id -> { ok, base, ts }
+    refreshBusy: false,
     txBusy: false,
     txStatus: "",
     activitySeq: 0
@@ -377,9 +577,11 @@
             '<div id="dex-chart-title" class="dex-chart-title">USDC / USD — quote token only. MNST has no market until genesis.</div>' +
             '<div class="dex-chart-wrap" id="dex-chart-wrap">' +
               '<canvas id="dex-canvas" class="dex-canvas" height="230"></canvas>' +
-              '<div id="dex-chart-state" class="dex-chart-state">Loading chart…</div>' +
+              '<div id="dex-chart-state" class="dex-chart-state">Loading chart...</div>' +
             '</div>' +
             '<div id="dex-chart-readout" class="dex-chart-readout dex-num">Hover or touch the chart for OHLC.</div>' +
+            '<div id="dex-chart-asof" class="dex-chart-asof dex-num"></div>' +
+            '<div id="dex-chart-warn" class="dex-chart-warn dex-warn" hidden></div>' +
           '</section>' +
           '<section class="panel dex-panel dex-activity-panel" id="dex-activity-panel">' +
             '<div class="dex-panel-head"><span class="panel-title">Recent AMM activity</span></div>' +
@@ -444,17 +646,45 @@
     if (s === "AMM_NOT_SEEDED") return { text: "AMM NOT SEEDED", cls: "dex-pill dex-pill-amm" };
     return { text: "PRE-GENESIS", cls: "dex-pill dex-pill-pre" };
   }
+  // age in honest units: minutes round to hours, hours to days — never "94m"
+  function fmtAgeText(ms) {
+    var s = Math.max(0, ms) / 1000;
+    if (s < 90) return "1m";
+    var m = Math.round(s / 60);
+    if (m < 90) return m + "m";
+    var h = Math.round(m / 60);
+    if (h < 48) return h + "h";
+    return Math.round(h / 24) + "d";
+  }
   function priceForToken(token) {
     if (!token || !isAddr(token.address) || isZero(token.address)) return null;
     if (!state.prices) return null;
     var hit = state.prices.map[token.address.toLowerCase()];
     return hit ? hit.scaled : null;
   }
+  function priceSourceText() {
+    if (state.priceRetrying) return "prices: feed busy — retrying…";
+    var src = state.prices ? state.prices.source : "";
+    var text = null;
+    if (src === "GeckoTerminal") text = "prices: GeckoTerminal";
+    else if (src === "DexScreener (fallback)") text = "prices: DexScreener (fallback)";
+    else if (src === "GeckoTerminal + DexScreener (fallback)")
+      text = "prices: GeckoTerminal + DexScreener (fallback)";
+    else if (src && src !== "unavailable") text = "prices: " + src;
+    if (text) {
+      // after a total failure the retained map is labeled with its age, always
+      if (state.pricesFailedTs && state.prices)
+        text += " — last good " + fmtAgeText(nowMs() - state.prices.ts) + " ago (feed failing)";
+      return text;
+    }
+    return "prices: —";
+  }
   function renderHeader() {
     var q = currentQuoteEntry();
     var qt = currentQuoteToken();
     var title = $("dex-pair-title");
     if (title) title.textContent = q ? ("MNST / " + q.display) : "MNST / —";
+    hydrateH24FromCache();
     var priceEl = $("dex-quote-price");
     if (priceEl) {
       if (!qt) priceEl.textContent = "Quote USD: —";
@@ -462,12 +692,19 @@
         var p = priceForToken(qt);
         priceEl.textContent = "Quote USD: " + (p == null ? "—" : "$" + fmtPriceScaled(p));
       }
+      priceEl.title = priceSourceText();
     }
+    var srcEl = $("dex-price-source");
+    if (srcEl) srcEl.textContent = priceSourceText();
     var chgEl = $("dex-quote-change");
     if (chgEl) {
-      var info = qt ? state.poolInfo[qt.address.toLowerCase()] : null;
+      var cq = currentQuoteEntry();
+      var poolId = cq && cq.chartPool ? String(cq.chartPool).toLowerCase() : "";
+      var info = poolId ? state.h24ByPool[poolId] : null;
+      if (info && (nowMs() - info.ts) >= H24_TTL_MS) { delete state.h24ByPool[poolId]; info = null; } // h24 expires after 1h
       var h24 = info && typeof info.h24 === "number" && isFinite(info.h24) ? info.h24 : null;
       chgEl.textContent = h24 == null ? "" : (h24 >= 0 ? "+" : "") + h24.toFixed(2) + "% 24h";
+      chgEl.title = h24 == null ? "" : "24h change derived from 1D chart candles";
     }
     var pill = marketPill();
     var pel = $("dex-market-pill");
@@ -528,14 +765,107 @@
     renderChartTitle();
   }
 
-  /* ---------- GeckoTerminal price / pool / OHLCV helpers ---------- */
+  /* ---------- GeckoTerminal price / OHLCV helpers + cache/retry ---------- */
   function gtUrl(path) { return GT + path; }
+
+  function tokenMetaForAddr(addr) {
+    var k = String(addr || "").toLowerCase();
+    for (var i = 0; i < QUOTES.length; i++) {
+      if (String(QUOTES[i].address || "").toLowerCase() === k) return QUOTES[i];
+    }
+    if (k && k === String(MNST_ADDR || "").toLowerCase()) return { symbol: "MNST", address: MNST_ADDR };
+    return null;
+  }
+  function parseUsdToScaled(raw) {
+    if (raw == null) return null;
+    if (typeof raw === "number") {
+      if (!isFinite(raw) || raw <= 0) return null;
+      return parsePriceScaled(raw.toFixed(PRICE_DP));
+    }
+    var s = String(raw).trim();
+    if (!s) return null;
+    if (/^\d+(\.\d+)?$/.test(s)) return parsePriceScaled(s);
+    var n = Number(s);
+    if (!isFinite(n) || n <= 0) return null;
+    return parsePriceScaled(n.toFixed(PRICE_DP));
+  }
+  function saneScaledPrice(addr, raw) {
+    var scaled = parseUsdToScaled(raw);
+    if (scaled == null || scaled <= 0n) return null;
+    var meta = tokenMetaForAddr(addr);
+    var sym = meta ? String(meta.symbol || meta.display || "").toUpperCase() : "";
+    var unit = 10n ** BigInt(PRICE_DP);
+    if (sym === "USDC" || sym === "USDT") {
+      var lo = 9n * unit / 10n;   // 0.9
+      var hi = 11n * unit / 10n;  // 1.1
+      if (scaled < lo || scaled > hi) return null;
+    }
+    if (sym === "WETH" || sym === "ETH") {
+      // coarse sanity: Ether outside $100..$100,000 is a bad feed, not a price
+      if (scaled < 100n * unit || scaled > 100000n * unit) return null;
+    }
+    return scaled;
+  }
+  // Address-only DexScreener quote allowlist: the canonical quote-token
+  // addresses from config (never symbols — a fake token can name itself WETH).
+  function allowedQuoteAddrSet() {
+    var set = {};
+    if (isAddr(WETH)) set[WETH.toLowerCase()] = true;
+    var canon = DEX.quoteCanonical;
+    if (canon && typeof canon === "object") {
+      Object.keys(canon).forEach(function (k) {
+        if (isAddr(canon[k])) set[String(canon[k]).toLowerCase()] = true;
+      });
+    }
+    return set;
+  }
+  function pickDexScreenerPair(addr, j) {
+    var rows = j && Array.isArray(j.pairs) ? j.pairs : [];
+    var want = String(addr).toLowerCase();
+    var quoteAddrs = allowedQuoteAddrSet();
+    var best = null, bestLiq = -1;
+    for (var i = 0; i < rows.length; i++) {
+      var p = rows[i];
+      if (!p || String(p.chainId || "").toLowerCase() !== "ethereum") continue;
+      var base = p.baseToken || {};
+      if (String(base.address || "").toLowerCase() !== want) continue;
+      var liq = Number(p.liquidity && p.liquidity.usd);
+      if (!isFinite(liq) || liq < DEX_LIQ_FLOOR_USD) continue;
+      var quote = p.quoteToken || {};
+      var qaddr = String(quote.address || "").toLowerCase();
+      if (!quoteAddrs[qaddr]) continue; // address-only: fake-symbol quotes never pass
+      var scaled = saneScaledPrice(want, p.priceUsd);
+      if (scaled == null) continue;
+      if (liq > bestLiq) { bestLiq = liq; best = { raw: String(p.priceUsd), scaled: scaled }; }
+    }
+    return best;
+  }
+  function fetchDexScreenerPrices(addrs) {
+    var out = {};
+    var jobs = addrs.map(function (addr) {
+      return fetchJson(DEXSCREENER_TOKENS + addr).then(function (j) {
+        var hit = pickDexScreenerPair(addr, j);
+        if (hit) out[addr] = { raw: hit.raw, scaled: hit.scaled };
+      }).catch(function (err) {
+        console.warn("[dex] DexScreener fallback failed for " + addr + ": " + errDetail(err));
+      });
+    });
+    return Promise.all(jobs).then(function () { return out; });
+  }
   function fetchPrices(force) {
     var needMnst = state.market.state === "LIVE";
-    if (!force && state.prices && (nowMs() - state.prices.ts) < 60000 &&
+    var now = nowMs();
+    var wantForce = !!force;
+    if (wantForce && state.lastPriceForceTs && (now - state.lastPriceForceTs) < PRICE_FORCE_MIN_MS)
+      wantForce = false;
+    if (!wantForce && state.prices && (now - state.prices.ts) < PRICE_TTL_MS &&
         (!needMnst || state.prices.includesMnst))
       return Promise.resolve(state.prices.map);
-    if (typeof fetch !== "function") return Promise.reject(new Error("price feed unreachable"));
+    // total-failure backoff is short so a recovering feed is retried quickly,
+    // but we never hammer it either
+    if (!wantForce && state.pricesFailedTs && (now - state.pricesFailedTs) < PRICE_FAIL_TTL_MS)
+      return Promise.resolve(state.prices ? state.prices.map : {});
+    if (state.pricesInflight) return state.pricesInflight;
     var addrs = [], seen = {};
     function add(a) {
       if (!isAddr(a) || isZero(a)) return;
@@ -545,82 +875,308 @@
     for (var i = 0; i < QUOTES.length; i++) add(QUOTES[i].address);
     if (needMnst) add(MNST_ADDR);
     if (!addrs.length) return Promise.reject(new Error("no token addresses configured"));
-    return fetchJson(gtUrl("/simple/networks/eth/token_price/" + addrs.join(","))).then(function (j) {
-      var tp = j && j.data && j.data.attributes && j.data.attributes.token_prices;
-      if (!tp || typeof tp !== "object") throw new Error("malformed token_price reply");
-      var map = {};
-      Object.keys(tp).forEach(function (k) {
-        var scaled = parsePriceScaled(tp[k]);
-        if (scaled != null) map[String(k).toLowerCase()] = { raw: String(tp[k]), scaled: scaled };
-      });
-      state.prices = { ts: nowMs(), map: map, includesMnst: needMnst };
-      return map;
-    });
-  }
-  function topPoolForToken(tokenAddr, force) {
-    var key = tokenAddr.toLowerCase();
-    var cached = state.poolInfo[key];
-    if (!force && cached && (nowMs() - cached.ts) < 60000) return Promise.resolve(cached);
-    if (typeof fetch !== "function") return Promise.reject(new Error("price feed unreachable"));
-    return fetchJson(gtUrl("/networks/eth/tokens/" + key + "/pools?page=1")).then(function (j) {
-      var rows = (j && j.data) || [];
-      var want = "eth_" + key;
-      var best = null, bestReserve = -1;
-      for (var i = 0; i < rows.length; i++) {
-        var row = rows[i], rel = row && row.relationships;
-        var baseId = rel && rel.base_token && rel.base_token.data && rel.base_token.data.id;
-        if (!baseId || String(baseId).toLowerCase() !== want) continue;
-        var a = row.attributes || {};
-        var res = parseFloat(a.reserve_in_usd);
-        if (!isFinite(res)) res = 0;
-        if (res > bestReserve) { bestReserve = res; best = row; }
+    if (wantForce) state.lastPriceForceTs = now;
+    state.priceRetrying = false;
+
+    var gtP = withRetry(function () {
+      return fetchJson(gtUrl("/simple/networks/eth/token_price/" + addrs.join(",")));
+    }, {
+      retries: 2,
+      onRetry: function (attempt, err, delay) {
+        state.priceRetrying = true;
+        renderHeader();
+        renderPortfolio();
+        console.warn("[dex] token_price retry " + attempt + "/2 in " + Math.round(delay) + "ms: " + errDetail(err));
       }
-      if (!best || !best.attributes || !best.attributes.address)
-        throw new Error("no pool with this token as base");
-      var attrs = best.attributes;
-      var h24 = attrs.price_change_percentage && attrs.price_change_percentage.h24;
-      var out = {
-        ts: nowMs(),
-        pool: String(attrs.address).toLowerCase(),
-        h24: (typeof h24 === "number" && isFinite(h24)) ? h24 : null,
-        name: attrs.name || ""
-      };
-      state.poolInfo[key] = out;
-      return out;
+    }).then(function (j) {
+      var tp = j && j.data && j.data.attributes && j.data.attributes.token_prices;
+      if (!tp || typeof tp !== "object") {
+        var pe = new Error("malformed token_price reply");
+        pe.retryable = false;
+        throw pe;
+      }
+      var tpLower = {};
+      Object.keys(tp).forEach(function (k) { tpLower[String(k).toLowerCase()] = tp[k]; });
+      var gtMap = {}, missing = [];
+      for (var a = 0; a < addrs.length; a++) {
+        var addr = addrs[a];
+        if (!Object.prototype.hasOwnProperty.call(tpLower, addr)) { missing.push(addr); continue; }
+        var scaled = saneScaledPrice(addr, tpLower[addr]);
+        if (scaled != null) gtMap[addr] = { raw: String(tpLower[addr]), scaled: scaled };
+        else {
+          console.warn("[dex] rejected insane GeckoTerminal price for " + addr + ": " + String(tpLower[addr]));
+          missing.push(addr);
+        }
+      }
+      if (!missing.length) return { map: gtMap, source: "GeckoTerminal" };
+      return fetchDexScreenerPrices(missing).then(function (fb) {
+        var merged = {}, usedGt = false, usedDex = false;
+        for (var b = 0; b < addrs.length; b++) {
+          var ad = addrs[b];
+          if (gtMap[ad]) { merged[ad] = gtMap[ad]; usedGt = true; }
+          else if (fb[ad]) { merged[ad] = { raw: fb[ad].raw, scaled: fb[ad].scaled }; usedDex = true; }
+        }
+        var source = usedGt && usedDex ? "GeckoTerminal + DexScreener (fallback)" :
+          (usedDex ? "DexScreener (fallback)" : (usedGt ? "GeckoTerminal" : "unavailable"));
+        return { map: merged, source: source };
+      });
+    }).catch(function (gtErr) {
+      console.warn("[dex] GeckoTerminal token_price failed (" + errDetail(gtErr) + "); using DexScreener fallback");
+      return fetchDexScreenerPrices(addrs).then(function (fb) {
+        var merged = {}, any = false;
+        for (var a = 0; a < addrs.length; a++) {
+          var ad = addrs[a];
+          if (fb[ad]) { merged[ad] = { raw: fb[ad].raw, scaled: fb[ad].scaled }; any = true; }
+        }
+        return { map: merged, source: any ? "DexScreener (fallback)" : "unavailable" };
+      });
     });
+
+    var finalP = gtP.then(function (res) {
+      state.pricesInflight = null;
+      state.priceRetrying = false;
+      var any = false;
+      for (var mk in res.map) { if (Object.prototype.hasOwnProperty.call(res.map, mk)) { any = true; break; } }
+      if (!any) {
+        // total failure: retain the last good price map, do not bump ts;
+        // a short failure backoff (not the full TTL) gates the retry
+        state.pricesFailedTs = nowMs();
+        console.warn("[dex] price fetch returned nothing usable; retaining last good prices");
+        renderHeader();
+        renderPortfolio();
+        return state.prices ? state.prices.map : {};
+      }
+      // LIVE: the AMM reserve-implied MNST/USD is canonical — it beats any feed
+      if (needMnst) {
+        var live = liveMnstPriceScaled(res.map);
+        if (live != null) {
+          res.map[String(MNST_ADDR).toLowerCase()] = { raw: "amm-reserves", scaled: live };
+          if (!/AMM reserves/.test(res.source)) res.source = res.source + " + AMM reserves";
+        }
+      }
+      state.pricesFailedTs = 0;
+      state.prices = { ts: nowMs(), map: res.map, includesMnst: needMnst, source: res.source };
+      renderHeader();
+      renderPortfolio();
+      return res.map;
+    }, function (err) {
+      state.pricesInflight = null;
+      state.priceRetrying = false;
+      state.pricesFailedTs = nowMs();
+      console.warn("[dex] price fetch failed: " + errDetail(err));
+      renderHeader();
+      renderPortfolio();
+      return state.prices ? state.prices.map : {};
+    });
+  // MNST/USD implied by the AMM pool: (reserveWeth/reserveMnst) * ETH price.
+  // BigInt-only until the final scale-down; returns null when inputs are missing.
+  function liveMnstPriceScaled(priceMap) {
+    if (state.market.state !== "LIVE") return null;
+    if (!(state.market.reserveMnst > 0n) || !(state.market.reserveWeth > 0n)) return null;
+    var ethHit = priceMap && priceMap[String(WETH).toLowerCase()];
+    if (!ethHit || ethHit.scaled == null) return null;
+    var num = state.market.reserveWeth * ethHit.scaled * (10n ** BigInt(PRICE_DP));
+    var den = state.market.reserveMnst * (10n ** BigInt(PRICE_DP));
+    if (den === 0n) return null;
+    var scaled = num / den;
+    return scaled > 0n ? scaled : null;
   }
-  function fetchOhlcv(pool, tf) {
+    state.pricesInflight = finalP;
+    return finalP;
+  }
+  function fetchOhlcv(pool, tf, signal) {
     var spec = {
       "1H": { unit: "minute", aggregate: 1, limit: 60 },
       "1D": { unit: "minute", aggregate: 15, limit: 96 },
       "1W": { unit: "hour", aggregate: 4, limit: 42 }
     }[tf] || { unit: "minute", aggregate: 1, limit: 60 };
-    if (typeof fetch !== "function") return Promise.reject(new Error("price feed unreachable"));
+    if (typeof fetch !== "function") {
+      var nf = new Error("network unavailable");
+      nf.retryable = true;
+      return Promise.reject(nf);
+    }
     var url = gtUrl("/networks/eth/pools/" + pool.toLowerCase() + "/ohlcv/" + spec.unit +
       "?aggregate=" + spec.aggregate + "&limit=" + spec.limit + "&currency=usd");
-    return fetchJson(url).then(function (j) {
+    var oopts = signal ? { signal: signal, retryAfterCapMs: RETRY_AFTER_CHART_CAP_MS } : { retryAfterCapMs: RETRY_AFTER_CHART_CAP_MS };
+    return fetchJson(url, oopts).then(function (j) {
       var list = j && j.data && j.data.attributes && j.data.attributes.ohlcv_list;
-      if (!Array.isArray(list)) throw new Error("malformed OHLCV reply");
-      var out = [];
+      if (!Array.isArray(list)) {
+        var me = new Error("malformed OHLCV reply");
+        me.retryable = false;
+        throw me;
+      }
+      var rawRows = [];
       for (var i = 0; i < list.length; i++) {
         var r = list[i];
         if (!Array.isArray(r) || r.length < 5) continue;
-        var row = {
+        rawRows.push({
           t: Number(r[0]), o: Number(r[1]), h: Number(r[2]),
           l: Number(r[3]), c: Number(r[4]), v: Number(r[5] || 0)
-        };
-        if (isFinite(row.t) && isFinite(row.c)) out.push(row);
+        });
       }
-      out.sort(function (a, b) { return a.t - b.t; });
-      return out;
+      return sanitizeCandles(rawRows); // same hygiene as cache ingest: no NaN/zero OHLC
     });
   }
 
+  /* ---------- candle cache (memory + localStorage) ---------- */
+  function sanitizeCandles(list) {
+    if (!Array.isArray(list)) return [];
+    var rows = [];
+    for (var i = 0; i < list.length; i++) {
+      var r = list[i];
+      if (!r || typeof r !== "object") continue;
+      var row = {
+        t: Number(r.t), o: Number(r.o), h: Number(r.h),
+        l: Number(r.l), c: Number(r.c), v: Number(r.v || 0)
+      };
+      // every OHLC must be positive and finite — zero/NaN candles are corrupt
+      if (!(row.t > 0) || !isFinite(row.t)) continue;
+      if (!(row.o > 0) || !(row.h > 0) || !(row.l > 0) || !(row.c > 0)) continue;
+      rows.push(row);
+    }
+    rows.sort(function (a, b) { return a.t - b.t; });
+    var seen = {}, out = [];
+    for (var j = 0; j < rows.length; j++) {
+      if (seen[rows[j].t]) continue; // dedupe by timestamp
+      seen[rows[j].t] = true;
+      out.push(rows[j]);
+    }
+    return out.slice(-CANDLE_MAX_ROWS); // keep the LAST rows, not the first
+  }
+  var candleMem = {};
+  var candleStorageLoaded = false;
+  function loadCandleStorage() {
+    if (candleStorageLoaded) return;
+    candleStorageLoaded = true;
+    try {
+      if (typeof localStorage === "undefined" || !localStorage) return;
+      var raw = localStorage.getItem(CANDLE_LS_KEY);
+      if (!raw) return;
+      var obj = JSON.parse(raw);
+      if (!obj || typeof obj !== "object") return;
+      Object.keys(obj).forEach(function (k) {
+        var e = obj[k];
+        if (!e || typeof e.ts !== "number" || !Array.isArray(e.candles)) return;
+        // reject impossible futures and ancient entries: a poisoned cache must
+        // never masquerade as fresh or linger forever
+        if (e.ts > nowMs() + 60000) return;
+        if (nowMs() - e.ts > CANDLE_CACHE_MAX_AGE_MS) return;
+        var cs = sanitizeCandles(e.candles);
+        if (cs.length) candleMem[k] = { ts: e.ts, candles: cs };
+      });
+    } catch (e) { /* corrupt/unavailable storage: memory cache only */ }
+  }
+  function pruneCandleMem() {
+    var keys = Object.keys(candleMem);
+    if (keys.length <= CANDLE_MAX_ENTRIES) return;
+    keys.sort(function (a, b) { return (candleMem[b].ts || 0) - (candleMem[a].ts || 0); });
+    for (var i = CANDLE_MAX_ENTRIES; i < keys.length; i++) delete candleMem[keys[i]];
+  }
+  function persistCandleCache() {
+    try {
+      if (typeof localStorage === "undefined" || !localStorage) return;
+      var keys = Object.keys(candleMem);
+      keys.sort(function (a, b) { return (candleMem[b].ts || 0) - (candleMem[a].ts || 0); });
+      var out = {}, count = 0, chars = 0;
+      for (var i = 0; i < keys.length && count < CANDLE_MAX_ENTRIES; i++) {
+        var k = keys[i], e = candleMem[k];
+        if (!e || !Array.isArray(e.candles) || !e.candles.length) continue;
+        var rows = e.candles.length > CANDLE_MAX_ROWS
+          ? e.candles.slice(e.candles.length - CANDLE_MAX_ROWS) : e.candles;
+        var entry = { ts: e.ts, candles: rows };
+        var len = JSON.stringify(entry).length + k.length + 8;
+        if (chars + len > CANDLE_MAX_CHARS && count > 0) continue;
+        out[k] = entry;
+        count++;
+        chars += len;
+      }
+      try {
+        localStorage.setItem(CANDLE_LS_KEY, JSON.stringify(out));
+      } catch (qerr) {
+        var ks = Object.keys(out);
+        if (ks.length > 2) {
+          ks.sort(function (a, b) { return (out[a].ts || 0) - (out[b].ts || 0); });
+          var keep = {};
+          for (var j = Math.floor(ks.length / 2); j < ks.length; j++) keep[ks[j]] = out[ks[j]];
+          try { localStorage.setItem(CANDLE_LS_KEY, JSON.stringify(keep)); } catch (e2) { /* give up */ }
+        }
+      }
+    } catch (e) { /* storage is best-effort */ }
+  }
+  function candleCacheGet(key) {
+    loadCandleStorage();
+    var e = candleMem[key];
+    if (!e || !Array.isArray(e.candles)) return null;
+    return { ts: e.ts, candles: e.candles };
+  }
+  function candleCachePut(key, candles, ts) {
+    loadCandleStorage();
+    var rows = sanitizeCandles(candles);
+    if (!rows.length) return;
+    candleMem[key] = { ts: ts || nowMs(), candles: rows };
+    pruneCandleMem();
+    persistCandleCache();
+  }
+  function tfFromChartKey(key) {
+    var m = /[|]tf:([^|]+)$/.exec(String(key || ""));
+    return m ? m[1] : state.chart.timeframe;
+  }
+  function chartCacheFresh(key, ts) {
+    var ttl = CHART_TTL_MS[tfFromChartKey(key)] || 60000;
+    return (nowMs() - ts) < ttl;
+  }
+  function poolFromQuoteChartKey(key) {
+    var m = /^quote:(0x[0-9a-f]+)[|]/.exec(String(key || ""));
+    return m ? m[1].toLowerCase() : "";
+  }
+  function candleSpanHours(candles) {
+    if (!candles || candles.length < 2) return 0;
+    return (candles[candles.length - 1].t - candles[0].t) / 3600;
+  }
+  function deriveH24FromCandles(poolId, candles) {
+    if (!poolId || !candles || candles.length < 2) return;
+    // only a roughly-24h candle span is a 24h change — anything else is a lie
+    var span = candleSpanHours(candles);
+    if (span < 20 || span > 28) return;
+    // a 24h-shaped span ending days ago is a dead pool's history, not the
+    // current 24h change: reject stale last candles regardless of caller
+    // (live fetch, cache hydration, or anything else).
+    if ((nowMs() / 1000) - candles[candles.length - 1].t >= H24_LAST_CANDLE_MAX_AGE_MS / 1000) return;
+    var first = candles[0], last = candles[candles.length - 1];
+    var base = first.o > 0 ? first.o : first.c;
+    if (!(base > 0) || !isFinite(last.c)) return;
+    var pct = (last.c - base) / base * 100;
+    if (!isFinite(pct)) return;
+    state.h24ByPool[poolId] = { ts: nowMs(), h24: pct };
+  }
+  function hydrateH24FromCache() {
+    var q = currentQuoteEntry();
+    var poolId = q && q.chartPool ? String(q.chartPool).toLowerCase() : "";
+    if (!poolId || state.h24ByPool[poolId]) return;
+    var key = "quote:" + poolId + "|pair:" + state.pairIndex + "|tf:1D";
+    var e = candleCacheGet(key);
+    if (!e || !e.candles || e.candles.length < 2) return;
+    // hydrate only from fresh evidence: recent cache, recent last candle, ~24h span
+    if (nowMs() - e.ts >= H24_CACHE_MAX_AGE_MS) return;
+    var last = e.candles[e.candles.length - 1];
+    if ((nowMs() / 1000) - last.t >= H24_LAST_CANDLE_MAX_AGE_MS / 1000) return;
+    deriveH24FromCandles(poolId, e.candles);
+  }
+
   /* ---------- chart ---------- */
+  function currentChartPool() {
+    if (state.market.state === "LIVE") return String(AMM_ADDR || "").toLowerCase();
+    var q = currentQuoteEntry();
+    return q && q.chartPool ? String(q.chartPool).toLowerCase() : "";
+  }
+  function validPoolId(id) {
+    return typeof id === "string" &&
+      (/^0x[0-9a-fA-F]{40}$/.test(id) || /^0x[0-9a-fA-F]{64}$/.test(id));
+  }
   function chartKey() {
-    var q = currentQuoteToken();
-    var base = state.market.state === "LIVE" ? "live:" + AMM_ADDR.toLowerCase() : "quote:" + (q ? q.address.toLowerCase() : "");
-    return base + "|pair:" + state.pairIndex + "|tf:" + state.chart.timeframe;
+    if (state.market.state === "LIVE")
+      return "live:" + String(AMM_ADDR || "").toLowerCase() + "|tf:" + state.chart.timeframe;
+    return "quote:" + currentChartPool() + "|pair:" + state.pairIndex + "|tf:" + state.chart.timeframe;
   }
   function renderChartTitle() {
     var el = $("dex-chart-title");
@@ -636,98 +1192,353 @@
       el.textContent = d + " / USD — quote token only. MNST has no market until genesis.";
     }
   }
-  function setChartState(msg, isError) {
+  // readout/title never lies about freshness: the last candle time is always
+  // visible, and cached data always carries its age
+  function updateChartAsOf() {
+    var el = $("dex-chart-asof");
+    if (!el) return;
+    var c = state.chart.candles;
+    if (!c.length) { el.textContent = ""; return; }
+    var last = c[c.length - 1];
+    var text = "Last candle as of " + fmtChartFullTime(last.t);
+    if (state.chart.cached && state.chart.cachedTs)
+      text += " · cached " + fmtAgeText(nowMs() - state.chart.cachedTs) + " ago";
+    el.textContent = text;
+  }
+  // cross-check: pinned-pool chart close vs token_price feed — large divergence
+  // means one of them is lying, so the chart gets a care banner
+  function candleIntervalSec(candles, key) {
+    if (candles && candles.length >= 2) {
+      var d = candles[candles.length - 1].t - candles[candles.length - 2].t;
+      if (d > 0 && isFinite(d)) return d;
+    }
+    var tf = tfFromChartKey(key || "");
+    return { "1H": 3600, "1D": 900, "1W": 14400 }[tf] || 3600;
+  }
+  // warn banner ownership: staleness takes precedence over divergence —
+  // a dead pool's chart can be anything, so the stale label must win.
+  function updateChartDivergence() {
+    var el = $("dex-chart-warn");
+    if (!el) return;
+    var candles = state.chart.candles;
+    if (candles && candles.length) {
+      var lastT = candles[candles.length - 1].t;
+      var ageSec = (nowMs() / 1000) - lastT;
+      var interval = candleIntervalSec(candles, state.chart.key);
+      var staleBound = Math.max(H24_LAST_CANDLE_MAX_AGE_MS / 1000, 3 * interval);
+      if (ageSec >= staleBound) {
+        var hours = ageSec / 3600;
+        var ageText = hours < 10 ? (Math.round(hours * 10) / 10) : Math.round(hours);
+        el.hidden = false;
+        el.textContent = "Last candle " + ageText + "h ago - pool may be inactive";
+        return;
+      }
+    }
+    var show = false;
+    if (state.market.state !== "LIVE" && state.prices && !state.pricesFailedTs &&
+        state.chart.candles.length) {
+      var qt = currentQuoteToken();
+      var feed = qt ? priceForToken(qt) : null;
+      var last = state.chart.candles[state.chart.candles.length - 1];
+      var freshFeed = (nowMs() - state.prices.ts) < 300000;
+      var freshCandle = ((nowMs() / 1000) - last.t) < 7200;
+      if (feed != null && feed > 0n && freshFeed && freshCandle && isFinite(last.c) && last.c > 0) {
+        var feedF = Number(feed) / Math.pow(10, PRICE_DP);
+        var div = Math.abs(last.c - feedF) / feedF;
+        if (div > 0.2) show = true;
+      }
+    }
+    el.hidden = !show;
+    el.textContent = show ? "Chart pool price diverged from feed price — treat chart with care." : "";
+  }
+  function setChartState(msg, opts) {
     var el = $("dex-chart-state");
     if (!el) return;
-    if (!msg) { el.hidden = true; el.textContent = ""; return; }
+    if (typeof opts === "boolean") opts = { error: opts };
+    opts = opts || {};
+    if (!msg) {
+      el.hidden = true;
+      el.className = "dex-chart-state";
+      el.textContent = "";
+      return;
+    }
     el.hidden = false;
-    el.textContent = msg;
-    el.className = "dex-chart-state" + (isError ? " dex-chart-error" : "");
+    el.className = "dex-chart-state" +
+      (opts.error ? " dex-chart-error" : (opts.cached ? " dex-chart-cached" : ""));
+    if (opts.retry) {
+      el.innerHTML = esc(msg) +
+        ' <button type="button" class="win95-btn dex-chart-retry" id="dex-chart-retry">Retry</button>';
+      var b = $("dex-chart-retry");
+      if (b && b.addEventListener) b.addEventListener("click", function () { retryChart(); });
+    } else {
+      el.textContent = msg;
+    }
   }
-  function refreshQuotePoolMeta(force) {
-    var qt = currentQuoteToken();
-    if (!qt || !isAddr(qt.address) || isZero(qt.address)) return Promise.resolve(null);
-    return topPoolForToken(qt.address, force).then(function () {
-      renderHeader();
-      return null;
-    }).catch(function () { return null; });
+  function retryChart() {
+    if (!dexVisible() || state.chart.loading) return;
+    var now = nowMs();
+    if (now - state.lastChartForceTs < CHART_FORCE_MIN_MS) return; // same 15s gate as prices
+    state.lastChartForceTs = now;
+    loadChart({ force: true });
   }
-  function loadChart() {
-    var seq = ++state.chart.seq;
-    var key = chartKey();
-    state.chart.key = key;
-    state.chart.loading = true;
+  function validateLivePool(j, poolId) {
+    var data = j && j.data;
+    if (!data) {
+      var e = new Error("pool not indexed by GeckoTerminal yet");
+      e.retryable = true;
+      throw e;
+    }
+    var rel = data.relationships || {};
+    var baseId = rel.base_token && rel.base_token.data && rel.base_token.data.id;
+    if (!baseId) {
+      var e2 = new Error("GeckoTerminal did not report pool base token");
+      e2.retryable = false;
+      throw e2;
+    }
+    if (String(baseId).toLowerCase() !== ("eth_" + MNST_ADDR.toLowerCase())) {
+      var e3 = new Error("GeckoTerminal lists pool base token " + String(baseId) +
+        ", not MNST — refusing to mislabel it as MNST/USD");
+      e3.retryable = false;
+      throw e3;
+    }
+    state.poolVerify[poolId] = { ok: true, base: String(baseId), ts: nowMs() };
+    return state.poolVerify[poolId];
+  }
+  function applyChartCandles(seq, key, candles, opts) {
+    if (seq !== state.chart.seq) return false;
+    opts = opts || {};
+    state.chart.candles = candles || [];
+    state.chart.loading = false;
+    state.chart.retrying = false;
     state.chart.error = "";
+    state.chart.cached = !!opts.cached;
+    state.chart.cachedTs = opts.ts || 0;
+    state.chart.key = key;
+    if (!state.chart.candles.length) return false;
+    if (tfFromChartKey(key) === "1D") {
+      var hp = poolFromQuoteChartKey(key);
+      if (hp) deriveH24FromCandles(hp, state.chart.candles);
+    }
+    setChartState("", false);
+    updateChartAsOf();
+    updateChartDivergence();
+    setReadoutForIndex(state.chart.candles.length - 1);
+    renderHeader();
+    drawChart();
+    return true;
+  }
+  function showChartFailure(seq, key, err) {
+    if (seq !== state.chart.seq) return;
+    state.chart.loading = false;
+    state.chart.retrying = false;
+    state.chart.error = "unreachable";
+    console.warn("[dex] chart feed failed (" + key + "): " + errDetail(err));
+    var cached = candleCacheGet(key);
+    if (cached && cached.candles && cached.candles.length) {
+      state.chart.candles = cached.candles;
+      state.chart.cached = true;
+      state.chart.cachedTs = cached.ts;
+      setChartState("Cached chart · " + fmtAgeText(nowMs() - cached.ts) + " ago - feed unreachable",
+        { cached: true, retry: true });
+      setReadoutForIndex(state.chart.candles.length - 1);
+      updateChartAsOf();
+      updateChartDivergence();
+      renderHeader();
+      drawChart();
+      return;
+    }
     state.chart.candles = [];
+    state.chart.cached = false;
+    var msg = (err && err.noData)
+      ? "No OHLCV candles returned yet. No invented data."
+      : "Chart feed unreachable - no cached data.";
+    setChartState(msg, { error: true, retry: true });
+    var readout = $("dex-chart-readout");
+    if (readout) readout.textContent = "No chart data.";
+    renderHeader();
+    drawChart();
+  }
+  function onChartRetry(key, err, attempt, delay) {
+    if (state.chart.key !== key) return;
+    state.chart.retrying = true;
+    setChartState("Price feed busy - retrying...", false);
+    console.warn("[dex] chart retry " + attempt + "/2 for " + key +
+      " in " + Math.round(delay) + "ms: " + errDetail(err));
+  }
+  function loadChart(opts) {
+    opts = opts || {};
+    var key = chartKey();
+    // Identical concurrent request: share the in-flight promise without
+    // bumping seq (so the shared request's retry loop stays current).
+    var existing = state.chartInflight[key];
+    if (existing && !opts.force) {
+      state.chart.key = key;
+      state.chart.loading = true;
+      state.chart.error = "";
+      if (!state.chart.candles.length) {
+        setChartState("Loading chart...", false);
+        var existingReadout = $("dex-chart-readout");
+        if (existingReadout) existingReadout.textContent = "Loading...";
+        drawChart();
+      }
+      return existing;
+    }
+    if (state.chart.timer) { clearTimeout(state.chart.timer); state.chart.timer = null; }
+    var seq = ++state.chart.seq;
+    if (state.chartActive && (state.chartActive.key !== key || opts.force)) {
+      try { state.chartActive.cancel(); } catch (e) { /* ignore */ }
+      state.chartActive = null;
+    }
+    state.chart.key = key;
+    state.chart.error = "";
+    state.chart.retrying = false;
     state.chart.hoverIndex = null;
     state.chart.hoverY = null;
     renderChartTitle();
-    setChartState("Loading chart from GeckoTerminal…", false);
-    var readout = $("dex-chart-readout");
-    if (readout) readout.textContent = "Loading…";
-    if (typeof fetch !== "function") {
-      chartFailed(seq, "Price feed unreachable (no fetch). No invented data.");
-      return;
+
+    var cached = candleCacheGet(key);
+    if (!opts.force && cached && cached.candles.length && chartCacheFresh(key, cached.ts)) {
+      applyChartCandles(seq, key, cached.candles, { cached: true, ts: cached.ts });
+      return Promise.resolve(cached.candles);
     }
-    var p;
-    if (state.market.state === "LIVE") {
-      if (!isAddr(AMM_ADDR) || isZero(AMM_ADDR)) {
-        chartFailed(seq, "AMM not configured.");
-        return;
-      }
-      var poolId = AMM_ADDR.toLowerCase();
-      p = fetchJson(gtUrl("/networks/eth/pools/" + poolId)).then(function (j) {
-        var data = j && j.data;
-        if (!data) throw new Error("pool not indexed by GeckoTerminal yet");
-        var rel = data.relationships || {};
-        var baseId = rel.base_token && rel.base_token.data && rel.base_token.data.id;
-        if (!baseId) throw new Error("GeckoTerminal did not report pool base token");
-        if (String(baseId).toLowerCase() !== ("eth_" + MNST_ADDR.toLowerCase())) {
-          throw new Error("GeckoTerminal lists pool base token " + String(baseId) +
-            ", not MNST — refusing to mislabel it as MNST/USD");
-        }
-        return fetchOhlcv(poolId, state.chart.timeframe);
-      });
-    } else {
-      var qt = currentQuoteToken();
-      if (!qt || !isAddr(qt.address) || isZero(qt.address)) {
-        chartFailed(seq, "Quote token address not configured.");
-        return;
-      }
-      p = topPoolForToken(qt.address, false).then(function (info) {
-        renderHeader();
-        return fetchOhlcv(info.pool, state.chart.timeframe);
-      });
-    }
-    p.then(function (candles) {
-      if (seq !== state.chart.seq) return;
-      state.chart.candles = candles || [];
+
+    var isLive = state.market.state === "LIVE";
+    var pool = currentChartPool();
+    var tf = state.chart.timeframe;
+    state.chart.loading = true;
+    if (!validPoolId(pool)) {
       state.chart.loading = false;
-      if (!state.chart.candles.length) {
-        chartFailed(seq, "No OHLCV candles returned yet. No invented data.");
+      var pe = new Error("chart pool not configured");
+      pe.noData = true;
+      pe.retryable = false;
+      showChartFailure(seq, key, pe);
+      return Promise.resolve([]);
+    }
+    if (isLive && (!isAddr(AMM_ADDR) || isZero(AMM_ADDR))) {
+      state.chart.loading = false;
+      var ae = new Error("AMM not configured");
+      ae.noData = true;
+      ae.retryable = false;
+      showChartFailure(seq, key, ae);
+      return Promise.resolve([]);
+    }
+    if (cached && cached.candles.length) {
+      state.chart.candles = cached.candles;
+      state.chart.cached = true;
+      state.chart.cachedTs = cached.ts;
+      if (!chartCacheFresh(key, cached.ts)) {
+        // older than TTL: never show it unlabeled while the refresh is in flight
+        setChartState("Cached chart · " + fmtAgeText(nowMs() - cached.ts) + " ago - updating…", { cached: true });
+      } else {
+        setChartState("", false);
+      }
+      setReadoutForIndex(state.chart.candles.length - 1);
+      updateChartAsOf();
+    } else {
+      state.chart.candles = [];
+      setChartState("Loading chart...", false);
+      var readout = $("dex-chart-readout");
+      if (readout) readout.textContent = "Loading...";
+      updateChartAsOf();
+    }
+    updateChartDivergence();
+    drawChart();
+
+    var ctrl = (typeof AbortController !== "undefined") ? new AbortController() : null;
+    var signal = ctrl ? ctrl.signal : undefined;
+    var task;
+    if (isLive) {
+      task = function () {
+        var verified = state.poolVerify[pool] && state.poolVerify[pool].ok;
+        var vp = verified ? Promise.resolve(state.poolVerify[pool]) :
+          fetchJson(gtUrl("/networks/eth/pools/" + pool),
+              signal ? { signal: signal, retryAfterCapMs: RETRY_AFTER_CHART_CAP_MS } : { retryAfterCapMs: RETRY_AFTER_CHART_CAP_MS })
+            .then(function (j) { return validateLivePool(j, pool); });
+        return vp.then(function () { return fetchOhlcv(pool, tf, signal); });
+      };
+    } else {
+      task = function () { return fetchOhlcv(pool, tf, signal); };
+    }
+    var req = withRetry(task, {
+      retries: 2,
+      isCurrent: function () { return seq === state.chart.seq; },
+      onRetry: function (attempt, err, delay) { onChartRetry(key, err, attempt, delay); }
+    });
+    var cancelReq = function () {
+      if (req && typeof req.cancel === "function") req.cancel();
+      if (ctrl) { try { ctrl.abort(); } catch (e) { /* ignore */ } }
+      if (state.chartInflight[key] === req) delete state.chartInflight[key];
+    };
+    state.chartActive = { key: key, cancel: cancelReq };
+    state.chartInflight[key] = req;
+    function cleanup() {
+      if (state.chartInflight[key] === req) delete state.chartInflight[key];
+      if (state.chartActive && state.chartActive.cancel === cancelReq) state.chartActive = null;
+    }
+    req.then(function (candles) {
+      cleanup();
+      if (seq !== state.chart.seq) return;
+      if (!candles || !candles.length) {
+        var ne = new Error("no OHLCV candles returned");
+        ne.noData = true;
+        showChartFailure(seq, key, ne);
         return;
       }
-      setChartState("", false);
-      setReadoutForIndex(state.chart.candles.length - 1);
-      drawChart();
-    }).catch(function (err) {
+      candleCachePut(key, candles, nowMs());
+      applyChartCandles(seq, key, candles, { cached: false });
+    }, function (err) {
+      cleanup();
       if (seq !== state.chart.seq) return;
-      chartFailed(seq, "Price feed unreachable or no data (GeckoTerminal): " +
-        ((err && err.message) || "unknown error") + ". No invented price or chart.");
+      if (err && err.superseded) return;
+      showChartFailure(seq, key, err);
     });
+    return req;
   }
-  function chartFailed(seq, msg) {
-    if (seq !== state.chart.seq) return;
-    state.chart.loading = false;
-    state.chart.error = msg;
-    state.chart.candles = [];
-    setChartState(msg, true);
-    var readout = $("dex-chart-readout");
-    if (readout) readout.textContent = "No chart data.";
+  function invalidateChart() {
+    state.chart.seq++;
+    if (state.chart.timer) { clearTimeout(state.chart.timer); state.chart.timer = null; }
+    if (state.chartActive) {
+      try { state.chartActive.cancel(); } catch (e) { /* ignore */ }
+      state.chartActive = null;
+    }
+  }
+  function scheduleChartLoad(delay) {
+    invalidateChart();
+    state.chart.loading = true;
+    state.chart.error = "";
+    state.chart.retrying = false;
+    renderChartTitle();
+    var key = chartKey();
+    var cached = candleCacheGet(key);
+    if (cached && cached.candles.length) {
+      state.chart.candles = cached.candles;
+      state.chart.cached = true;
+      state.chart.cachedTs = cached.ts;
+      if (!chartCacheFresh(key, cached.ts)) {
+        setChartState("Cached chart · " + fmtAgeText(nowMs() - cached.ts) + " ago - updating…", { cached: true });
+      } else {
+        setChartState("", false);
+      }
+      setReadoutForIndex(state.chart.candles.length - 1);
+      updateChartAsOf();
+    } else {
+      state.chart.candles = [];
+      setChartState("Loading chart...", false);
+      var readout = $("dex-chart-readout");
+      if (readout) readout.textContent = "Loading...";
+      updateChartAsOf();
+    }
+    updateChartDivergence();
     drawChart();
+    state.chart.timer = setTimeout(function () {
+      state.chart.timer = null;
+      if (!dexVisible()) { state.chart.loading = false; return; }
+      loadChart();
+    }, delay == null ? 250 : delay);
   }
   function ensureChartLoaded() {
     if (!dexVisible()) return;
+    if (state.chart.timer) return;
     if (state.chart.key !== chartKey() || (!state.chart.loading && !state.chart.candles.length && !state.chart.error)) {
       loadChart();
     } else {
@@ -932,6 +1743,12 @@
     return "Trading opens after genesis + AMM seed.";
   }
   function refreshMarket(force) {
+    // re-read on every refresh: the documented live flip is config-only
+    // (launched:true + contracts.MNST/AMM) and must not require a code reload
+    CFG = window.MODELNET_CONFIG;
+    MNST_ADDR = (CFG.contracts && CFG.contracts.MNST) || "";
+    AMM_ADDR = (CFG.contracts && CFG.contracts.AMM) || "";
+    MNST_TOKEN.address = MNST_ADDR;
     var base = { reserves: null, token0: null, reserveMnst: 0n, reserveWeth: 0n, loaded: true };
     if (!CFG.launched || !genesisOpen() || isZero(MNST_ADDR) || isZero(AMM_ADDR) || !routerReady()) {
       state.market = Object.assign(base, { state: "PRE_GENESIS", reason: preGenesisReason() });
@@ -1545,7 +2362,7 @@
     var totalEl = $("dex-portfolio-total");
     if (!box) return;
     if (!state.wallet.account) {
-      if (note) note.textContent = "Read-only browsing works without a wallet.";
+      if (note) note.textContent = "Read-only browsing works without a wallet. " + priceSourceText() + ".";
       box.innerHTML = '<div class="dex-empty">No wallet connected. Connect a wallet to see MNST and quote balances.</div>' +
         '<button type="button" class="win95-btn dex-connect-btn" id="dex-portfolio-connect">Connect wallet</button>';
       if (totalEl) totalEl.textContent = "";
@@ -1556,10 +2373,11 @@
       if (isWrongChain()) {
         var cid = state.wallet.chainId;
         note.textContent = "Wallet chain " + (cid == null ? "unknown" : "(" + cid + ")") +
-          " is not " + CFG.chainName + " (chain " + CFG.chainId + "). Balances below are read from Ethereum Mainnet via RPC; swaps are blocked.";
+          " is not " + CFG.chainName + " (chain " + CFG.chainId + "). Balances below are read from Ethereum Mainnet via RPC; swaps are blocked. " +
+          priceSourceText() + ".";
         note.className = "dex-portfolio-note dex-warn";
       } else {
-        note.textContent = "Balances read from Ethereum Mainnet via RPC.";
+        note.textContent = "Balances read from Ethereum Mainnet via RPC. " + priceSourceText() + ".";
         note.className = "dex-portfolio-note";
       }
     }
@@ -1569,7 +2387,7 @@
       if (totalEl) totalEl.textContent = "";
       return;
     }
-    var rows = [], totalScaled = 0n, anyPriced = false;
+    var rows = [], totalScaled = 0n, anyPriced = false, anyHeldUnpriced = false;
     var toks = portfolioTokens();
     for (var i = 0; i < toks.length; i++) {
       var t = toks[i];
@@ -1589,7 +2407,7 @@
           totalScaled += valScaled;
           anyPriced = true;
           valTxt = fmtUsdScaled(valScaled);
-        }
+        } else if (balBig > 0n) anyHeldUnpriced = true;
       }
       rows.push({ t: t, key: key, idx: t.isMnst ? "mnst" : String(i - 1), balTxt: balTxt, valTxt: valTxt, valScaled: valScaled });
     }
@@ -1616,6 +2434,7 @@
         totalEl.textContent = "Total USD: " + fmtUsdScaled(totalScaled);
         if (state.market.state !== "LIVE")
           totalEl.textContent += " (excludes MNST — not deployed yet)";
+        if (anyHeldUnpriced) totalEl.textContent += " (partial — some assets unpriced)";
       } else {
         totalEl.textContent = "Total USD: —";
       }
@@ -1748,8 +2567,10 @@
     renderPortfolio();
     renderActivity();
     fetchPrices(false).then(function () { renderHeader(); renderPortfolio(); }).catch(function () {});
-    if (state.market.state === "LIVE") refreshQuotePoolMeta(false);
-    if (dexVisible() && state.market && state.market.loaded) ensureChartLoaded();
+    if (dexVisible() && state.market && state.market.loaded) {
+      if (changed) scheduleChartLoad(250);
+      else ensureChartLoaded();
+    }
   }
   function flipDirection() {
     state.inIsMnst = !state.inIsMnst;
@@ -1783,18 +2604,38 @@
     state.amountInStr = s;
     onAmountInput();
   }
+  function setRefreshBusy(busy) {
+    state.refreshBusy = !!busy;
+    var rf = $("dex-refresh-btn");
+    if (!rf) return;
+    rf.disabled = !!busy;
+    rf.classList.toggle("dex-refresh-busy", !!busy);
+    rf.textContent = busy ? "Refreshing…" : "Refresh";
+  }
   function manualRefresh() {
-    fetchPrices(true).then(function () { renderHeader(); renderPortfolio(); renderSwapUI(); }).catch(function () {
-      renderHeader(); renderPortfolio();
-    });
-    refreshQuotePoolMeta(true);
-    refreshMarket().then(function () {
-      if (state.wallet.account) refreshPortfolio();
+    if (state.refreshBusy) return;
+    setRefreshBusy(true);
+    var priceP = fetchPrices(true).catch(function () { return null; });
+    var marketP = refreshMarket();
+    Promise.all([priceP, marketP]).then(function () {
+      if (state.wallet.account) return refreshPortfolio();
+    }).catch(function () {}).then(function () {
       if (state.market.state === "LIVE") {
         loadActivity();
         if (state.amountInStr) onAmountInput();
       }
-      ensureChartLoaded();
+      if (dexVisible()) {
+        var canForce = (nowMs() - state.lastChartForceTs) >= CHART_FORCE_MIN_MS;
+        if (state.chart.error && canForce) {
+          state.lastChartForceTs = nowMs();
+          loadChart({ force: true });
+        } else if (state.chart.key !== chartKey()) loadChart();
+        else ensureChartLoaded();
+      }
+      setRefreshBusy(false);
+      renderHeader();
+      renderSwapUI();
+      renderPortfolio();
     });
   }
   function dexVisible() {
@@ -1838,15 +2679,25 @@
     refreshMarket().then(function () {
       if (state.wallet.account) refreshPortfolio();
       if (state.market.state === "LIVE") {
-        refreshQuotePoolMeta(false);
         loadActivity();
         if (state.amountInStr) onAmountInput();
       }
       ensureChartLoaded();
     });
   }
+  function ensurePriceSourceEl() {
+    if ($("dex-price-source")) return;
+    var priceEl = $("dex-quote-price");
+    if (!priceEl || !priceEl.parentNode) return;
+    var s = document.createElement("span");
+    s.setAttribute("id", "dex-price-source");
+    s.setAttribute("class", "dex-price-source");
+    s.textContent = "";
+    priceEl.parentNode.appendChild(s);
+  }
   function wireUI() {
     fill.innerHTML = skeletonHtml();
+    ensurePriceSourceEl();
     Array.prototype.forEach.call(document.querySelectorAll(".dex-pair-btn"), function (btn, i) {
       btn.addEventListener("click", function () { selectPair(i); });
     });
@@ -1866,10 +2717,14 @@
     if (swapBtn) swapBtn.addEventListener("click", onSwapClick);
     Array.prototype.forEach.call(document.querySelectorAll(".dex-tf-btn"), function (btn) {
       btn.addEventListener("click", function () {
-        state.chart.timeframe = btn.getAttribute("data-tf") || "1H";
+        var tf = btn.getAttribute("data-tf") || "1H";
+        var sameTf = tf === state.chart.timeframe;
+        state.chart.timeframe = tf;
         state.chart.key = "";
         renderSwapStatic();
-        if (dexVisible()) loadChart();
+        if (!dexVisible()) return;
+        if (sameTf && state.chart.loading) { state.chart.key = chartKey(); ensureChartLoaded(); return; }
+        scheduleChartLoad(250); // debounced like pair switches
       });
     });
     var rf = $("dex-refresh-btn");

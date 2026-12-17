@@ -598,6 +598,7 @@ a { color: var(--purple); }
 .dex-header-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .dex-pair-title { font-size: 18px; font-weight: bold; font-family: ui-monospace, Consolas, "Courier New", monospace; }
 .dex-quote-price, .dex-quote-change { font-size: 14px; font-weight: bold; }
+.dex-price-source { font-size: 13px; color: #333; }
 .dex-pill {
   padding: 2px 8px; border: 2px solid #000; font-size: 14px; font-weight: bold;
   white-space: nowrap; line-height: 1.25;
@@ -719,16 +720,29 @@ a { color: var(--purple); }
 .dex-canvas { display: block; width: 100%; height: 230px; background: #fff; touch-action: pan-y; }
 .dex-chart-state {
   position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  flex-wrap: wrap; gap: 8px;
   text-align: center; padding: 14px; background: #fff;
   color: #000; font-size: 14px; line-height: 1.4; overflow-wrap: anywhere;
 }
 .dex-chart-error { color: #800000; font-weight: bold; }
+.dex-chart-state.dex-chart-cached {
+  inset: auto 0 0 0; background: #fffbe0; border-top: 2px solid #b8860b;
+  padding: 6px 10px; text-align: left;
+}
+.dex-chart-retry { min-height: 40px; padding: 4px 10px; font-size: 14px; font-weight: bold; }
 .dex-chart-readout {
   margin-top: 4px; padding: 4px 6px; min-height: 24px; font-size: 14px; color: #000;
   background: #fff; overflow-wrap: anywhere;
   border-top: 2px solid var(--gray-dark); border-left: 2px solid var(--gray-dark);
   border-right: 2px solid var(--white); border-bottom: 2px solid var(--white);
 }
+.dex-chart-asof { margin-top: 2px; font-size: 12px; color: #444; }
+.dex-chart-asof:empty { display: none; }
+.dex-chart-warn {
+  margin-top: 2px; padding: 3px 6px; font-size: 13px; color: #800000; font-weight: bold;
+  background: #fffbe0; border: 2px solid #b8860b;
+}
+.dex-chart-warn[hidden] { display: none; }
 
 .dex-activity {
   font-size: 14px; line-height: 1.4; color: #000; background: #fff; padding: 6px;
@@ -742,6 +756,7 @@ a { color: var(--purple); }
 .dex-act-meta a { font-weight: bold; }
 
 .dex-refresh-btn { min-height: 40px; padding: 4px 10px; font-size: 14px; font-weight: bold; }
+.dex-refresh-btn.dex-refresh-busy { opacity: 0.75; cursor: wait; }
 .dex-portfolio-note { font-size: 14px; margin-bottom: 4px; line-height: 1.35; overflow-wrap: anywhere; }
 .dex-warn { color: #800000; font-weight: bold; }
 .dex-empty {

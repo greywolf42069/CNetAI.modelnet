@@ -16,8 +16,8 @@ window.MODELNET_CONFIG = {
   // config — an older shell may still browse, but txs refuse with
   // "terminal outdated — restart". Bump minAppVersion whenever a config
   // change needs newer shell behavior (selectors, confirm copy, guards).
-  configVersion: 4, // bumped 2026-12-17: DEX section (canonical router + six allowlisted quotes)
-  minAppVersion: 5, // unchanged for config v4: DEX is additive; older shells simply lack #win-dex
+  configVersion: 6, // bumped 2026-12-17: dex.quoteCanonical — canonical quote-token addresses for the address-only DexScreener pair allowlist
+  minAppVersion: 5, // unchanged for config v5: chartPool is additive; older shells ignore it
   // Approval doctrine (F3) — precise form, shown in the wallet note.
   // Buy/sponsor: no approval, ever. Staking: exactly one approval, exact
   // amount, to the staking contract in CANONICAL.md. DEX: exact-amount
@@ -95,13 +95,32 @@ window.MODELNET_CONFIG = {
   dex: {
     router: "0x7a250d5630B4cF539739dF2C5dAcb4c659F2488D", // Uniswap V2 Router02 (canonical)
     weth:   "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", // WETH9 (canonical); native ETH in/out
+    // Canonical quote-token contract addresses. The DexScreener fallback
+    // accepts a price pair ONLY when its quote token is one of these exact
+    // addresses — never by symbol, since a scam token can name itself WETH.
+    // DAI is canonical here (not a swap quote) so DAI-quoted pools count.
+    quoteCanonical: {
+      WETH: "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
+      USDC: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+      USDT: "0xdAC17F958D2ee523a2206206994597C13D831ec7",
+      DAI:  "0x6B175474E89094C44Da98b954EedeAC495271d0F"
+    },
+    // chartPool: pinned GeckoTerminal pool per quote token (base token is
+    // the quote). Charts fetch OHLCV directly from this pool — no per-load
+    // pool lookup. Verified live 2026-12-17 (top-liquidity base-token pool).
     quotes: [
-      { symbol: "USDC",    display: "USDC",    name: "USD Coin",                  address: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", decimals: 6 },
-      { symbol: "USDT",    display: "USDT",    name: "Tether USD",                address: "0xdAC17F958D2ee523a2206206994597C13D831ec7", decimals: 6 },
-      { symbol: "WETH",    display: "ETH",     name: "Wrapped Ether",             address: "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", decimals: 18, native: true },
-      { symbol: "SPX",     display: "SPX6900", name: "SPX6900",                   address: "0xe0f63a424a4439cbe457d80e4f4b51ad25b2c56c", decimals: 8 },
-      { symbol: "Mog",     display: "MOG",     name: "Mog Coin",                  address: "0xaaee1a9723aadb7afa2810263653a34ba2c21c7a", decimals: 18 },
-      { symbol: "BITCOIN", display: "BITCOIN", name: "HarryPotterObamaSonic10Inu", address: "0x72e4f9f808c49a2a61de9c5896298920dc4eeea9", decimals: 8 }
+      { symbol: "USDC",    display: "USDC",    name: "USD Coin",                  address: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", decimals: 6,
+        chartPool: "0x8ad599c3a0ff1de082011efddc58f1908eb6e6d8" }, // USDC / WETH 0.3% (Uniswap v3)
+      { symbol: "USDT",    display: "USDT",    name: "Tether USD",                address: "0xdAC17F958D2ee523a2206206994597C13D831ec7", decimals: 6,
+        chartPool: "0x3b1b1f2e775a6db1664f8e7d59ad568605ea2406312c11aef03146c0cf89d5b9" }, // USDT / USDS (Uniswap v4, 64-hex pool id)
+      { symbol: "WETH",    display: "ETH",     name: "Wrapped Ether",             address: "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", decimals: 18, native: true,
+        chartPool: "0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640" }, // WETH / USDC 0.05% (Uniswap v3)
+      { symbol: "SPX",     display: "SPX6900", name: "SPX6900",                   address: "0xe0f63a424a4439cbe457d80e4f4b51ad25b2c56c", decimals: 8,
+        chartPool: "0x52c77b0cb827afbad022e6d6caf2c44452edbc39" }, // SPX / WETH (Uniswap v3)
+      { symbol: "Mog",     display: "MOG",     name: "Mog Coin",                  address: "0xaaee1a9723aadb7afa2810263653a34ba2c21c7a", decimals: 18,
+        chartPool: "0xc2eab7d33d3cb97692ecb231a5d0e4a649cb539d" }, // Mog / WETH (Uniswap v3)
+      { symbol: "BITCOIN", display: "BITCOIN", name: "HarryPotterObamaSonic10Inu", address: "0x72e4f9f808c49a2a61de9c5896298920dc4eeea9", decimals: 8,
+        chartPool: "0x25392d7129040710f152174af5019004a6f9b18d" } // BITCOIN / WETH 0.3% (Uniswap v3)
     ]
   },
 
