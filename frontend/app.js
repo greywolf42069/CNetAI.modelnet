@@ -461,7 +461,7 @@
         DOCTRINE + " Terminal v" + APP_VERSION + " · config v" + (CFG.configVersion || "?") + ".";
       wn.dataset.fullNote = fullNote;
       // mobile: reserved one-line strip, tap opens the full doctrine verbatim
-      wn.textContent = (window.matchMedia && window.matchMedia("(max-width: 700px)").matches)
+      wn.textContent = (window.matchMedia && window.matchMedia("(max-width: 700px), (max-height: 500px) and (orientation: landscape)").matches)
         ? (live ? "⚠ LIVE — NO UNLIMITED APPROVALS. Tap: doctrine"
                 : "⚠ PRE-LAUNCH MOCK — NO APPROVALS. Tap: doctrine")
         : fullNote;

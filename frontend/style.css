@@ -1018,3 +1018,12 @@ a { color: var(--purple); }
   #wallet-chip .win95-btn { padding: 0 8px; }
   .countdown-label { font-size: 10px; letter-spacing: 0; }
 }
+@media (max-width: 700px) {
+  .dex-chart-panel, .dex-swap-panel, .dex-portfolio-panel, .dex-activity-panel { width: 100%; }
+}
+@media (max-height: 500px) and (orientation: landscape) {
+  .dex-swap-btn {
+    position: fixed; left: 18px; right: 18px; width: auto;
+    bottom: calc(var(--taskbar-h, 48px) + var(--note-h, 30px) + 40px); z-index: 50;
+  }
+}
