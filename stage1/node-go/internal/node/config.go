@@ -77,26 +77,116 @@ func DefaultNATConfig() NATConfig {
 // peers explicitly until Lane 3 step 6 (two independent seed
 // operators) exists.
 type Config struct {
-	ListenAddrs    []string // multiaddrs; default TCP+QUIC on all interfaces
+	// ListenAddrs: multiaddrs. Empty means the loopback default
+	// (DefaultListenAddrs) — a node must opt in explicitly to
+	// all-interfaces listening (LOW: default was 0.0.0.0/::).
+	ListenAddrs    []string
 	BootstrapPeers []string // multiaddrs with /p2p/<peerId>
-	EnableMDNS     bool     // LAN discovery
-	DHTServerMode  bool     // force kad server; default auto (AutoNAT-driven)
-	NAT            NATConfig
-	UserAgent      string
+	// EnableMDNS: LAN discovery + auto-connect to found peers.
+	// Default OFF (opt-in): mDNS auto-connects to any LAN peer that
+	// answers, which is a LAN-trust decision, not a default (LOW).
+	EnableMDNS    bool
+	DHTServerMode bool // force kad server; default auto (AutoNAT-driven)
+	// DisableDHT runs without kad-dht at all: provider discovery is
+	// then the gossip /have index + direct solicitation only
+	// (TRANSPORT.md §6 fallback). Operator/test opt-out; default
+	// DHT on, with the fallback merged into every lookup either way.
+	DisableDHT bool
+	// DiscoveryDHTTimeout bounds the DHT leg of a merged provider
+	// lookup (discovery.go): DHT empty/timeout/unverifiable falls
+	// back to the gossip index, so censorship cannot hang discovery
+	// past this bound. Zero = default 10s; negative = no bound
+	// beyond the caller's ctx.
+	DiscoveryDHTTimeout time.Duration
+	// SolicitationFanout bounds direct /modelnet/have/1.0.0 queries
+	// when DHT+gossip both come up empty (last-resort discovery,
+	// diversity-chosen known peers). Zero = default 8; values above
+	// 32 clamp to 32; negative disables active solicitation
+	// (passive-only: subscribing reveals less interest than asking).
+	SolicitationFanout int
+	NAT                NATConfig
+	UserAgent          string
+
+	// Stream deadlines (M7): every application stream read/write is
+	// deadline-bound and ctx-cancellable. Zero = defaults below.
+	StreamReadTimeout  time.Duration // default 15s to read one request frame
+	StreamWriteTimeout time.Duration // default 30s to write one response frame
+	RequestTimeout     time.Duration // default 60s client round-trip / handler ctx
+	// MaxConnections is the connection-manager high-water mark
+	// (trim above it). Zero = 192. ResourceManager hard limits are
+	// always configured in New regardless (M7).
+	MaxConnections int
 }
+
+// DefaultListenAddrs is loopback-only TCP+QUIC. Public nodes pass
+// explicit all-interfaces addrs (binary: -public-listen or -listen).
+var DefaultListenAddrs = []string{
+	"/ip4/127.0.0.1/tcp/4001",
+	"/ip4/127.0.0.1/udp/4001/quic-v1",
+	"/ip6/::1/tcp/4001",
+	"/ip6/::1/udp/4001/quic-v1",
+}
+
+// PublicListenAddrs is the explicit opt-in all-interfaces set.
+var PublicListenAddrs = []string{
+	"/ip4/0.0.0.0/tcp/4001",
+	"/ip4/0.0.0.0/udp/4001/quic-v1",
+	"/ip6/::/tcp/4001",
+	"/ip6/::/udp/4001/quic-v1",
+}
+
+const (
+	DefaultStreamReadTimeout  = 15 * time.Second
+	DefaultStreamWriteTimeout = 30 * time.Second
+	DefaultRequestTimeout     = 60 * time.Second
+	DefaultMaxConnections     = 192
+
+	DefaultDiscoveryDHTTimeout = 10 * time.Second
+	DefaultSolicitationFanout  = 8
+	MaxSolicitationFanout      = 32
+)
 
 func DefaultConfig() Config {
 	return Config{
-		ListenAddrs: []string{
-			"/ip4/0.0.0.0/tcp/4001",
-			"/ip4/0.0.0.0/udp/4001/quic-v1",
-			"/ip6/::/tcp/4001",
-			"/ip6/::/udp/4001/quic-v1",
-		},
-		EnableMDNS: true,
-		NAT:        DefaultNATConfig(),
-		UserAgent:  "modelnet-node-go/0.1.0-skeleton",
+		ListenAddrs: append([]string(nil), DefaultListenAddrs...),
+		EnableMDNS:  false,
+		NAT:         DefaultNATConfig(),
+		UserAgent:   "modelnet-node-go/0.1.0-skeleton",
 	}
+}
+
+// withDefaults fills zero fields with safe defaults. Called by New so
+// even a zero Config{} gets loopback listen, deadlines, and limits —
+// never all-interfaces/unbounded by omission.
+func (c Config) withDefaults() Config {
+	if len(c.ListenAddrs) == 0 {
+		c.ListenAddrs = append([]string(nil), DefaultListenAddrs...)
+	}
+	if c.StreamReadTimeout <= 0 {
+		c.StreamReadTimeout = DefaultStreamReadTimeout
+	}
+	if c.StreamWriteTimeout <= 0 {
+		c.StreamWriteTimeout = DefaultStreamWriteTimeout
+	}
+	if c.RequestTimeout <= 0 {
+		c.RequestTimeout = DefaultRequestTimeout
+	}
+	if c.MaxConnections <= 0 {
+		c.MaxConnections = DefaultMaxConnections
+	}
+	if c.UserAgent == "" {
+		c.UserAgent = "modelnet-node-go/0.1.0-skeleton"
+	}
+	if c.DiscoveryDHTTimeout == 0 {
+		c.DiscoveryDHTTimeout = DefaultDiscoveryDHTTimeout
+	}
+	if c.SolicitationFanout == 0 {
+		c.SolicitationFanout = DefaultSolicitationFanout
+	}
+	if c.SolicitationFanout > MaxSolicitationFanout {
+		c.SolicitationFanout = MaxSolicitationFanout
+	}
+	return c
 }
 
 // Kademlia parameters, stock PROPOSED (TRANSPORT.md §4.2).

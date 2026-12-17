@@ -1,6 +1,7 @@
 """unittest suite for DiskSliceStore persistence."""
 
 import os
+import stat
 import sys
 import tempfile
 import unittest
@@ -9,15 +10,19 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__)))))
 
-from protocol import merkle
+from protocol import cbor_det, merkle
 from protocol.manifest import (build_manifest, encode_manifest,
-                               decode_and_validate, artifact_id)
+                               decode_and_validate, artifact_id,
+                               ManifestError)
 from protocol.slices import sample_indices, verify_challenge_response
-from protocol.diskstore import DiskSliceStore, validate_artifact_id
+from protocol.diskstore import (DiskSliceStore, DiskQuotaExceeded,
+                               atomic_write, validate_artifact_id)
 
 
 def small_leaves(n):
-    return [bytes([i]) * 32 for i in range(n)]
+    # Full-size leaves: manifest size is n * LEAF_SIZE, and leaf length
+    # must match the manifest position exactly (M6).
+    return [bytes([i]) * merkle.LEAF_SIZE for i in range(n)]
 
 
 def mkartifact(nleaves=12):
@@ -160,7 +165,7 @@ class TestRestartSurvival(DiskStoreBase):
         d1.add_manifest(self.mbytes)
         populate(d1, self.aid, self.hashes, self.leaves, range(0, 4))
         del d1
-        evil = bytes([0xAA]) * 32
+        evil = bytes([0xAA]) * merkle.LEAF_SIZE
         evil_hash = merkle.leaf_hash(evil)
         lf = Path(self.dir) / self.aid / "files" / "0" / "leaves" / "1.leaf"
         lf.write_bytes(evil)
@@ -214,7 +219,7 @@ class TestRestartSurvival(DiskStoreBase):
         st = d1.store(self.aid)
         # forged leaf rejected and not persisted
         proof = merkle.generate_proof(self.hashes, 4)
-        self.assertFalse(st.store_leaf(0, 4, b"\x00" * 32, proof))
+        self.assertFalse(st.store_leaf(0, 4, b"\x00" * merkle.LEAF_SIZE, proof))
         lf = Path(self.dir) / self.aid / "files" / "0" / "leaves" / "4.leaf"
         self.assertFalse(lf.exists())
         # oversize leaf refused
@@ -226,6 +231,31 @@ class TestRestartSurvival(DiskStoreBase):
         self.assertFalse(st.store_leaf_hashes(0, bad))
         # correct list accepted
         self.assertTrue(st.store_leaf_hashes(0, self.hashes))
+
+    def test_add_manifest_hostile_input_raises_manifest_error(self):
+        # Malformed entries (missing path, non-map entry, string size)
+        # must surface as ManifestError from add_manifest, never a raw
+        # KeyError/TypeError, and nothing may be persisted.
+        d1 = DiskSliceStore(self.dir)
+        wire = {"size": 0, "leafSize": merkle.LEAF_SIZE,
+                "leafCount": 0, "merkleRoot": merkle.EMPTY_ROOT}
+        hostile = [
+            cbor_det.encode({"version": 1, "createdAt": 0,
+                             "files": [wire]}),               # no path
+            cbor_det.encode({"version": 1, "createdAt": 0,
+                             "files": ["nope"]}),             # non-map
+            cbor_det.encode({"version": 1, "createdAt": 0,
+                             "files": [dict(wire, path="f",
+                                            size="0")]}),     # str size
+            cbor_det.encode({"version": 1, "createdAt": 0,
+                             "files": [dict(wire, path="a:b")]}),
+            None, "not bytes", 123,
+        ]
+        for blob in hostile:
+            with self.assertRaises(ManifestError,
+                                   msg=type(blob).__name__):
+                d1.add_manifest(blob)
+        self.assertEqual(d1.artifact_ids(), [])
 
     def test_artifact_id_validation(self):
         d1 = DiskSliceStore(self.dir)
@@ -253,11 +283,15 @@ class TestProofPersistence(DiskStoreBase):
         self.assertEqual(d2.load_report["leaves_loaded"], 6)
         self.assertEqual(d2.load_report["leaves_quarantined"], 0)
         self.assertEqual(st.leaves[0][4], self.leaves[4])
-        # documented limitation: possession challenges need the FULL hash
-        # list to generate proofs; without store_leaf_hashes it is
-        # incomplete, so answering fails even though the leaves are held
-        with self.assertRaises((KeyError, ValueError)):
-            st.answer_challenge(0, b"seed", 3, [(3, 9)])
+        # M6: persisted proofs are read back into the serving path — a
+        # partial holder that restarts answers possession challenges for
+        # provably held leaves with no complete hash list.
+        root = merkle.root_from_leaf_hashes(self.hashes)
+        self.assertEqual(st.make_proof(0, 5),
+                         merkle.generate_proof(self.hashes, 5))
+        resp = st.answer_challenge(0, b"seed", 3, [(3, 9)])
+        self.assertTrue(verify_challenge_response(
+            root, 12, b"seed", 3, [(3, 9)], resp))
 
     def test_proof_files_written_at_store_time(self):
         d1 = DiskSliceStore(self.dir)
@@ -280,7 +314,7 @@ class TestProofPersistence(DiskStoreBase):
         d1.add_manifest(self.mbytes)
         self.populate_no_hashes(d1, range(3, 9))
         del d1
-        evil = bytes([0xAA]) * 32
+        evil = bytes([0xAA]) * merkle.LEAF_SIZE
         evil_hash = merkle.leaf_hash(evil)
         lf = Path(self.dir) / self.aid / "files" / "0" / "leaves" / "4.leaf"
         lf.write_bytes(evil)
@@ -330,6 +364,315 @@ class TestProofPersistence(DiskStoreBase):
         self.assertTrue(st.has_leaf(0, 1))
         self.assertEqual(st.held_ranges(0), [(0, 3)])
         self.assertEqual(d2.load_report["leaves_quarantined"], 0)
+
+
+class TestM6MetaRecovery(DiskStoreBase):
+    def test_corrupt_missing_mismatched_meta_recovers_from_manifest(self):
+        for mode in ("corrupt", "missing", "mismatch", "symlink"):
+            with self.subTest(mode=mode), \
+                    tempfile.TemporaryDirectory() as d:
+                d1 = DiskSliceStore(d)
+                d1.add_manifest(self.mbytes)
+                self.populate_no_hashes(d1, range(3, 9))
+                del d1
+                meta = Path(d) / self.aid / "files" / "0" / "meta.json"
+                victim = Path(d) / "victim.txt"
+                victim.write_bytes(b"victim")
+                if mode == "corrupt":
+                    meta.write_bytes(b"{not json")
+                elif mode == "missing":
+                    meta.unlink()
+                elif mode == "mismatch":
+                    meta.write_bytes(
+                        b'{"leafCount": 99, "merkleRoot": "00"}')
+                else:
+                    meta.unlink()
+                    meta.symlink_to(victim)
+                d2 = DiskSliceStore(d)
+                st = d2.store(self.aid)
+                # Verified leaves are NOT dropped over redundant meta.
+                self.assertEqual(st.held_ranges(0), [(3, 9)], mode)
+                self.assertEqual(d2.load_report["leaves_loaded"], 6, mode)
+                self.assertEqual(d2.load_report["files_dropped"], 0, mode)
+                self.assertGreaterEqual(
+                    d2.load_report["meta_recovered"], 1, mode)
+                # Meta rewritten from the manifest; symlink target intact.
+                self.assertFalse(meta.is_symlink(), mode)
+                self.assertIn(b'"leafCount": 12', meta.read_bytes(), mode)
+                self.assertEqual(victim.read_bytes(), b"victim", mode)
+                # Serving path intact after recovery.
+                root = merkle.root_from_leaf_hashes(self.hashes)
+                resp = st.answer_challenge(0, b"s", 2, [(3, 9)])
+                self.assertTrue(verify_challenge_response(
+                    root, 12, b"s", 2, [(3, 9)], resp), mode)
+
+
+class TestM6RepeatQuarantine(DiskStoreBase):
+    def test_repeat_leaf_quarantine_preserves_both_evidence(self):
+        d1 = DiskSliceStore(self.dir)
+        d1.add_manifest(self.mbytes)
+        populate(d1, self.aid, self.hashes, self.leaves, [5])
+        lf = Path(self.dir) / self.aid / "files" / "0" / "leaves" / "5.leaf"
+        for marker in (0xE1, 0xE2):
+            evil = bytes([marker]) * merkle.LEAF_SIZE
+            lf.write_bytes(evil)
+            d = DiskSliceStore(self.dir)
+            self.assertFalse(d.store(self.aid).has_leaf(0, 5))
+            # Re-store the genuine leaf for the next corruption round.
+            st = d.store(self.aid)
+            self.assertTrue(st.store_leaf(
+                0, 5, self.leaves[5],
+                merkle.generate_proof(self.hashes, 5)))
+            del d
+        qdir = Path(self.dir) / self.aid / "quarantine"
+        quarantined = [p.read_bytes() for p in qdir.iterdir()
+                       if p.name.startswith("5.leaf")]
+        # Both corrupt copies survive under unique names; none rmtree'd.
+        self.assertIn(bytes([0xE1]) * merkle.LEAF_SIZE, quarantined)
+        self.assertIn(bytes([0xE2]) * merkle.LEAF_SIZE, quarantined)
+        self.assertEqual(len(quarantined), 2)
+
+    def test_repeat_artifact_quarantine_preserves_both_evidence(self):
+        for marker in (0xE1, 0xE2):
+            d = DiskSliceStore(self.dir)
+            d.add_manifest(self.mbytes)
+            populate(d, self.aid, self.hashes, self.leaves, [marker % 12])
+            del d
+            mp = Path(self.dir) / self.aid / "manifest.cbor"
+            raw = bytearray(mp.read_bytes())
+            raw[-1] ^= marker
+            mp.write_bytes(bytes(raw))
+            d = DiskSliceStore(self.dir)
+            self.assertIsNone(d.store(self.aid))
+            del d
+        qparent = Path(self.dir) / "quarantined-artifacts"
+        names = sorted(p.name for p in qparent.iterdir())
+        self.assertEqual(names, [self.aid, self.aid + ".1"])
+        for name in names:  # evidence intact in both
+            self.assertTrue((qparent / name / "manifest.cbor").exists())
+
+
+class TestM6LeafLength(DiskStoreBase):
+    def _short_tree_artifact(self, size, leaves):
+        hashes = [merkle.leaf_hash(l) for l in leaves]
+        m = build_manifest([{
+            "path": "s.bin", "size": size, "leafCount": len(leaves),
+            "merkleRoot": merkle.root_from_leaf_hashes(hashes),
+        }], created_at=1000)
+        mb = encode_manifest(m)
+        return mb, artifact_id(mb).hex(), hashes
+
+    def test_short_full_leaf_rejected_at_store_and_load(self):
+        # Tree built over 32-byte leaves, manifest claims 2 full leaves:
+        # proofs verify, lengths disagree with manifest positions.
+        short = [b"a" * 32, b"b" * 32]
+        mb, aid, hashes = self._short_tree_artifact(
+            2 * merkle.LEAF_SIZE, short)
+        d1 = DiskSliceStore(self.dir)
+        d1.add_manifest(mb)
+        st = d1.store(aid)
+        proof = merkle.generate_proof(hashes, 0)
+        self.assertTrue(merkle.verify_proof(
+            merkle.root_from_leaf_hashes(hashes), short[0], 0, proof, 2))
+        self.assertFalse(st.store_leaf(0, 0, short[0], proof))
+        self.assertFalse(st.has_leaf(0, 0))
+        # Planted on disk directly: quarantined on load, never served.
+        leaves_dir = Path(self.dir) / aid / "files" / "0" / "leaves"
+        from protocol.cbor_det import encode as cbor_encode
+        (leaves_dir / "0.leaf").write_bytes(short[0])
+        (leaves_dir / "0.proof").write_bytes(cbor_encode(proof))
+        d2 = DiskSliceStore(self.dir)
+        self.assertFalse(d2.store(aid).has_leaf(0, 0))
+        self.assertEqual(d2.load_report["leaves_quarantined"], 1)
+
+    def test_last_leaf_exact_remainder_only(self):
+        leaves = [b"a" * merkle.LEAF_SIZE, b"b" * 10]
+        mb, aid, hashes = self._short_tree_artifact(
+            merkle.LEAF_SIZE + 10, leaves)
+        d1 = DiskSliceStore(self.dir)
+        d1.add_manifest(mb)
+        st = d1.store(aid)
+        self.assertTrue(st.store_leaf(
+            0, 0, leaves[0], merkle.generate_proof(hashes, 0)))
+        self.assertTrue(st.store_leaf(
+            0, 1, leaves[1], merkle.generate_proof(hashes, 1)))
+        # Wrong-length last leaf with a self-consistent proof: refused.
+        wrong = [leaves[0], b"b" * 9]
+        whashes = [merkle.leaf_hash(l) for l in wrong]
+        self.assertFalse(st.store_leaf(
+            0, 1, wrong[1], merkle.generate_proof(whashes, 1)))
+        d2 = DiskSliceStore(self.dir)
+        self.assertEqual(d2.store(aid).held_ranges(0), [(0, 2)])
+
+
+class TestM6SymlinksPermsTmp(DiskStoreBase):
+    def test_atomic_write_o_excl_tmp_never_follows_planted_symlink(self):
+        victim = Path(self.dir) / "victim.txt"
+        victim.write_bytes(b"victim")
+        target = Path(self.dir) / "out.bin"
+        # Predictable legacy tmp name planted as a symlink to the victim.
+        (Path(self.dir) / "out.bin.tmp").symlink_to(victim)
+        atomic_write(target, b"payload")
+        self.assertEqual(target.read_bytes(), b"payload")
+        self.assertEqual(victim.read_bytes(), b"victim")
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+        # Symlinked target / parent refused outright.
+        link = Path(self.dir) / "link.bin"
+        link.symlink_to(victim)
+        with self.assertRaises(OSError):
+            atomic_write(link, b"x")
+        self.assertEqual(victim.read_bytes(), b"victim")
+
+    def test_store_leaf_refuses_symlinked_leaf_path(self):
+        d1 = DiskSliceStore(self.dir)
+        d1.add_manifest(self.mbytes)
+        victim = Path(self.dir) / "victim.bin"
+        victim.write_bytes(b"victim")
+        lf = Path(self.dir) / self.aid / "files" / "0" / "leaves" / "0.leaf"
+        lf.symlink_to(victim)
+        st = d1.store(self.aid)
+        self.assertFalse(st.store_leaf(
+            0, 0, self.leaves[0], merkle.generate_proof(self.hashes, 0)))
+        self.assertFalse(st.has_leaf(0, 0))
+        self.assertEqual(victim.read_bytes(), b"victim")
+
+    def test_symlinked_leaves_dir_and_manifest_never_served(self):
+        d1 = DiskSliceStore(self.dir)
+        d1.add_manifest(self.mbytes)
+        populate(d1, self.aid, self.hashes, self.leaves, [0, 1])
+        del d1
+        leaves_dir = Path(self.dir) / self.aid / "files" / "0" / "leaves"
+        outside = Path(self.dir) / "outside"
+        leaves_dir.rename(outside)
+        leaves_dir.symlink_to(outside, target_is_directory=True)
+        d2 = DiskSliceStore(self.dir)
+        self.assertEqual(d2.store(self.aid).held_ranges(0), [])
+        self.assertGreaterEqual(d2.load_report["symlinks_refused"], 1)
+        # Evidence behind the link untouched.
+        self.assertTrue((outside / "0.leaf").exists())
+
+    def test_quarantine_refuses_symlinked_quarantine_dir(self):
+        d1 = DiskSliceStore(self.dir)
+        d1.add_manifest(self.mbytes)
+        populate(d1, self.aid, self.hashes, self.leaves, [5])
+        del d1
+        lf = Path(self.dir) / self.aid / "files" / "0" / "leaves" / "5.leaf"
+        lf.write_bytes(bytes([0xEE]) * merkle.LEAF_SIZE)
+        victim_dir = Path(self.dir) / "victim-dir"
+        victim_dir.mkdir()
+        (Path(self.dir) / self.aid / "quarantine").symlink_to(
+            victim_dir, target_is_directory=True)
+        d2 = DiskSliceStore(self.dir)
+        # Not served, not moved through the link, evidence left in place.
+        self.assertFalse(d2.store(self.aid).has_leaf(0, 5))
+        self.assertEqual(list(victim_dir.iterdir()), [])
+        self.assertTrue(lf.exists())
+
+    def test_corrupt_meta_evidence_preserved_if_quarantine_blocked(self):
+        d1 = DiskSliceStore(self.dir)
+        d1.add_manifest(self.mbytes)
+        populate(d1, self.aid, self.hashes, self.leaves, [0])
+        del d1
+        meta = Path(self.dir) / self.aid / "files" / "0" / "meta.json"
+        meta.write_bytes(b"corrupt-meta-evidence")
+        victim_dir = Path(self.dir) / "victim-dir"
+        victim_dir.mkdir()
+        (Path(self.dir) / self.aid / "quarantine").symlink_to(
+            victim_dir, target_is_directory=True)
+        d2 = DiskSliceStore(self.dir)
+        # Leaves still serve from the manifest; bad meta not overwritten.
+        self.assertTrue(d2.store(self.aid).has_leaf(0, 0))
+        self.assertEqual(meta.read_bytes(), b"corrupt-meta-evidence")
+        self.assertEqual(list(victim_dir.iterdir()), [])
+
+    def test_permissions_0700_dirs_0600_files_and_tightened_on_load(self):
+        old_umask = os.umask(0o022)
+        try:
+            d1 = DiskSliceStore(self.dir)
+            d1.add_manifest(self.mbytes)
+            populate(d1, self.aid, self.hashes, self.leaves, [0])
+        finally:
+            os.umask(old_umask)
+        adir = Path(self.dir) / self.aid
+        for d in (Path(self.dir), adir, adir / "files",
+                  adir / "files" / "0", adir / "files" / "0" / "leaves"):
+            self.assertEqual(stat.S_IMODE(d.stat().st_mode), 0o700, str(d))
+        for f in (adir / "manifest.cbor",
+                  adir / "files" / "0" / "meta.json",
+                  adir / "files" / "0" / "hashes.bin",
+                  adir / "files" / "0" / "leaves" / "0.leaf",
+                  adir / "files" / "0" / "leaves" / "0.proof"):
+            self.assertEqual(stat.S_IMODE(f.stat().st_mode), 0o600, str(f))
+        # Pre-existing loose perms are tightened on load.
+        lf = adir / "files" / "0" / "leaves" / "0.leaf"
+        os.chmod(lf, 0o644)
+        os.chmod(adir, 0o755)
+        DiskSliceStore(self.dir)
+        self.assertEqual(stat.S_IMODE(lf.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(adir.stat().st_mode), 0o700)
+
+
+class TestM6DiskQuota(DiskStoreBase):
+    def test_invalid_quota_rejected(self):
+        for bad in (0, -1, 1.5, True, "1024"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                DiskSliceStore(self.dir, disk_quota_bytes=bad)
+
+    def test_add_manifest_over_quota_writes_nothing(self):
+        d = DiskSliceStore(self.dir, disk_quota_bytes=64)
+        with self.assertRaises(DiskQuotaExceeded):
+            d.add_manifest(self.mbytes)
+        self.assertIsNone(d.store(self.aid))
+        self.assertFalse((Path(self.dir) / self.aid).exists())
+        self.assertEqual(d.disk_usage_bytes, 0)
+
+    def test_store_leaf_and_hashes_fail_closed_at_quota(self):
+        from protocol.cbor_det import encode as cbor_encode
+        d1 = DiskSliceStore(self.dir)
+        d1.add_manifest(self.mbytes)
+        st = d1.store(self.aid)
+        self.assertTrue(st.store_leaf_hashes(0, self.hashes))
+        usage = d1.disk_usage_bytes
+        proof = merkle.generate_proof(self.hashes, 0)
+        exact = usage + len(self.leaves[0]) + len(cbor_encode(proof))
+        # One byte short: refused, no memory or disk mutation.
+        d2 = DiskSliceStore(self.dir, disk_quota_bytes=exact - 1)
+        st2 = d2.store(self.aid)
+        self.assertFalse(st2.store_leaf(0, 0, self.leaves[0], proof))
+        self.assertFalse(st2.has_leaf(0, 0))
+        lf = Path(self.dir) / self.aid / "files" / "0" / "leaves" / "0.leaf"
+        self.assertFalse(lf.exists())
+        self.assertEqual(d2.disk_usage_bytes, usage)
+        # Exact fit: admitted, usage lands exactly on the quota.
+        d3 = DiskSliceStore(self.dir, disk_quota_bytes=exact)
+        st3 = d3.store(self.aid)
+        self.assertTrue(st3.store_leaf(0, 0, self.leaves[0], proof))
+        self.assertEqual(d3.disk_usage_bytes, exact)
+        # Further growth refused; already-held data still serves.
+        self.assertFalse(st3.store_leaf(
+            0, 1, self.leaves[1], merkle.generate_proof(self.hashes, 1)))
+        self.assertTrue(st3.has_leaf(0, 0))
+
+    def test_hash_list_over_quota_refused_without_mutation(self):
+        d1 = DiskSliceStore(self.dir)
+        d1.add_manifest(self.mbytes)
+        usage = d1.disk_usage_bytes
+        d2 = DiskSliceStore(self.dir, disk_quota_bytes=usage + 8)
+        st = d2.store(self.aid)
+        self.assertFalse(st.store_leaf_hashes(0, self.hashes))
+        self.assertEqual(st.leaf_hashes[0], {})
+        self.assertEqual(d2.disk_usage_bytes, usage)
+
+    def test_existing_data_over_quota_loads_but_cannot_grow(self):
+        d1 = DiskSliceStore(self.dir)
+        d1.add_manifest(self.mbytes)
+        populate(d1, self.aid, self.hashes, self.leaves, [0, 1])
+        del d1
+        d2 = DiskSliceStore(self.dir, disk_quota_bytes=1024)
+        st = d2.store(self.aid)
+        self.assertEqual(st.held_ranges(0), [(0, 2)])  # serves as held
+        self.assertFalse(st.store_leaf(
+            0, 2, self.leaves[2], merkle.generate_proof(self.hashes, 2)))
 
 
 if __name__ == "__main__":

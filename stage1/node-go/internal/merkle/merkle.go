@@ -38,7 +38,11 @@ func split(n uint64) uint64 {
 // Any malformed input (bad index, wrong proof length, non-32-byte
 // hashes/root) is false — fail-closed, never an error to argue with.
 func VerifyProof(root, leaf []byte, index uint64, proof [][]byte, leafCount uint64) bool {
-	if len(root) != sha256.Size || index >= leafCount {
+	// Bounds first: leafCount cap keeps split() arithmetic from
+	// overflowing, proof-length cap bounds recursion depth, leaf cap
+	// is the SPEC transfer unit. Real trees: <=2^22 leaves/file.
+	if len(root) != sha256.Size || index >= leafCount ||
+		leafCount > 1<<32 || len(proof) > 64 || len(leaf) > LeafSize {
 		return false
 	}
 	for _, p := range proof {

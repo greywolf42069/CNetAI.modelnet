@@ -1,8 +1,25 @@
 package transport
 
 import (
+	"bytes"
 	"context"
-	"sync/atomic"
+	"crypto/sha256"
+	"sync"
+	"time"
+
+	"modelnet/node-go/internal/merkle"
+	"modelnet/node-go/internal/statement"
+)
+
+// Load-shedding defaults (M7). Shedding is mandatory: a zero or
+// negative MaxInFlight/MaxInFlightPerPeer selects the default, never
+// "unlimited" — an operator who wants different limits sets positive
+// values. One peer can occupy at most MaxInFlightPerPeer slots across
+// ALL application protocols, so a single peer cannot starve the node
+// by flooding chunk, manifest, or have streams.
+const (
+	DefaultMaxInFlight        = 64
+	DefaultMaxInFlightPerPeer = 8
 )
 
 // Handlers is the request/response logic for the three application
@@ -12,51 +29,128 @@ import (
 // overload BUSY — the handler never panics on wire input and never
 // leaks internal errors onto the wire.
 //
-// Load shedding: MaxInFlight bounds concurrent chunk serves
-// (chunk-serving DoS fence, TRANSPORT.md §6); excess requests shed
-// with BUSY instead of queueing. No provider owes bandwidth.
+// Source responses are size-checked against the format bounds before
+// serving (M7): an oversized leaf/proof/manifest/envelope, a manifest
+// that does not hash to the requested artifactId, or a have envelope
+// that does not verify for the requested artifact is served as
+// NOT_HAVE, never relayed as-is. The store is trusted to hold bytes;
+// the wire is not trusted to carry unbounded ones.
 type Handlers struct {
 	Leaves    LeafSource
 	Manifests ManifestSource
 	Have      HaveSource
 
-	MaxInFlight int64 // <=0 means no shedding (dev only)
-	inFlight    atomic.Int64
+	MaxInFlight        int64 // <=0 = DefaultMaxInFlight (mandatory shedding)
+	MaxInFlightPerPeer int64 // <=0 = DefaultMaxInFlightPerPeer
+
+	mu       sync.Mutex
+	inFlight int64
+	perPeer  map[string]int64
+}
+
+func (h *Handlers) limits() (global, perPeer int64) {
+	global = h.MaxInFlight
+	if global <= 0 {
+		global = DefaultMaxInFlight
+	}
+	perPeer = h.MaxInFlightPerPeer
+	if perPeer <= 0 {
+		perPeer = DefaultMaxInFlightPerPeer
+	}
+	return
+}
+
+// acquire takes a global + per-peer slot; release returns it. The
+// per-peer map only holds peers with in-flight work, so it is
+// bounded by concurrency, not by peers ever seen.
+func (h *Handlers) acquire(peer string) (release func(), ok bool) {
+	global, perPeer := h.limits()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.inFlight >= global {
+		return nil, false
+	}
+	if h.perPeer == nil {
+		h.perPeer = map[string]int64{}
+	}
+	if h.perPeer[peer] >= perPeer {
+		return nil, false
+	}
+	h.inFlight++
+	h.perPeer[peer]++
+	return func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		h.inFlight--
+		if h.perPeer[peer] <= 1 {
+			delete(h.perPeer, peer)
+		} else {
+			h.perPeer[peer]--
+		}
+	}, true
+}
+
+// InFlight reports current global in-flight serves (tests/monitoring).
+func (h *Handlers) InFlight() int64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.inFlight
 }
 
 func badRequestChunk() []byte {
 	b, _ := EncodeChunkResponse(ChunkResponse{Status: StatusBadRequest})
 	return b
 }
+func busyChunk() []byte {
+	b, _ := EncodeChunkResponse(ChunkResponse{Status: StatusBusy})
+	return b
+}
+func notHaveChunk() []byte {
+	b, _ := EncodeChunkResponse(ChunkResponse{Status: StatusNotHave})
+	return b
+}
 
+// HandleChunk serves one chunk request. The peer-less form shares
+// the anonymous per-peer bucket; ServeStream passes the authenticated
+// remote peer for real per-peer shedding.
 func (h *Handlers) HandleChunk(ctx context.Context, reqBytes []byte) []byte {
-	req, err := DecodeChunkRequest(reqBytes)
+	return h.handleChunk(ctx, "", reqBytes)
+}
+
+func (h *Handlers) handleChunk(ctx context.Context, peer string, reqBytes []byte) []byte {
+	req, err := DecodeChunkRequest(reqBytes) // checked arithmetic + bounds (M7)
 	if err != nil || h.Leaves == nil {
 		return badRequestChunk()
 	}
-	if h.MaxInFlight > 0 {
-		if h.inFlight.Add(1) > h.MaxInFlight {
-			h.inFlight.Add(-1)
-			b, _ := EncodeChunkResponse(ChunkResponse{Status: StatusBusy})
-			return b
-		}
-		defer h.inFlight.Add(-1)
+	release, ok := h.acquire(peer)
+	if !ok {
+		return busyChunk()
 	}
+	defer release()
 	resp := ChunkResponse{Status: StatusOK}
 	for i := uint64(0); i < req.LeafCount; i++ {
+		// LeafStart+i cannot wrap: DecodeChunkRequest bounds the sum.
 		leaf, proof, ok := h.Leaves.Leaf(ctx, req.ArtifactID, req.FileIndex, req.LeafStart+i)
-		if !ok {
+		if !ok || len(leaf) == 0 || len(leaf) > merkle.LeafSize {
 			// All-or-nothing: a partial answer would make the fetcher
-			// guess which leaves are real. NOT_HAVE, honestly.
-			b, _ := EncodeChunkResponse(ChunkResponse{Status: StatusNotHave})
-			return b
+			// guess which leaves are real. NOT_HAVE, honestly. An
+			// oversized/empty leaf from the source is not served.
+			return notHaveChunk()
 		}
-		resp.Leaves = append(resp.Leaves, leaf)
 		if req.WantProof {
+			if len(proof) > MaxProofHashes {
+				return notHaveChunk()
+			}
+			for _, hash := range proof {
+				if len(hash) != sha256.Size {
+					return notHaveChunk()
+				}
+			}
 			resp.Proofs = append(resp.Proofs, proof)
 		} else {
 			resp.Proofs = append(resp.Proofs, nil)
 		}
+		resp.Leaves = append(resp.Leaves, leaf)
 	}
 	b, err := EncodeChunkResponse(resp)
 	if err != nil {
@@ -66,32 +160,66 @@ func (h *Handlers) HandleChunk(ctx context.Context, reqBytes []byte) []byte {
 }
 
 func (h *Handlers) HandleManifest(ctx context.Context, reqBytes []byte) []byte {
+	return h.handleManifest(ctx, "", reqBytes)
+}
+
+func (h *Handlers) handleManifest(ctx context.Context, peer string, reqBytes []byte) []byte {
 	artifactID, err := DecodeArtifactRequest(reqBytes)
 	if err != nil || h.Manifests == nil {
 		b, _ := EncodeManifestResponse(StatusBadRequest, nil)
 		return b
 	}
-	body, ok := h.Manifests.Manifest(ctx, artifactID)
+	release, ok := h.acquire(peer)
 	if !ok {
+		b, _ := EncodeManifestResponse(StatusBusy, nil)
+		return b
+	}
+	defer release()
+	body, ok := h.Manifests.Manifest(ctx, artifactID)
+	if !ok || len(body) > MaxManifestBytes ||
+		sha256.Sum256(body) != [32]byte(artifactID) {
+		// Oversized or wrong-hash source bytes are never served.
 		b, _ := EncodeManifestResponse(StatusNotHave, nil)
 		return b
 	}
-	b, _ := EncodeManifestResponse(StatusOK, body)
+	b, err := EncodeManifestResponse(StatusOK, body)
+	if err != nil {
+		b, _ = EncodeManifestResponse(StatusNotHave, nil)
+	}
 	return b
 }
 
 func (h *Handlers) HandleHave(ctx context.Context, reqBytes []byte) []byte {
+	return h.handleHave(ctx, "", reqBytes)
+}
+
+func (h *Handlers) handleHave(ctx context.Context, peer string, reqBytes []byte) []byte {
 	artifactID, err := DecodeArtifactRequest(reqBytes)
 	if err != nil || h.Have == nil {
 		b, _ := EncodeHaveResponse(StatusBadRequest, nil)
 		return b
 	}
-	envelope, ok := h.Have.HaveStatement(ctx, artifactID)
+	release, ok := h.acquire(peer)
 	if !ok {
+		b, _ := EncodeHaveResponse(StatusBusy, nil)
+		return b
+	}
+	defer release()
+	envelope, ok := h.Have.HaveStatement(ctx, artifactID)
+	if !ok || len(envelope) > statement.MaxStatementBytes {
 		b, _ := EncodeHaveResponse(StatusNotHave, nil)
 		return b
 	}
-	b, _ := EncodeHaveResponse(StatusOK, envelope)
+	// Serve only a statement that verifies and is for this artifact.
+	stmt, err := statement.Verify(envelope, time.Time{})
+	if err != nil || !bytes.Equal(stmt.Artifact, artifactID) {
+		b, _ := EncodeHaveResponse(StatusNotHave, nil)
+		return b
+	}
+	b, err := EncodeHaveResponse(StatusOK, envelope)
+	if err != nil {
+		b, _ = EncodeHaveResponse(StatusNotHave, nil)
+	}
 	return b
 }
 
@@ -112,17 +240,18 @@ type Stream interface {
 const MaxRequestBytes = 4096
 
 // ServeStream dispatches one stream to the right handler by protocol
-// ID. Unknown protocols are refused by returning an error to the
-// adapter, which resets the stream.
+// ID, passing ctx and the authenticated remote peer through for
+// cancellation and per-peer BUSY shedding. Unknown protocols are
+// refused by returning an error to the adapter, which resets the stream.
 func (h *Handlers) ServeStream(ctx context.Context, s Stream) error {
-	var handle func(context.Context, []byte) []byte
+	var handle func(context.Context, string, []byte) []byte
 	switch s.Protocol() {
 	case ProtoChunk:
-		handle = h.HandleChunk
+		handle = h.handleChunk
 	case ProtoManifest:
-		handle = h.HandleManifest
+		handle = h.handleManifest
 	case ProtoHave:
-		handle = h.HandleHave
+		handle = h.handleHave
 	default:
 		return ErrBadRequest
 	}
@@ -130,5 +259,8 @@ func (h *Handlers) ServeStream(ctx context.Context, s Stream) error {
 	if err != nil {
 		return err
 	}
-	return s.WriteResponse(handle(ctx, req))
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.WriteResponse(handle(ctx, s.RemotePeer(), req))
 }

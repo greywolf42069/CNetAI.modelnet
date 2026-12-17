@@ -11,8 +11,12 @@ import (
 	"time"
 
 	"github.com/ipfs/go-cid"
+	ds "github.com/ipfs/go-datastore"
+	dssync "github.com/ipfs/go-datastore/sync"
 	dht "github.com/libp2p/go-libp2p-kad-dht"
+	kadrecords "github.com/libp2p/go-libp2p-kad-dht/records"
 	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
 	mh "github.com/multiformats/go-multihash"
 
@@ -41,13 +45,18 @@ import (
 //   - Small manifests: PUT_VALUE under /modelnet/manifest/<hex
 //     artifactId>, validator enforces SHA-256(value) == artifactId.
 //
-// NOT yet enforced on the wire path: per-key/per-peer record caps
-// (TRANSPORT.md §4.2). records.Store enforces them locally; the stock
-// kad record store has no cap hook, so caps need a datastore wrapper
-// — an open item, listed in README. Validator admission (the
-// fail-closed part) is real.
+// Wire-path caps (M3): the stock kad record store has no cap hook,
+// so the DHT runs on cappedDatastore (datastore.go), which enforces
+// per-key (64, diversity-aware eviction) / per-peer (512) / global
+// caps on statement values, provider records, and manifest values at
+// the datastore layer, under the validator's fail-closed admission.
+// Residual: the wrapper recognizes kad-dht's current datastore key
+// shapes; an upstream format change would degrade caps to
+// validator-only until the wrapper is updated (tests pin the shapes).
 type KadDHT struct {
-	dht *dht.IpfsDHT
+	dht       *dht.IpfsDHT
+	localPeer peer.ID
+	store     *cappedDatastore
 }
 
 var _ records.DHT = (*KadDHT)(nil)
@@ -57,17 +66,25 @@ func NewKadDHT(ctx context.Context, h host.Host, serverMode bool) (*KadDHT, erro
 	if serverMode {
 		mode = dht.ModeServer
 	}
+	capped := newCappedDatastore(dssync.MutexWrap(ds.NewMapDatastore()))
 	kd, err := dht.New(h,
 		dht.ProtocolPrefix(protocol.ID("/modelnet")), // -> /modelnet/kad/1.0.0
 		dht.Mode(mode),
 		dht.BucketSize(DHTBucketSize),
 		dht.Concurrency(DHTConcurrency),
 		dht.NamespacedValidator("modelnet", modelnetValidator{}),
+		dht.Datastore(capped), // wire-path record caps (M3)
+		dht.MaxRecordAge(statement.RecordTTLSeconds*time.Second),
+		dht.ValueGCInterval(time.Hour),
+		dht.ProviderManagerOpts(
+			kadrecords.ProvideValidity(statement.RecordTTLSeconds*time.Second),
+			kadrecords.CleanupInterval(time.Hour),
+		),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("node: kad-dht: %w", err)
 	}
-	return &KadDHT{dht: kd}, nil
+	return &KadDHT{dht: kd, localPeer: h.ID(), store: capped}, nil
 }
 
 func (k *KadDHT) Bootstrap(ctx context.Context) error { return k.dht.Bootstrap(ctx) }
@@ -93,6 +110,22 @@ func manifestRecordKey(artifactID []byte) string {
 	return "/modelnet/manifest/" + hex.EncodeToString(artifactID)
 }
 
+// decodeCanonicalHex32 decodes a record-key hex segment only in its
+// canonical form: exactly the lowercase hex.EncodeToString output
+// stmtRecordKey/manifestRecordKey produce. hex.DecodeString alone
+// accepts uppercase, which split one record key into two cap
+// namespaces in the datastore and filed records under keys
+// FindProviders/GetManifest never construct (gate LOW). Non-
+// canonical keys are refused at the validator, fail-closed; the
+// datastore additionally bucket-normalizes as defense in depth.
+func decodeCanonicalHex32(s string) ([]byte, error) {
+	b, err := hex.DecodeString(s)
+	if err != nil || len(b) != 32 || hex.EncodeToString(b) != s {
+		return nil, fmt.Errorf("node: non-canonical record key hex %q", s)
+	}
+	return b, nil
+}
+
 // PublishStatement announces this node as provider under every key
 // the statement claims and stores the envelope as a DHT value under
 // each key, so finders get the signed record, not just an address.
@@ -103,11 +136,18 @@ func (k *KadDHT) PublishStatement(ctx context.Context, stmt *statement.Statement
 	if err != nil {
 		return err
 	}
-	if string(verified.Peer) != string(stmt.Peer) {
-		return errors.New("node: statement/envelope peer mismatch")
+	if stmt == nil || !bytes.Equal(verified.Peer, stmt.Peer) ||
+		!bytes.Equal(verified.Artifact, stmt.Artifact) || verified.Seq != stmt.Seq {
+		return errors.New("node: statement/envelope mismatch")
 	}
-	peerID := identity.B58Encode(stmt.Peer)
-	keys, err := stmt.Keys()
+	// Local peer only (LOW): Provide announces the local peer, so
+	// publishing another peer's statement would create a false
+	// provider record pointing at us.
+	if !bytes.Equal(verified.Peer, []byte(k.localPeer)) {
+		return errors.New("node: refusing to publish another peer's statement")
+	}
+	peerID := identity.B58Encode(verified.Peer)
+	keys, err := verified.Keys()
 	if err != nil {
 		return err // spans too many record keys; refuse, don't publish (H3)
 	}
@@ -127,11 +167,37 @@ func (k *KadDHT) PublishStatement(ctx context.Context, stmt *statement.Statement
 	return errors.Join(errs...)
 }
 
+// maxFindProvidersExamined hard-caps how many discovered provider
+// records one FindProviders call examines (gate LOW): the 64-valid
+// cap alone did not bound the seen-set or the GetValue count when
+// every discovered record was invalid — an all-invalid flood was
+// iterated in full. 256 = 4x the per-key bucket cap: enough slack
+// for invalid/duplicate records ahead of honest ones, bounded work
+// and memory regardless of what kad returns.
+const maxFindProvidersExamined = 256
+
+// providerEnvelope is a verified statement with its raw envelope,
+// for merged-discovery tie-breaking (equal-seq smallest envelope,
+// gate M2) across DHT/gossip/solicitation sources.
+type providerEnvelope struct {
+	stmt     *statement.Statement
+	envelope []byte
+}
+
 // FindProviders discovers provider peers for one §4.2 key, fetches
 // each one's statement envelope, and returns only statements that
 // verify and actually claim this key. Unverifiable records from the
 // wire are dropped, never returned.
 func (k *KadDHT) FindProviders(ctx context.Context, key []byte) ([]*statement.Statement, error) {
+	found, err := k.findProviderEnvelopes(ctx, key)
+	out := make([]*statement.Statement, 0, len(found))
+	for _, pe := range found {
+		out = append(out, pe.stmt)
+	}
+	return out, err
+}
+
+func (k *KadDHT) findProviderEnvelopes(ctx context.Context, key []byte) ([]providerEnvelope, error) {
 	c, err := providerCID(key)
 	if err != nil {
 		return nil, err
@@ -140,9 +206,38 @@ func (k *KadDHT) FindProviders(ctx context.Context, key []byte) ([]*statement.St
 	if err != nil {
 		return nil, err
 	}
-	var out []*statement.Statement
+	return selectProviderEnvelopes(ctx, infos, key,
+		func(ctx context.Context, id peer.ID) ([]byte, error) {
+			return k.dht.GetValue(ctx, stmtRecordKey(key, id.String()))
+		})
+}
+
+// selectProviderEnvelopes is FindProviders' bounded selection loop,
+// factored out for tests: at most maxFindProvidersExamined infos
+// are examined (seen-set and fetch count bounded even if every
+// record is invalid), at most MaxRecordsPerKey verified statements
+// are returned, duplicates fetch once.
+func selectProviderEnvelopes(ctx context.Context, infos []peer.AddrInfo, key []byte,
+	fetch func(context.Context, peer.ID) ([]byte, error)) ([]providerEnvelope, error) {
+	var out []providerEnvelope
+	seen := make(map[peer.ID]bool, min(len(infos), maxFindProvidersExamined))
+	examined := 0
 	for _, info := range infos {
-		env, err := k.dht.GetValue(ctx, stmtRecordKey(key, info.ID.String()))
+		if len(out) >= statement.MaxRecordsPerKey {
+			break // census view is capped like the store bucket
+		}
+		if examined >= maxFindProvidersExamined {
+			break // hard iteration cap (gate LOW): invalid floods end here
+		}
+		examined++
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
+		if seen[info.ID] {
+			continue
+		}
+		seen[info.ID] = true
+		env, err := fetch(ctx, info.ID)
 		if err != nil {
 			continue // provider without a fetchable statement: skip, don't fail the lookup
 		}
@@ -150,10 +245,13 @@ func (k *KadDHT) FindProviders(ctx context.Context, key []byte) ([]*statement.St
 		if err != nil {
 			continue
 		}
+		if !bytes.Equal(stmt.Peer, []byte(info.ID)) {
+			continue // statement must belong to the discovered provider
+		}
 		if !statementClaimsKey(stmt, key) {
 			continue
 		}
-		out = append(out, stmt)
+		out = append(out, providerEnvelope{stmt, env})
 	}
 	return out, nil
 }
@@ -172,17 +270,18 @@ func statementClaimsKey(stmt *statement.Statement, key []byte) bool {
 }
 
 func (k *KadDHT) PutManifest(ctx context.Context, artifactID, manifestBytes []byte) error {
-	if len(manifestBytes) > statement.MaxManifestDHTBytes {
-		return fmt.Errorf("node: manifest %d bytes exceeds DHT cap %d",
-			len(manifestBytes), statement.MaxManifestDHTBytes)
-	}
-	if sha256.Sum256(manifestBytes) != [32]byte(artifactID) {
-		return errors.New("node: manifest bytes do not hash to artifactId, refusing to publish")
+	// Length-checked before any [32]byte conversion: a short
+	// artifactId is an error, never a panic (M7).
+	if err := records.VerifyManifestBytes(artifactID, manifestBytes); err != nil {
+		return err
 	}
 	return k.dht.PutValue(ctx, manifestRecordKey(artifactID), manifestBytes)
 }
 
 func (k *KadDHT) GetManifest(ctx context.Context, artifactID []byte) ([]byte, error) {
+	if len(artifactID) != 32 {
+		return nil, errors.New("node: artifactId must be 32 bytes")
+	}
 	b, err := k.dht.GetValue(ctx, manifestRecordKey(artifactID))
 	if err != nil {
 		return nil, err
@@ -213,13 +312,19 @@ func (modelnetValidator) Validate(key string, value []byte) error {
 		if len(parts) != 4 {
 			return fmt.Errorf("node: malformed statement record key %q", key)
 		}
-		dhtKey, err := hex.DecodeString(parts[2])
-		if err != nil || len(dhtKey) != 32 {
+		dhtKey, err := decodeCanonicalHex32(parts[2])
+		if err != nil {
 			return fmt.Errorf("node: malformed statement record key %q", key)
+		}
+		if len(value) > statement.MaxStatementBytes {
+			return errors.New("node: statement record too large")
 		}
 		stmt, err := statement.Verify(value, time.Time{})
 		if err != nil {
 			return err
+		}
+		if stmt.KeyCount() > statement.MaxRecordsPerPeer {
+			return errors.New("node: statement spans too many record keys")
 		}
 		if identity.B58Encode(stmt.Peer) != parts[3] {
 			return errors.New("node: statement peer does not match record key")
@@ -232,8 +337,8 @@ func (modelnetValidator) Validate(key string, value []byte) error {
 		if len(parts) != 3 {
 			return fmt.Errorf("node: malformed manifest record key %q", key)
 		}
-		artifactID, err := hex.DecodeString(parts[2])
-		if err != nil || len(artifactID) != 32 {
+		artifactID, err := decodeCanonicalHex32(parts[2])
+		if err != nil {
 			return fmt.Errorf("node: malformed manifest record key %q", key)
 		}
 		if len(value) > statement.MaxManifestDHTBytes {
@@ -263,11 +368,20 @@ func (modelnetValidator) Select(key string, values [][]byte) (int, error) {
 	if best >= 0 {
 		return best, nil
 	}
-	// Manifest records (or all-invalid): first value; Validate has
-	// already gated admission, and manifest bytes are hash-pinned,
-	// so any valid copy is identical.
-	if strings.Contains(key, "/manifest/") && len(values) > 0 {
-		return 0, nil
+	// Manifest records: first value that actually hashes to the
+	// artifactId in the key (never blindly the first arrival).
+	if parts := strings.Split(strings.TrimPrefix(key, "/"), "/"); len(parts) == 3 &&
+		parts[0] == "modelnet" && parts[1] == "manifest" {
+		artifactID, err := decodeCanonicalHex32(parts[2])
+		if err == nil {
+			for i, v := range values {
+				if len(v) <= statement.MaxManifestDHTBytes &&
+					sha256.Sum256(v) == [32]byte(artifactID) {
+					return i, nil
+				}
+			}
+		}
+		return 0, errors.New("node: no manifest record hashes to artifactId")
 	}
 	return 0, errors.New("node: no valid record to select")
 }

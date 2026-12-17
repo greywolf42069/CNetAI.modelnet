@@ -1,21 +1,34 @@
 # ModelNet Stage 1 — Census + Repair Design (Lane 4)
 
 **Status:** DESIGN + arithmetic prototype (2026-12-16; v0.3 gate fixes
-H1/H2/H5 applied 2026-12-16).
+H1/H5 applied 2026-12-16; H2 custody-evidence fix applied 2026-12-16;
+FINAL2 gate G1 + transcript LOWs applied 2026-12-16; FINAL3 gate
+H3-1 bare-string dispatch fix applied 2026-12-16; FINAL4 gate
+H4-1 bare-token allowlist fix applied 2026-12-16).
 `protocol/census.py` implements and tests the census/repair math in
 dependency-free Python; `protocol/tests/test_census.py` checks it against
-ground truth in a controlled swarm (21 tests).
+ground truth in a controlled swarm (39 tests).
 
-> **ARITHMETIC-ONLY CUSTODY (gate H2).** The effective count and
-> `in_custody()` are arithmetic over self-reported claims, **not custody
-> evidence**. Seven free PeerIds with empty payout and no addresses — or
-> advertising fabricated distinct /24s, which are never checked against
-> anything — reach effective 7.0 and `in_custody() == True` for one
-> operator. No downstream consumer (epoch scoring, repair escrow, any
-> public claim) may treat effective count as custody until diversity
-> hints are observer-measured (observed connection address / ASN /
-> uptime) and possession is challenge-verified. The word "custody" must
-> not leave this prototype until then; §6 states the bypasses in full.
+> **CUSTODY EVIDENCE (gate H2, fixed).** Diversity comes **only** from
+> observer-measured hints (observed connection address / ASN / operator
+> cluster). Self-reported statement addresses and payout addresses
+> **never** create diversity — fabricated distinct /24s and payout
+> rotation are free and count for nothing. A holder counts toward
+> `in_custody()` only with **both** a real observer diversity key
+> (no hint, a private-IP hint, a relay hint, a DNS-only or
+> private-IP + DNS hint, or a special-use-IP hint count for
+> nothing — absence of diversity evidence is not perfect
+> diversity, and fabricated diversity counts for nothing) **and** a
+> fresh **authenticated** possession transcript: the sampled
+> leaf+proof responses re-verified by the census against the file
+> root with `responses_digest` recomputed over them, or a
+> challenger attestation signed by an allowlisted key. A transcript
+> minted with an arbitrary digest and no challenge ever run fails,
+> as do seven empty or fabricated identities. The claims-only arithmetic predicate survives under the
+> honest name `arithmetic_in_custody()` for simulation/repair sizing;
+> it is not custody evidence and must not be quoted as such. What does
+> not exist yet is the live observer/challenger feeding real hints and
+> transcripts (§6).
 
 **What does not exist yet:** a live census. No gossip collection, no DHT
 crawl, no job announcement on `/modelnet/1/jobs`, no escrow, no bond, no
@@ -42,16 +55,21 @@ For every chunk (256 KiB Merkle leaf) of every file, the census derives:
 | Count | Definition | Used for |
 |---|---|---|
 | **raw** | distinct PeerIds claiming the chunk | ground-truth checking; Sybil-inflated, so never a custody input |
-| **effective** | holders grouped into diversity components (§2); a component of *n* contributes √*n* | custody, under-replication, rarity, repair sizing |
+| **effective** | holders grouped into diversity components by observer-measured hints only (§2); a component of *n* contributes √*n* | under-replication, rarity, repair sizing; custody input only over transcript-verified holders |
 | **rarity** | `((target − effective)/target)²`, 0 at/above target, 1 at zero | §5.7 chunkWeight shape; repair priority; Lane 5 scoring input |
 
 The custody *predicate* is SPEC §5.7's definition with the discount
-applied: `in_custody()` is true when the **minimum per-chunk effective
-count** reaches the target (default **7**). There is deliberately no
-raw-custody predicate in the API — seven PeerIds on one subnet are raw 7,
-effective √7 ≈ 2.65, and not custody. That case is a test, not a hope.
-But per the H2 banner above, the predicate passing is arithmetic over
-claims, not evidence any bytes are held by seven independent operators.
+applied **and** possession evidence required: `in_custody(target, now)`
+is true when every chunk's effective count **over holders carrying a
+fresh, seed-bound possession transcript** reaches the target (default
+**7**), with diversity from observer-measured hints only. Seven
+PeerIds observed on one subnet are raw 7, verified-effective √7 ≈ 2.65,
+and not custody; seven fabricated identities with no transcripts are
+not custody however diverse they claim to be. Both are tests, not
+hopes. `arithmetic_in_custody()` is the claims-only version (minimum
+per-chunk effective count over claims + observer hints) for
+simulation/repair sizing — deliberately named so it cannot be mistaken
+for evidence. There is no raw-custody predicate.
 
 Representation is constant-holder **segments** per file (sweep line over
 statement ranges), so census size scales with statement count, not
@@ -71,50 +89,111 @@ Input hygiene, all fail-closed or explicitly counted:
   to the manifest's leaf counts (claiming leaves past end-of-file counts
   for nothing); expired statements are excluded when `now` is given.
 
-## 2. Sybil discount: the diversity heuristic, in full
+## 2. Sybil discount: observer-measured diversity only
 
-Each holder carries up to three diversity keys and joins **exactly one**
-component — the one named by its highest-priority key that at least one
-other holder shares (a key nobody else shares links nothing):
+Each holder's diversity keys come **exclusively** from hints the
+observer measured (`operator_hints`: `ObserverHint` with observed
+connection address, ASN, and/or operator/uptime cluster). The holder
+joins **exactly one** component — the one named by its highest-priority
+observer key that at least one other holder shares (operator > ASN >
+observed /24 or /64; a key nobody else shares links nothing).
+**DNS never creates a diversity key** (gate G1).
 
-1. **An observer-supplied operator hint** (`operator_hints`: ASN,
-   correlated-uptime cluster, …). Hints come from the observer, never
-   from the statement — self-reported diversity is worthless
-   (SPEC §5.5: "as observed, never self-reported"). Highest priority
-   because it is the only observed (not self-reported) signal.
-2. **Payout address** (non-empty). One operator collecting for many
-   PeerIds is the cheapest Sybil tell; SPEC §5.5 names it first.
-3. **One public IPv4 /24 or IPv6 /64**, from the first *direct*
-   multiaddr in the statement that carries one. One rack / one VPS
-   subnet fronting many PeerIds. At most one addr key per peer, however
-   many addrs the statement lists.
+**Self-reported data creates no diversity (gate H2).** The statement's
+addr list and payout address are ignored for diversity, in full:
+fabricated distinct /24s are free, payout rotation is free, and
+claiming a victim's payout must not link anyone to the victim.
+`diversity_keys()` accepts the statement for call-site compatibility
+and deliberately ignores it.
+
+**Canonical observed-address parsing.** The observer's address string
+is normalized or rejected as a hint by a strict parser
+(`transport.canonical_observed_addr_key`): protocol names case-fold
+(`/IP4/…` = `/ip4/…`), leading-zero octets normalize decimally
+(`045` = `45`), components may be reordered (`/tcp/4001/ip4/…` finds
+the IP), IPv6 case/compression normalizes and IPv4-mapped v6 folds to
+v4. **A key is minted only from a globally routable unicast IP**
+(`is_global`, IANA special-registry, *plus* explicit special-use
+denies — Python's `is_global` alone is true for ORCHIDv2, SRv6 SIDs,
+site-local, multicast, and v4 anycast specials). **DNS components
+are validated but never key** (gate G1): a hostname is not an
+observer-measured connection address and distinct subdomains are
+free, so DNS-only hints and private/CGNAT-IP + DNS hints yield no
+key (the private hint cannot be laundered by appending a hostname);
+a global IP + DNS keys on the IP alone. Embedding prefixes (NAT64
+`64:ff9b::/96`, 6to4 `2002::/16`, Teredo `2001::/32`) are unwrapped:
+the embedded IPv4 must itself be globally routable (Teredo: both
+server and client fields) and the key is the embedded /24, so
+embedding a private address mints nothing; local-use NAT64
+`64:ff9b:1::/48` mints nothing (its embedded format is not stated
+by the address). Rejected as hints (no key, never a half-parse):
+relay addresses (`/p2p-circuit` anywhere — the IP is the relay's),
+private/loopback/link-local/CGNAT space, benchmarking
+(`198.18.0.0/15`, `2001:2::/48`), `192.0.0.0/24` and the anycast
+specials, ORCHID, discard (`100::/64`), SRv6 (`5f00::/16`),
+site-local, documentation, multicast, reserved space, unknown
+protocols, missing/empty components, bad ports, zone ids,
+whitespace. Format variants of one observed /24 therefore link; they
+cannot dodge the discount.
+
+**Bare-string hint dispatch (gates H3-1/H4-1).** Dispatch is an
+allowlist, not a denylist: a hint passed as a bare string (or as an
+element of a list/tuple/set of hints) classifies as an operator
+cluster / ASN id **only** if it is a bare token matching
+`^[A-Za-z0-9][A-Za-z0-9_-]*$` (`one-operator`, `AS64500`). Every
+other string always routes to the strict canonical parser above,
+fail-closed, and is never reclassified as an operator cluster id:
+addr-shaped strings in any alphabet (`192.168.1.5/dns/node1.example.com`,
+`node1.example.com`, `dns/node1.example.com/tcp/4001`,
+`198.18.1.5/tcp/4001`, and their unicode-dot/fullwidth variants such
+as `node1。example。com`), whitespace/zero-width-only strings,
+whitespace anywhere, and empty strings all yield no key, exactly as
+their leading-slash / `ObserverHint(observed_addr=…)` forms do.
+Non-string scalars (bytes, int, …) are not a documented hint shape
+and yield no key. An operator id outside the bare-token shape must
+be passed via the explicit `operator` field, not as a bare string.
+The honest boundary: a single-label token (`node1`) is
+indistinguishable from an operator id and remains a caller
+assertion, like distinct operator/ASN strings generally.
 
 **Anti-bridging (gate H1).** Linkage is deliberately *not* transitive
-union-find. Under transitive closure, one attacker statement listing an
-addr inside each of seven honest holders' /24s merged all seven into
-one component: effective 7.0 → √8 ≈ 2.83, custody arithmetic destroyed,
-a repair job for five copies generated, rarity inflated — a griefing +
-repair-spend + rarity-pay primitive costing one free PeerId. With
-single-component assignment that statement contributes one addr key and
-joins one honest component (effective 6 + √2 ≈ 7.41, no repair owed);
-likewise a peer carrying both a payout key and an addr key bridges
-neither group into the other, and claiming a victim's payout joins only
-the victim's component. No single holder can merge two other holders'
-components. The cost, stated plainly: genuine chain linkage (A shares
-payout with B, B shares /24 with C) is discounted less than transitive
-closure would — the discount errs toward a higher effective count,
-which is one more reason effective count is arithmetic only (H2).
-Bridging and payout/addr-chain attacks are regression tests.
+union-find: each holder joins one component, so no holder can merge
+two other holders' components. (Under the old self-reported scheme one
+attacker statement listing addrs inside seven honest /24s collapsed
+effective 7.0 → √8; now those addrs create no keys at all.) The cost,
+stated plainly: genuine chain linkage (A shares ASN with B, B shares
+/24 with C) is discounted less than transitive closure would.
 
-Deliberately **not** linking:
-
-- **Relay addresses** (`/p2p-circuit`): the IP is the relay's, shared by
-  unrelated NATed peers by design. Counting it would punish exactly the
-  home-node supply §5.7 exists to recruit.
-- **Private / loopback / link-local / CGNAT addresses**: `192.168.1.0/24`
-  is a million households, not one operator.
-- **Absence of evidence**: a peer with no payout and no direct address
-  counts a full 1.0. Known bypass, §6.
+**Possession transcripts.** Diversity alone is not custody, and a
+bare transcript assertion is not possession: `in_custody()` counts a
+holder only with (a) a non-empty observer diversity key — absent,
+private-IP, relay, DNS-only / private-IP + DNS, and special-use-IP
+hints produce no key and the holder counts for nothing, however
+genuine its transcript — and (b) a fresh
+**authenticated** possession transcript: challenge seed bound to
+(epoch seed material, artifact, peer, file, range, count) with
+length-prefixed fields, `challenge_count >= MIN_CHALLENGE_COUNT`
+(3, a `PROPOSED` floor against degenerate transcripts — a 1-leaf
+sample no longer satisfies custody for a large range; settlement
+may pin a higher count, never a lower one), within its TTL
+(≤ 24 h), covering the chunk's segment, **and** either carrying
+the sampled `(leaf_index, leaf, proof)` responses — which the
+census re-derives the sample for (`epoch.challenge_indices`),
+re-verifies against the caller-supplied file root, and recomputes
+`responses_digest` over, so a forged/arbitrary digest fails — or
+carrying a challenger attestation (Ed25519 signature over the
+canonical transcript payload including the digest) from a key on
+the caller's `trusted_challengers` allowlist. **Self-attestation
+counts for nothing**: the attester must not be the holder
+(challenger PeerId/pubkey ≠ holder peer, enforced at mint and at
+verify), even if the holder's key is allowlisted. If both paths
+are present, both must verify. Stale, future, below-floor-count,
+self-attested, mis-bound
+(other peer/range/epoch-seed), unauthenticated, or
+unverifiable-without-root/allowlist transcripts count for nothing;
+no transcripts / no epoch seed / no `now` fails closed. The
+builder likewise refuses to mint a bare-digest, below-floor-count,
+or self-attested transcript.
 
 A component of *n* contributes **√n** (`PROPOSED` exponent): 1→1.0,
 2→1.41, 4→2.0, 7→2.65, 49→7.0. Concave, so splitting one operator into
@@ -141,7 +220,7 @@ valid supply. The artifact is divided into blocks (default 1024 chunks =
 rendezvous hashing against the peer:
 
 ```
-u     = H("modelnet/1/rendezvous" ‖ peerId ‖ artifactId ‖ file ‖ blockLo)
+u     = H("modelnet/1/rendezvous" ‖ len‖peerId ‖ len‖artifactId ‖ file ‖ blockLo)
 score = −ln(u) / (1 + 9 · blockRarity)        # lower wins; PROPOSED bias
 ```
 
@@ -190,7 +269,8 @@ acceptance tick (early cheap acceptors are not repriced up). Two
 exclusions are structural, not simulated politeness:
 
 - existing holders of the range cannot sell back a copy already counted;
-- askers sharing a diversity component (payout / /24 / operator hint)
+- askers sharing an observer-measured diversity component (observed
+  /24 / ASN / operator hint; self-reported payout/addrs never count)
   count once — a repair "filled" by one operator wearing seven PeerIds
   is not filled, and the simulation refuses to call it filled;
 - duplicate asks from the **same PeerId** count once (gate H5) — one
@@ -204,32 +284,33 @@ asserts end-to-end.
 
 ## 6. Honest limits
 
-- **Claims, not custody — arithmetic only (gate H2).** The census counts
-  signed statements. A peer can claim ranges it does not hold at zero
-  cost until §5.3 possession challenges and bonds exist (Lane 5).
-  Payment must never trust this census directly — only the verified
-  transcripts behind it (SPEC §5.7). `in_custody()` passing means the
-  arithmetic over claims reached target; it is not evidence of custody
-  and must not be quoted as such outside the prototype.
-- **The Sybil discount is voluntary.** Measured at the v0.3 gate, all of
-  these reach effective 7.0 / `in_custody() == True` for one operator:
-  (a) seven PeerIds, empty payout, no addrs; (b) seven PeerIds
-  advertising *fabricated* distinct public /24s — statement addrs are
-  self-reported and checked against nothing, so no IP rotation is even
-  needed, just lying; (c) one real /24 with addr-format opt-outs
-  (uppercase `/IP4/…`, leading-zero octets, `/dns4/…`, reordered
-  components, `/p2p-circuit` suffix) dodging the prefix key; (d) payout
-  rotation — linking only triggers on a *shared* payout. So
-  `in_custody`, rarity, and repair sizing are attacker-controlled
-  numbers until observer-side hints exist. Closing that needs
-  observer-measured data from a live transport — observed connection
-  address (one per peer, never the self-reported list), ASN, uptime
-  correlation — which Lane 3's node will have and this prototype does
-  not. `operator_hints` is the seam where that data plugs in. Until
-  then the discount catches lazy Sybils, not determined ones, and every
-  custody-shaped number must be read that way. What the discount *does*
-  now guarantee (H1) is the other direction: no single statement can
-  collapse honest holders' effective count by bridging them.
+- **Evidence inputs do not exist live yet.** The census now *requires*
+  observer-measured hints and possession transcripts for custody, but
+  no live transport observer or challenger feeds them yet — in tests
+  they are constructed fixtures. Until Lane 3's node supplies observed
+  connection addresses/ASNs and §5.3 challenges produce transcripts,
+  `in_custody()` will (correctly) return False for every real artifact,
+  and only `arithmetic_in_custody()` / rarity / repair sizing — all
+  arithmetic over claims + whatever hints are supplied — are usable.
+  Payment must never trust the arithmetic census directly, only
+  verified transcripts behind it (SPEC §5.7).
+- **Arithmetic counts remain claim-shaped.** Without observer hints,
+  every claimant is a singleton component: fabricated holders inflate
+  the arithmetic effective count, suppress repair jobs, and deflate
+  rarity. That is exactly why the arithmetic predicate is named as
+  such and custody requires evidence. Conversely, an observer who
+  *withholds* hints for honest holders overstates their diversity in
+  the arithmetic — hints are only as honest as the observer, and two
+  observers will disagree (local view, below).
+- **Transcript trust boundary.** Response-carrying transcripts are
+  re-verified by the census itself (sample, proofs, digest), so no
+  challenger trust is needed on that path. Attestation-path
+  transcripts trust the allowlisted challenger key to have verified
+  responses before signing; a compromised or lazy allowlisted
+  challenger defeats that path, which is why the allowlist is an
+  explicit caller input with no default. Settlement should still
+  commit transcripts in the epoch bundle (transcriptsRoot) so
+  issuance is auditable.
 - **Reachability is not counted.** A replica nobody can fetch from
   (relay-only, churning) is weaker custody than a direct one
   (TRANSPORT.md §5). The census does not yet weight by reachability

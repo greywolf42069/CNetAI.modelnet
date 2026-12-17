@@ -38,8 +38,8 @@ func vectorIdentity(t *testing.T) *identity.Identity {
 
 func TestPythonVectorByteIdentical(t *testing.T) {
 	id := vectorIdentity(t)
-	if hex.EncodeToString(id.Pub) != vectorPub {
-		t.Fatalf("pubkey mismatch: %x", id.Pub)
+	if hex.EncodeToString(id.Pub()) != vectorPub {
+		t.Fatalf("pubkey mismatch: %x", id.Pub())
 	}
 	if id.PeerIDString() != vectorPeerID {
 		t.Fatalf("peer id mismatch: %s", id.PeerIDString())

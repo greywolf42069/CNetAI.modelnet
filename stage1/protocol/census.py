@@ -13,16 +13,27 @@ inputs so any node deriving a census from the same statement set gets the
 same answer, and so the whole lane is testable against ground truth in a
 controlled swarm before a single real peer exists.
 
-ARITHMETIC-ONLY CUSTODY (v0.3 gate H2): the effective count and the
-in_custody() predicate are arithmetic over self-reported claims. Seven
-free PeerIds with empty payout and no addresses — or fabricated distinct
-/24s, which are never checked against anything — reach effective 7.0 and
-in_custody() == True for one operator. Effective count is therefore NOT
-custody evidence, and no downstream consumer (epoch scoring, repair
-escrow, any public claim) may treat it as such until diversity hints are
-observer-measured (observed connection address / ASN / uptime) and
-possession is challenge-verified. The word "custody" must not leave this
-prototype until then. See CENSUS.md §6.
+CUSTODY EVIDENCE (v0.3 gate H2, fixed): diversity comes ONLY from
+observer-measured hints (observed connection address / ASN / operator
+cluster, supplied by the observer — transport.canonical_observed_addr_key
+normalizes or rejects format variants). Self-reported statement addrs
+and payout addresses NEVER create diversity: fabricated distinct /24s
+and payout rotation are free, so they count for nothing here. The
+arithmetic counts (raw / effective / rarity) remain arithmetic over
+claims + observer hints. The custody predicate is stricter in both
+halves: a holder counts toward in_custody() ONLY with (a) a real
+observer diversity key — no hint, a private-IP hint, or a relay hint
+produce no key and count for NOTHING (absence of diversity evidence
+is not perfect diversity) — and (b) a fresh AUTHENTICATED possession
+transcript: either the sampled leaf+proof responses themselves,
+re-verified here against the file root with responses_digest
+recomputed over them, or a challenger attestation signed by a key
+on the caller's trusted_challengers allowlist. A transcript minted
+with an arbitrary responses_digest and no challenge ever run fails.
+Seven empty or fabricated identities fail it. arithmetic_in_custody()
+is the old claims-only predicate, kept under an honest name for
+simulation/repair sizing; it is NOT custody evidence and must not
+be quoted as such. See CENSUS.md §6.
 
 The three counts, kept distinct everywhere (conflating them is how fake
 custody happens):
@@ -30,12 +41,14 @@ custody happens):
   * raw count       — distinct PeerIds claiming a chunk. Ground-truth
                       checkable; also trivially Sybil-inflated.
   * effective count — raw holders grouped into diversity components
-                      (shared payout address, shared public /24 (v6 /64),
-                      or a shared observer-supplied operator hint); a
+                      by OBSERVER-measured hints only (observed /24 or
+                      /64, ASN, operator cluster); self-reported addrs
+                      and payout never link or unlink anyone. A
                       component of n holders contributes sqrt(n), not n.
-                      Custody, under-replication, and rarity are computed
-                      on the effective count. See diversity_keys() for
-                      exactly what does and does not link two peers.
+                      Under-replication and rarity are computed on the
+                      effective count; custody additionally requires
+                      possession transcripts (in_custody). See
+                      diversity_keys() for exactly what links two peers.
   * rarity          — scarcity weight in [0, 1]: 0 at/above target, rising
                       quadratically as effective count falls to 0. This is
                       the §5.7 chunkWeight shape; it is an input to Lane 5
@@ -50,10 +63,11 @@ bonds, and proof-of-service are explicitly out of scope here (CENSUS.md).
 """
 
 import hashlib
-import ipaddress
 import math
 from dataclasses import dataclass
 
+from . import epoch as _epoch
+from . import merkle as _merkle
 from . import transport as _transport
 from .merkle import LEAF_SIZE
 
@@ -90,119 +104,117 @@ class CensusError(ValueError):
     pass
 
 
+# Bounds for typed validation (LOW): every public entry point raises
+# CensusError — never a raw OverflowError from to_bytes, never a float
+# money path — on negative / huge / non-int epoch, target, rates.
+MAX_TARGET = 1 << 20
+MAX_EPOCH = (1 << 64) - 1
+MAX_RATE = (1 << 256) - 1       # wei-denominated rates fit uint256
+MAX_CLOCK_TICKS = 2_000_000     # clock_rate loop cap (see clock_rate)
+MAX_TRANSCRIPT_TTL = 24 * 3600
+MAX_CHALLENGE_COUNT = 10_000
+# Transcript-strength floor (LOW, audit FINAL2 §3): a 1- or 2-leaf
+# sample satisfying custody for a large range was unenforced caller
+# policy. The predicate now enforces challenge_count >= 3
+# (PROPOSED floor — settlement may pin a higher count, never a
+# lower one; storing fraction p passes with probability ~p^count,
+# so 3 is a floor against degenerate transcripts, not a strength
+# claim). Enforced at mint (possession_challenge_seed /
+# build_possession_transcript) and at verify (transcript_valid),
+# so a hand-built low-count transcript is not evidence either.
+MIN_CHALLENGE_COUNT = 3
+
+
+def _check_int(name, value, lo, hi):
+    if not isinstance(value, int) or isinstance(value, bool) \
+            or not lo <= value <= hi:
+        raise CensusError(f"{name} must be an int in [{lo}, {hi}], "
+                          f"got {value!r}")
+    return value
+
+
+def _check_target(target):
+    return _check_int("target", target, 1, MAX_TARGET)
+
+
+def _lp(data):
+    """Length-prefixed field for hashing: variable-length ids can never
+    collide across field boundaries (LOW)."""
+    data = bytes(data)
+    return len(data).to_bytes(8, "big") + data
+
+
 # --------------------------------------------------------------------------
-# Diversity keys — the Sybil discount heuristic, in full.
+# Diversity keys — observer-measured ONLY (v0.3 gate H2).
 #
-# A holder carries up to three diversity keys:
-#   * an operator hint supplied by the *observer* (operator_hints mapping,
-#     e.g. ASN or correlated-uptime cluster id from Lane 3 observation).
-#     Hints are never read from the statement itself — self-reported
-#     diversity is worthless (SPEC §5.5: "as observed, never self-reported").
-#   * payout address (non-empty): one operator collecting for many PeerIds
-#     is the cheapest Sybil tell there is (SPEC §5.5 names it first).
-#   * ONE public IPv4 /24 or IPv6 /64, from the first *direct* multiaddr
-#     in the statement that carries one: one rack / one VPS subnet
-#     fronting many PeerIds. At most one addr key per peer, ever — see
-#     the anti-bridging rule below.
+# A holder's diversity keys come exclusively from hints the OBSERVER
+# measured: the address the connection actually arrived from (canonical
+# /24 or /64 via transport.canonical_observed_addr_key, which
+# normalizes uppercase/leading-zero/reordered variants and rejects
+# dns-only/relay/private/malformed hints), an ASN, or an operator /
+# uptime cluster id. Self-reported statement fields NEVER create
+# diversity — not the addr list (fabricated distinct /24s are free),
+# not the payout address (rotation is free, and claiming a victim's
+# payout must not link anyone to the victim). diversity_keys() ignores
+# the statement entirely; it is kept in the signature so call sites
+# cannot accidentally pass statement data as a hint.
 #
 # ANTI-BRIDGING (v0.3 gate H1): linkage is NOT transitive union-find.
-# Each holder joins exactly ONE component, chosen by its highest-priority
-# key that at least one other holder shares (observer hint > payout >
-# addr prefix; a key nobody else shares links nothing). One statement
-# therefore cannot merge other holders into each other: an attacker
-# listing addrs inside seven honest holders' /24s contributes one addr
-# key and joins one honest component (effective 6 + sqrt(2), custody
-# arithmetic intact), instead of collapsing all seven into sqrt(8).
-# Likewise a peer carrying both a payout key and an addr key bridges
-# neither group into the other — it sits in one. The cost, stated
-# plainly: genuine chain linkage (A shares payout with B, B shares /24
-# with C) is discounted less than transitive closure would. That errs
-# toward a higher effective count, which is exactly why effective count
-# is arithmetic only, not custody evidence (H2, module docstring).
+# Each holder joins exactly ONE component, chosen by its
+# highest-priority observer key that at least one other holder shares
+# (operator > asn > observed net; DNS never keys — gate G1 — and
+# a key nobody else shares links
+# nothing). No holder can merge two other holders' components. The
+# cost, stated plainly: genuine chain linkage (A shares ASN with B, B
+# shares /24 with C) is discounted less than transitive closure would.
 #
-# Deliberately NOT linking:
-#   * relay addresses (/p2p-circuit): the IP is the relay's, shared by
-#     unrelated NATed peers by design. Counting it would punish exactly
-#     the home-node supply §5.7 wants.
-#   * private / loopback / link-local / CGNAT addresses: 192.168.1.0/24
-#     is a million different households, not one operator.
-#   * absence of evidence: a peer with no payout and no direct address
-#     forms its own component and counts a full 1.0. That is a known,
-#     documented bypass (omit hints, dodge the discount) — closing it
-#     requires observer-side address/ASN data from a live transport,
-#     which this prototype does not have. See CENSUS.md honest limits.
+# Absence of observer evidence: a peer with no hint (or only a
+# rejected private/relay hint) forms its own component and counts
+# 1.0 in the ARITHMETIC effective count — repair sizing only. It
+# counts for NOTHING in in_custody(): custody requires a non-empty
+# observer diversity key per counted holder, so one machine behind
+# one NAT/relay answering under 7 PeerIds is not 7 copies.
 #
 # A component of n holders contributes sqrt(n) effective replicas:
 # 1 -> 1.0, 2 -> 1.41, 4 -> 2.0, 7 -> 2.65, 49 -> 7.0. Concave, so
 # splitting one operator into more PeerIds buys ever less census, but
-# never zero — a genuinely large honest operator (university, co-op)
-# still counts for something. The exponent is a PROPOSED parameter.
+# never zero. The exponent is a PROPOSED parameter.
 # --------------------------------------------------------------------------
 
-_NON_OPERATOR_V4 = [ipaddress.ip_network(n) for n in (
-    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",   # RFC 1918
-    "127.0.0.0/8", "169.254.0.0/16",                    # loopback, link-local
-    "100.64.0.0/10",                                    # CGNAT shared space
-    "0.0.0.0/8",
-)]
-_NON_OPERATOR_V6 = [ipaddress.ip_network(n) for n in (
-    "::1/128", "fe80::/10", "fc00::/7", "::/128",
-)]
-
-
-def _addr_prefix_key(addr):
-    """Diversity key for one multiaddr string, or None if the address
-    carries no operator signal (relay, private, dns, malformed)."""
-    if not isinstance(addr, str) or "/p2p-circuit" in addr:
-        return None
-    parts = addr.split("/")
-    # ['', 'ip4', 'a.b.c.d', 'tcp', '4001', ...]
-    if len(parts) < 3:
-        return None
-    proto, host = parts[1], parts[2]
-    try:
-        if proto == "ip4":
-            ip = ipaddress.IPv4Address(host)
-            if any(ip in net for net in _NON_OPERATOR_V4):
-                return None
-            return ("net4", str(ipaddress.IPv4Network(
-                (int(ip) & 0xFFFFFF00, 24))))
-        if proto == "ip6":
-            ip = ipaddress.IPv6Address(host)
-            if any(ip in net for net in _NON_OPERATOR_V6):
-                return None
-            return ("net6", str(ipaddress.IPv6Network(
-                (int(ip) & (((1 << 64) - 1) << 64), 64))))
-    except ValueError:
-        return None
-    return None
+@dataclass(frozen=True)
+class ObserverHint:
+    """Observer-measured diversity evidence for one peer. Every field
+    is measured by the observing node (connection source address, ASN
+    lookup, uptime/operator clustering) — never copied from the peer's
+    statement. Any subset may be present."""
+    observed_addr: str = None    # multiaddr or bare IP, as observed
+    asn: str = None              # e.g. "AS64500"
+    operator: str = None         # operator / uptime cluster id
 
 
 def diversity_keys(stmt, operator_hint=None):
-    """Diversity keys for one statement's peer: at most one operator-hint
-    key, one payout key, and ONE addr-prefix key (the first direct public
-    multiaddr that carries one; the rest of the self-reported addr list
-    is ignored for diversity). The one-addr cap is the H1 anti-bridging
-    rule: a statement listing addrs in many /24s must not link those
-    /24s' holders to each other. operator_hint is observer-supplied
-    (ASN, uptime cluster, ...); it is never taken from the statement."""
-    keys = set()
-    payout = stmt.get("payout") or b""
-    if payout:
-        keys.add(("payout", bytes(payout)))
-    for addr in stmt.get("addrs") or ():
-        key = _addr_prefix_key(addr)
-        if key is not None:
-            keys.add(key)
-            break           # one addr key per peer — never bridge /24s
-    if operator_hint:
-        keys.add(("operator", str(operator_hint)))
-    return keys
+    """Diversity keys for one peer: observer-hint keys ONLY.
+
+    `stmt` is accepted for call-site compatibility and deliberately
+    ignored — its self-reported addrs and payout create no diversity
+    (H2). `operator_hint` is an ObserverHint, a dict with
+    observed_addr/asn/operator, a multiaddr/IP string (observed
+    address), an "ASnnnn" string, an operator cluster id string, or a
+    list/tuple/set of those. Malformed observed addrs are rejected as
+    hints by the strict canonical parser (transport module). Bare-
+    string dispatch is an allowlist (gates H3-1/H4-1): only a token
+    matching ^[A-Za-z0-9][A-Za-z0-9_-]*$ classifies as operator/ASN;
+    every other string (addr-shaped in any alphabet, whitespace or
+    zero-width anywhere, empty) routes to that parser, fail-closed,
+    and non-string scalars (bytes, int, ...) yield no key. Exotic
+    operator ids use the explicit `operator` field. A single-label
+    token ("node1") is indistinguishable from an operator id and
+    stays a caller assertion."""
+    return _transport.observer_hint_keys(operator_hint)
 
 
-# Component-assignment priority: observer-measured hint beats the
-# self-reported payout claim, which beats the self-reported addr prefix.
-_KEY_PRIORITY = {"operator": 0, "payout": 1, "net4": 2, "net6": 2}
+# Component-assignment priority among observer-measured keys.
+_KEY_PRIORITY = {"operator": 0, "asn": 1, "net4": 2, "net6": 2}
 
 
 def effective_count(holders, keys_by_peer):
@@ -237,12 +249,356 @@ def effective_count(holders, keys_by_peer):
     return sum(math.sqrt(n) for n in sizes.values())
 
 
+# Honest alias: this is arithmetic over claims + observer hints. It is
+# not, by itself, custody evidence — see Census.in_custody.
+arithmetic_effective_count = effective_count
+
+
+# --------------------------------------------------------------------------
+# Possession transcripts (H2): the evidence half of custody.
+#
+# A transcript records that a verifier challenged `peer` for leaves in
+# [range_lo, range_hi) of one file, sampled from a challenge seed bound
+# to (epoch seed material, artifact, peer, file, range, count), and
+# verified `challenge_count` (>= MIN_CHALLENGE_COUNT) responses at
+# `verified_at`. Authentication is mandatory — a bare
+# responses_digest assertion is NOT evidence (anyone can mint one
+# with 0x00..00 and no challenge ever run). A transcript counts only
+# via one of two verifiable paths:
+#
+#   1. Response data: `responses` carries the sampled
+#      (leaf_index, leaf_bytes, proof) tuples. The census re-derives
+#      the sampled indices from the seed (epoch.challenge_indices,
+#      hash-counter sampling), re-verifies every proof against the
+#      caller-supplied file root, and recomputes responses_digest
+#      over the exact response bytes — a forged/arbitrary digest, a
+#      wrong leaf, or a proof for another tree fails.
+#   2. Challenger attestation: `challenger_pubkey` +
+#      `challenger_signature` (Ed25519) over the canonical transcript
+#      payload including responses_digest, where the pubkey is on
+#      the caller's trusted_challengers allowlist. The challenger
+#      verified the responses off-census and stakes its key on it;
+#      an unlisted or unsigned attestation counts for nothing, and
+#      neither does SELF-attestation: the attester must not be the
+#      holder (challenger PeerId / pubkey != holder peer, enforced
+#      at mint and at verify — LOW).
+#
+# If both paths are present, both must verify (fail closed).
+# --------------------------------------------------------------------------
+
+_TRANSCRIPT_DOMAIN = b"modelnet/1/possession-challenge\x00"
+_RESPONSES_DOMAIN = b"modelnet/1/possession-responses\x00"
+_ATTESTATION_DOMAIN = b"modelnet/1/possession-attestation\x00"
+
+
+@dataclass(frozen=True)
+class PossessionTranscript:
+    peer: bytes
+    artifact_id: bytes
+    file_index: int
+    range_lo: int
+    range_hi: int
+    challenge_seed: bytes
+    challenge_count: int
+    verified_at: int
+    expires_at: int
+    responses_digest: bytes     # commitment to the verified responses
+    # Authentication (at least one path required for custody):
+    responses: tuple = ()       # ((leaf_index, leaf_bytes, proof), ...)
+    challenger_pubkey: bytes = b""    # Ed25519 pubkey, attestation path
+    challenger_signature: bytes = b""
+
+
+def possession_challenge_seed(epoch_seed, artifact_id, peer, file_index,
+                              range_lo, range_hi, challenge_count):
+    """Challenge seed bound to one assignment (length-prefixed fields,
+    LOW): replaying a transcript across peers, artifacts, ranges,
+    counts, or epoch seeds changes the seed and fails verification."""
+    if not isinstance(epoch_seed, (bytes, bytearray)) \
+            or not 16 <= len(epoch_seed) <= 64:
+        raise CensusError("epoch_seed must be 16..64 bytes")
+    if not isinstance(artifact_id, (bytes, bytearray)) \
+            or len(artifact_id) != 32:
+        raise CensusError("artifact_id must be 32 bytes")
+    _check_int("file_index", file_index, 0, _transport.MAX_FILES_PER_ARTIFACT - 1)
+    _check_int("range_lo", range_lo, 0, _transport.MAX_LEAVES_PER_FILE)
+    _check_int("range_hi", range_hi, 0, _transport.MAX_LEAVES_PER_FILE)
+    if range_hi <= range_lo:
+        raise CensusError("transcript range must be non-empty")
+    _check_int("challenge_count", challenge_count,
+               MIN_CHALLENGE_COUNT, MAX_CHALLENGE_COUNT)
+    return hashlib.sha256(
+        _TRANSCRIPT_DOMAIN + _lp(epoch_seed) + _lp(artifact_id)
+        + _lp(peer) + file_index.to_bytes(8, "big")
+        + range_lo.to_bytes(8, "big") + range_hi.to_bytes(8, "big")
+        + challenge_count.to_bytes(8, "big")).digest()
+
+
+def sampled_leaf_indices(challenge_seed, challenge_count,
+                         range_lo, range_hi):
+    """The deterministic sample a transcript's responses must match:
+    epoch.challenge_indices (hash-counter rejection sampling) over
+    the transcript range, seeded by the bound challenge seed."""
+    return _epoch.challenge_indices(
+        bytes(challenge_seed), challenge_count, [(range_lo, range_hi)])
+
+
+def _norm_responses(responses, challenge_count, range_lo, range_hi):
+    """Validate + normalize response tuples, or None if malformed.
+    Bounds: exactly challenge_count responses, leaf <= LEAF_SIZE,
+    proof <= MAX_PROOF_LENGTH 32-byte hashes, index inside range."""
+    if not isinstance(responses, (list, tuple)) \
+            or len(responses) != challenge_count:
+        return None
+    out = []
+    for r in responses:
+        try:
+            idx, leaf, proof = r
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(idx, int) or isinstance(idx, bool) \
+                or not range_lo <= idx < range_hi:
+            return None
+        if not isinstance(leaf, (bytes, bytearray)) \
+                or len(leaf) > LEAF_SIZE:
+            return None
+        if not isinstance(proof, (list, tuple)) \
+                or len(proof) > _merkle.MAX_PROOF_LENGTH \
+                or not all(isinstance(h, (bytes, bytearray))
+                           and len(h) == 32 for h in proof):
+            return None
+        out.append((idx, bytes(leaf), tuple(bytes(h) for h in proof)))
+    return tuple(out)
+
+
+def responses_digest_for(peer, artifact_id, file_index, range_lo,
+                         range_hi, challenge_seed, challenge_count,
+                         responses):
+    """Canonical commitment over the exact verified responses,
+    bound to the assignment. The census recomputes this; a digest
+    that does not match the carried responses is a forgery."""
+    h = hashlib.sha256()
+    h.update(_RESPONSES_DOMAIN)
+    for field in (peer, artifact_id, challenge_seed):
+        h.update(_lp(field))
+    for v in (file_index, range_lo, range_hi, challenge_count):
+        h.update(v.to_bytes(8, "big"))
+    for idx, leaf, proof in responses:
+        h.update(idx.to_bytes(8, "big"))
+        h.update(_lp(leaf))
+        h.update(len(proof).to_bytes(8, "big"))
+        for node in proof:
+            h.update(_lp(node))
+    return h.digest()
+
+
+def possession_attestation_payload(peer, artifact_id, file_index,
+                                   range_lo, range_hi, challenge_seed,
+                                   challenge_count, verified_at,
+                                   expires_at, responses_digest):
+    """Canonical bytes a challenger signs to attest it verified the
+    responses behind responses_digest for this exact assignment."""
+    h = hashlib.sha256()
+    h.update(_ATTESTATION_DOMAIN)
+    for field in (peer, artifact_id, challenge_seed, responses_digest):
+        h.update(_lp(field))
+    for v in (file_index, range_lo, range_hi, challenge_count,
+              verified_at, expires_at):
+        h.update(v.to_bytes(8, "big"))
+    return h.digest()
+
+
+def build_possession_transcript(peer, artifact_id, file_index, range_lo,
+                                range_hi, *, epoch_seed, challenge_count,
+                                verified_at, ttl, responses=None,
+                                responses_digest=None,
+                                challenger_identity=None, file_root=None,
+                                file_leaf_count=None):
+    """Mint an AUTHENTICATED transcript. Supply either:
+      * `responses` — the sampled (index, leaf, proof) tuples; the
+        digest is computed from them (a supplied responses_digest
+        must match it exactly), indices must equal the deterministic
+        sample, and if file_root/file_leaf_count are given every
+        proof is verified here too; or
+      * `responses_digest` + `challenger_identity` (a
+        transport.PeerIdentity) — the challenger signs an
+        attestation over the digest of responses it verified.
+    A bare arbitrary digest with neither responses nor a challenger
+    signature is refused at mint time, and counts for nothing at
+    census time even if hand-constructed. challenge_count must be
+    >= MIN_CHALLENGE_COUNT, and a challenger attesting for its own
+    peer id (self-attestation) is refused at mint time."""
+    _check_int("verified_at", verified_at, 0, MAX_EPOCH)
+    _check_int("ttl", ttl, 1, MAX_TRANSCRIPT_TTL)
+    seed = possession_challenge_seed(
+        epoch_seed, artifact_id, peer, file_index, range_lo, range_hi,
+        challenge_count)
+    norm = ()
+    if responses is not None:
+        norm = _norm_responses(responses, challenge_count,
+                               range_lo, range_hi)
+        if norm is None:
+            raise CensusError("malformed challenge responses")
+        if [r[0] for r in norm] != sampled_leaf_indices(
+                seed, challenge_count, range_lo, range_hi):
+            raise CensusError(
+                "responses do not match the deterministic sample")
+        digest = responses_digest_for(
+            peer, artifact_id, file_index, range_lo, range_hi, seed,
+            challenge_count, norm)
+        if responses_digest is not None \
+                and bytes(responses_digest) != digest:
+            raise CensusError(
+                "responses_digest does not commit to the responses")
+        if file_root is not None:
+            if file_leaf_count is None or not all(
+                    _merkle.verify_proof(file_root, leaf, idx, proof,
+                                         file_leaf_count)
+                    for idx, leaf, proof in norm):
+                raise CensusError(
+                    "challenge response proof does not verify")
+    elif responses_digest is not None:
+        if not isinstance(responses_digest, (bytes, bytearray)) \
+                or len(responses_digest) != 32:
+            raise CensusError("responses_digest must be 32 bytes")
+        digest = bytes(responses_digest)
+        if challenger_identity is None:
+            raise CensusError(
+                "unauthenticated transcript refused: supply responses "
+                "or a challenger_identity attestation")
+    else:
+        raise CensusError(
+            "unauthenticated transcript refused: supply responses "
+            "or responses_digest + challenger_identity")
+    pubkey, signature = b"", b""
+    if challenger_identity is not None:
+        if bytes(peer) in (challenger_identity.peer_id,
+                           challenger_identity.pubkey):
+            raise CensusError(
+                "self-attestation refused: challenger is the holder")
+        payload = possession_attestation_payload(
+            peer, artifact_id, file_index, range_lo, range_hi, seed,
+            challenge_count, verified_at, verified_at + ttl, digest)
+        pubkey = challenger_identity.pubkey
+        signature = challenger_identity.sign(payload)
+    return PossessionTranscript(
+        peer=bytes(peer), artifact_id=bytes(artifact_id),
+        file_index=file_index, range_lo=range_lo, range_hi=range_hi,
+        challenge_seed=seed, challenge_count=challenge_count,
+        verified_at=verified_at, expires_at=verified_at + ttl,
+        responses_digest=digest, responses=norm,
+        challenger_pubkey=pubkey, challenger_signature=signature)
+
+
+def _transcript_authenticated(t, file_roots, file_leaf_counts,
+                              trusted_challengers):
+    """True iff at least one authentication path verifies, and every
+    path present verifies. Response data needs the file root;
+    attestation needs the challenger on the allowlist."""
+    has_responses = bool(getattr(t, "responses", ()))
+    has_attestation = bool(getattr(t, "challenger_pubkey", b"")
+                           or getattr(t, "challenger_signature", b""))
+    if not has_responses and not has_attestation:
+        return False            # bare digest assertion: not evidence
+    if has_responses:
+        norm = _norm_responses(t.responses, t.challenge_count,
+                               t.range_lo, t.range_hi)
+        if norm is None:
+            return False
+        if [r[0] for r in norm] != sampled_leaf_indices(
+                t.challenge_seed, t.challenge_count,
+                t.range_lo, t.range_hi):
+            return False
+        if responses_digest_for(
+                t.peer, t.artifact_id, t.file_index, t.range_lo,
+                t.range_hi, t.challenge_seed, t.challenge_count,
+                norm) != bytes(t.responses_digest):
+            return False
+        root = None
+        if isinstance(file_roots, dict):
+            root = file_roots.get(t.file_index)
+        elif isinstance(file_roots, (list, tuple)) \
+                and 0 <= t.file_index < len(file_roots):
+            root = file_roots[t.file_index]
+        if root is None or file_leaf_counts is None \
+                or not 0 <= t.file_index < len(file_leaf_counts):
+            return False        # cannot re-verify: fail closed
+        leaf_count = file_leaf_counts[t.file_index]
+        if not all(_merkle.verify_proof(root, leaf, idx, proof,
+                                        leaf_count)
+                   for idx, leaf, proof in norm):
+            return False
+    if has_attestation:
+        trusted = {bytes(k) for k in (trusted_challengers or ())
+                   if isinstance(k, (bytes, bytearray))
+                   and len(k) == 32}
+        if bytes(t.challenger_pubkey) not in trusted:
+            return False
+        # Self-attestation is not evidence (LOW): the attester must
+        # not be the holder, even if its key is allowlisted. Holder
+        # peer ids are libp2p PeerIds derived from the pubkey; also
+        # reject a holder field carrying the raw pubkey itself.
+        if bytes(t.peer) in (bytes(t.challenger_pubkey),
+                             _transport.peer_id_bytes(
+                                 bytes(t.challenger_pubkey))):
+            return False
+        payload = possession_attestation_payload(
+            t.peer, t.artifact_id, t.file_index, t.range_lo,
+            t.range_hi, t.challenge_seed, t.challenge_count,
+            t.verified_at, t.expires_at, bytes(t.responses_digest))
+        if not _transport.ed25519_verify(
+                bytes(t.challenger_pubkey), payload,
+                bytes(t.challenger_signature)):
+            return False
+    return True
+
+
+def transcript_valid(t, artifact_id, epoch_seed, now, file_roots=None,
+                     file_leaf_counts=None, trusted_challengers=()):
+    """Binding + freshness + AUTHENTICATION check for one transcript.
+    Never raises: malformed, mis-bound, zero-count, future, stale,
+    or unauthenticated (bare/forged digest, unlisted challenger)
+    transcripts are simply not evidence."""
+    try:
+        if not isinstance(t, PossessionTranscript):
+            return False
+        if bytes(t.artifact_id) != bytes(artifact_id):
+            return False
+        if not isinstance(t.responses_digest, (bytes, bytearray)) \
+                or len(t.responses_digest) != 32:
+            return False
+        if not isinstance(now, int) or isinstance(now, bool):
+            return False
+        _check_int("verified_at", t.verified_at, 0, MAX_EPOCH)
+        _check_int("expires_at", t.expires_at, 0, MAX_EPOCH)
+        # Strength floor, checked before seed binding so a low-count
+        # transcript is not evidence however it was constructed.
+        _check_int("challenge_count", t.challenge_count,
+                   MIN_CHALLENGE_COUNT, MAX_CHALLENGE_COUNT)
+        if not t.verified_at <= now < t.expires_at:
+            return False
+        if t.expires_at - t.verified_at > MAX_TRANSCRIPT_TTL:
+            return False
+        expected = possession_challenge_seed(
+            epoch_seed, t.artifact_id, t.peer, t.file_index,
+            t.range_lo, t.range_hi, t.challenge_count)
+        if not isinstance(t.challenge_seed, (bytes, bytearray)) \
+                or bytes(t.challenge_seed) != expected:
+            return False
+        return _transcript_authenticated(
+            t, file_roots, file_leaf_counts, trusted_challengers)
+    except (CensusError, TypeError, ValueError, OverflowError):
+        return False
+
+
 def rarity_score(effective, target=DEFAULT_TARGET):
     """Scarcity weight of a chunk in [0, 1] (SPEC §5.7 chunkWeight shape):
     0 at/above target, 1 at zero replicas, quadratic in between so the
     last missing copies are worth steeply more than the first surplus."""
-    if target <= 0:
-        raise CensusError("target must be positive")
+    _check_target(target)
+    if not isinstance(effective, (int, float)) \
+            or isinstance(effective, bool) or effective != effective:
+        raise CensusError("effective must be a number")
     if effective >= target:
         return 0.0
     frac = (target - max(effective, 0.0)) / target
@@ -322,12 +678,24 @@ class Census:
     per-leaf views are materialized only on request."""
 
     def __init__(self, artifact_id, file_leaf_counts, segments_by_file,
-                 statements, rejected=0):
+                 statements, rejected=0, keys_by_peer=None,
+                 possession_transcripts=(), challenge_epoch_seed=None,
+                 file_roots=None, trusted_challengers=()):
         self.artifact_id = bytes(artifact_id)
         self.file_leaf_counts = tuple(file_leaf_counts)
         self._segments = segments_by_file     # file_index -> [Segment]
         self.statements = tuple(statements)   # deduped, counted statements
         self.rejected = rejected              # envelopes refused upstream
+        self._keys_by_peer = dict(keys_by_peer or {})
+        self.possession_transcripts = tuple(possession_transcripts)
+        self.challenge_epoch_seed = challenge_epoch_seed
+        # Custody authentication inputs: file Merkle roots (list by
+        # file_index or {file_index: root}) for re-verifying carried
+        # challenge responses, and the challenger pubkey allowlist
+        # for attestation-path transcripts. Absent both, no
+        # transcript authenticates and in_custody fails closed.
+        self.file_roots = file_roots
+        self.trusted_challengers = tuple(trusted_challengers or ())
 
     # -- basic views -------------------------------------------------------
 
@@ -374,15 +742,83 @@ class Census:
             return 0, 0.0
         return min(s.raw for s in segs), min(s.effective for s in segs)
 
-    def in_custody(self, target=DEFAULT_TARGET):
-        """Arithmetic predicate ONLY (H2): minimum per-chunk *effective*
-        count reaches target, over self-reported claims. This is not
-        custody evidence — seven free PeerIds satisfy it (module
-        docstring) — and must not be quoted outside the prototype as
-        "the artifact is in custody" until observer-measured diversity
-        hints and possession challenges exist. Raw custody is
-        deliberately not offered as a predicate either."""
+    def arithmetic_in_custody(self, target=DEFAULT_TARGET):
+        """Claims-only predicate: minimum per-chunk effective count
+        (observer-hint diversity over signed claims) reaches target.
+        This is arithmetic for simulation/repair sizing, NOT custody
+        evidence — seven fabricated identities with no bytes satisfy
+        it. Use in_custody() for the evidence predicate."""
+        _check_target(target)
         return self.total_chunks > 0 and self.min_counts()[1] >= target
+
+    def verified_effective_counts(self, now, transcripts=None,
+                                  epoch_seed=None, file_roots=None,
+                                  trusted_challengers=None):
+        """Per-segment effective count over holders who EACH carry
+        (a) a non-empty observer diversity key — no hint / private /
+        relay hints count for nothing here, however many PeerIds
+        share them — and (b) a fresh AUTHENTICATED possession
+        transcript covering the segment (carried responses
+        re-verified against file_roots, or an allowlisted
+        challenger attestation; a bare responses_digest never
+        counts). Returns {(file_index, lo, hi): verified_effective}."""
+        transcripts = self.possession_transcripts \
+            if transcripts is None else transcripts
+        epoch_seed = self.challenge_epoch_seed \
+            if epoch_seed is None else epoch_seed
+        file_roots = self.file_roots if file_roots is None else file_roots
+        trusted_challengers = self.trusted_challengers \
+            if trusted_challengers is None else trusted_challengers
+        valid = [t for t in transcripts
+                 if transcript_valid(
+                     t, self.artifact_id, epoch_seed, now,
+                     file_roots=file_roots,
+                     file_leaf_counts=self.file_leaf_counts,
+                     trusted_challengers=trusted_challengers)]
+        out = {}
+        for fi, segs in self._segments.items():
+            for seg in segs:
+                counted = [
+                    peer for peer in seg.holders
+                    if self._keys_by_peer.get(peer)
+                    and any(t.peer == peer and t.file_index == fi
+                            and t.range_lo <= seg.lo
+                            and t.range_hi >= seg.hi for t in valid)]
+                out[(fi, seg.lo, seg.hi)] = effective_count(
+                    counted, self._keys_by_peer)
+        return out
+
+    def in_custody(self, target=DEFAULT_TARGET, now=None,
+                   transcripts=None, epoch_seed=None, file_roots=None,
+                   trusted_challengers=None):
+        """Custody EVIDENCE predicate (H2): every chunk's effective
+        count over holders with a real observer diversity key AND a
+        fresh authenticated possession transcript (seed-bound,
+        challenge_count >= MIN_CHALLENGE_COUNT, responses
+        re-verified or challenger
+        allowlisted) reaches target. Fails closed: no transcripts,
+        no epoch seed, no `now`, no file roots / challenger
+        allowlist to authenticate against, stale/mis-bound/
+        zero-count/forged-digest transcripts, holders with absent/
+        private/relay hints, or seven empty/fabricated identities
+        all return False. Raw/arithmetic custody is
+        arithmetic_in_custody(), deliberately named so it cannot be
+        mistaken for this."""
+        _check_target(target)
+        if self.total_chunks == 0 or now is None:
+            return False
+        transcripts = self.possession_transcripts \
+            if transcripts is None else transcripts
+        epoch_seed = self.challenge_epoch_seed \
+            if epoch_seed is None else epoch_seed
+        if not transcripts or epoch_seed is None:
+            return False
+        verified = self.verified_effective_counts(
+            now, transcripts=transcripts, epoch_seed=epoch_seed,
+            file_roots=file_roots,
+            trusted_challengers=trusted_challengers)
+        return bool(verified) and all(
+            v >= target for v in verified.values())
 
     # -- rarity --------------------------------------------------------------
 
@@ -420,8 +856,7 @@ class Census:
     def under_replicated(self, target=DEFAULT_TARGET):
         """Merged contiguous runs whose effective count is below target,
         rarest first. This is the repair queue's raw material."""
-        if target <= 0:
-            raise CensusError("target must be positive")
+        _check_target(target)
         out = []
         for fi in range(len(self.file_leaf_counts)):
             run = None    # [lo, hi, min_raw, min_eff, deficit, rarity_sum]
@@ -473,14 +908,25 @@ def _dedupe_statements(statements, artifact_id, now):
 
 
 def census_from_statements(statements, artifact_id, file_leaf_counts,
-                           now=None, operator_hints=None, rejected=0):
+                           now=None, operator_hints=None, rejected=0,
+                           possession_transcripts=(),
+                           challenge_epoch_seed=None, file_roots=None,
+                           trusted_challengers=()):
     """Build a Census from verified statement dicts. operator_hints maps
-    peer id bytes -> observer-supplied hint (ASN / cluster id)."""
-    if len(artifact_id) != 32:
+    peer id bytes -> OBSERVER-measured hint (ObserverHint / observed
+    addr / ASN / operator cluster); statement addrs/payout are ignored
+    for diversity (H2). possession_transcripts + challenge_epoch_seed
+    feed the in_custody() evidence predicate."""
+    if not isinstance(artifact_id, (bytes, bytearray)) \
+            or len(artifact_id) != 32:
         raise CensusError("artifactId must be 32 bytes")
-    counts = [int(c) for c in file_leaf_counts]
-    if any(c < 0 for c in counts):
-        raise CensusError("leaf counts must be non-negative")
+    counts = list(file_leaf_counts)
+    if len(counts) > _transport.MAX_FILES_PER_ARTIFACT:
+        raise CensusError("too many files")
+    for c in counts:
+        _check_int("leaf_count", c, 0, _transport.MAX_LEAVES_PER_FILE)
+    if now is not None:
+        _check_int("now", now, 0, MAX_EPOCH)
     hints = operator_hints or {}
     kept = _dedupe_statements(statements, bytes(artifact_id), now)
     keys_by_peer = {s["peer"]: diversity_keys(s, hints.get(s["peer"]))
@@ -518,11 +964,18 @@ def census_from_statements(statements, artifact_id, file_leaf_counts,
                 segs.append(seg)
         segments_by_file[fi] = segs
     return Census(artifact_id, counts, segments_by_file, kept,
-                  rejected=rejected)
+                  rejected=rejected, keys_by_peer=keys_by_peer,
+                  possession_transcripts=possession_transcripts,
+                  challenge_epoch_seed=challenge_epoch_seed,
+                  file_roots=file_roots,
+                  trusted_challengers=trusted_challengers)
 
 
 def census_from_envelopes(envelopes, artifact_id, file_leaf_counts,
-                          now=None, operator_hints=None):
+                          now=None, operator_hints=None,
+                          possession_transcripts=(),
+                          challenge_epoch_seed=None, file_roots=None,
+                          trusted_challengers=()):
     """Verify each signed envelope (transport.verify_provider_statement)
     and census the survivors. Unverifiable/expired envelopes are refused
     and counted in Census.rejected, never silently counted."""
@@ -532,21 +985,33 @@ def census_from_envelopes(envelopes, artifact_id, file_leaf_counts,
             stmts.append(_transport.verify_provider_statement(env, now=now))
         except _transport.TransportError:
             rejected += 1
-    return census_from_statements(stmts, artifact_id, file_leaf_counts,
-                                  now=now, operator_hints=operator_hints,
-                                  rejected=rejected)
+    return census_from_statements(
+        stmts, artifact_id, file_leaf_counts, now=now,
+        operator_hints=operator_hints, rejected=rejected,
+        possession_transcripts=possession_transcripts,
+        challenge_epoch_seed=challenge_epoch_seed,
+        file_roots=file_roots,
+        trusted_challengers=trusted_challengers)
 
 
 def census_from_store(store, artifact_id, file_leaf_counts,
-                      now=None, operator_hints=None):
+                      now=None, operator_hints=None,
+                      possession_transcripts=(),
+                      challenge_epoch_seed=None, file_roots=None,
+                      trusted_challengers=()):
     """Census from a transport.ProviderRecordStore's local view. The
     store already verified and expiry-pruned its records; the census is
     exactly as honest as that local view (a partitioned node sees a
     smaller swarm — SPEC §3: partition alone degrades to fewer replicas
     visible; Sybil claims remain the false-custody vector, H2)."""
     stmts = store.providers_for_artifact(artifact_id, now=now)
-    return census_from_statements(stmts, artifact_id, file_leaf_counts,
-                                  now=now, operator_hints=operator_hints)
+    return census_from_statements(
+        stmts, artifact_id, file_leaf_counts, now=now,
+        operator_hints=operator_hints,
+        possession_transcripts=possession_transcripts,
+        challenge_epoch_seed=challenge_epoch_seed,
+        file_roots=file_roots,
+        trusted_challengers=trusted_challengers)
 
 
 # --------------------------------------------------------------------------
@@ -566,9 +1031,12 @@ def census_from_store(store, artifact_id, file_leaf_counts,
 # --------------------------------------------------------------------------
 
 def _rendezvous_u(peer_id, artifact_id, file_index, block_lo):
+    _check_int("file_index", file_index, 0,
+               _transport.MAX_FILES_PER_ARTIFACT - 1)
+    _check_int("block_lo", block_lo, 0, _transport.MAX_LEAVES_PER_FILE)
     digest = hashlib.sha256(
-        _RENDEZVOUS_DOMAIN + bytes(peer_id) + bytes(artifact_id)
-        + file_index.to_bytes(4, "big")
+        _RENDEZVOUS_DOMAIN + _lp(peer_id) + _lp(artifact_id)
+        + file_index.to_bytes(8, "big")
         + block_lo.to_bytes(8, "big")).digest()
     # Uniform in (0, 1]; +1 keeps log() finite.
     return (int.from_bytes(digest, "big") + 1) / (1 << 256)
@@ -581,10 +1049,17 @@ def suggest_slice(peer_id, artifact_id, file_leaf_counts, capacity_chunks,
     most capacity_chunks for a (small) peer to hold. Deterministic in
     (peer, artifact, census). The final block may be trimmed so the
     suggestion fills capacity exactly when the artifact is big enough."""
-    if capacity_chunks <= 0:
-        raise CensusError("capacity_chunks must be positive")
-    if block_chunks <= 0:
-        raise CensusError("block_chunks must be positive")
+    _check_int("capacity_chunks", capacity_chunks, 1,
+               _transport.MAX_LEAVES_PER_FILE
+               * _transport.MAX_FILES_PER_ARTIFACT)
+    _check_int("block_chunks", block_chunks, 1,
+               _transport.MAX_LEAVES_PER_FILE)
+    _check_target(target)
+    if not isinstance(artifact_id, (bytes, bytearray)) \
+            or len(artifact_id) != 32:
+        raise CensusError("artifactId must be 32 bytes")
+    for c in file_leaf_counts:
+        _check_int("leaf_count", c, 0, _transport.MAX_LEAVES_PER_FILE)
     if census is not None and census.artifact_id != bytes(artifact_id):
         raise CensusError("census is for a different artifact")
     blocks = []           # (score, file_index, lo, hi); lower score wins
@@ -657,14 +1132,25 @@ class RepairJob:
 
     @property
     def gib(self):
+        """Display-only float GiB. Money never flows through this
+        (LOW: float ceiling_cost was off by hundreds of wei at ETH
+        scale); ceiling_cost/total_cost use integer chunk arithmetic."""
         return self.chunks * LEAF_SIZE / (1 << 30)
 
+    def cost_at_rate(self, rate, copies=1):
+        """Integer cost: ceil(copies * chunks*LEAF_SIZE * rate *
+        epochs / GiB). Exact at any rate magnitude."""
+        _check_int("rate", rate, 0, MAX_RATE)
+        _check_int("copies", copies, 0, MAX_TARGET)
+        num = (copies * self.chunks * LEAF_SIZE * rate
+               * self.epochs_of_service)
+        return -(-num // (1 << 30))
+
     def ceiling_cost(self):
-        """Worst-case spend if every copy accepts at the ceiling:
-        copies * GiB * ceiling_rate * epochs, rounded up to whole units.
-        This is the number escrow must cover before announcing."""
-        return math.ceil(self.copies_needed * self.gib
-                         * self.ceiling_rate * self.epochs_of_service)
+        """Worst-case spend if every copy accepts at the ceiling.
+        Integer arithmetic only. This is the number escrow must cover
+        before announcing."""
+        return self.cost_at_rate(self.ceiling_rate, self.copies_needed)
 
 
 @dataclass(frozen=True)
@@ -675,11 +1161,22 @@ class RepairPlan:
 
 
 def _job_id(artifact_id, fi, lo, hi, copies, target, epoch):
+    """Length-prefixed job identity (LOW). Typed CensusError — never
+    raw OverflowError — on negative/huge epoch/target/range."""
+    if not isinstance(artifact_id, (bytes, bytearray)) \
+            or len(artifact_id) != 32:
+        raise CensusError("artifactId must be 32 bytes")
+    _check_int("file_index", fi, 0, _transport.MAX_FILES_PER_ARTIFACT - 1)
+    _check_int("lo", lo, 0, _transport.MAX_LEAVES_PER_FILE)
+    _check_int("hi", hi, 0, _transport.MAX_LEAVES_PER_FILE)
+    _check_int("copies", copies, 1, MAX_TARGET)
+    _check_target(target)
+    _check_int("epoch", epoch, 0, MAX_EPOCH)
     return hashlib.sha256(
-        _JOB_DOMAIN + bytes(artifact_id)
-        + fi.to_bytes(4, "big") + lo.to_bytes(8, "big")
-        + hi.to_bytes(8, "big") + copies.to_bytes(4, "big")
-        + target.to_bytes(4, "big") + epoch.to_bytes(8, "big")).digest()
+        _JOB_DOMAIN + _lp(artifact_id)
+        + fi.to_bytes(8, "big") + lo.to_bytes(8, "big")
+        + hi.to_bytes(8, "big") + copies.to_bytes(8, "big")
+        + target.to_bytes(8, "big") + epoch.to_bytes(8, "big")).digest()
 
 
 def generate_repair_jobs(census, target=DEFAULT_TARGET, epoch=0,
@@ -692,8 +1189,11 @@ def generate_repair_jobs(census, target=DEFAULT_TARGET, epoch=0,
     rarest first. Long ranges split into <= max_job_chunks jobs; each
     sub-job's copies_needed is recomputed on its own span, so a range
     that is half-dead and half-thin does not over-buy for the thin half."""
-    if max_job_chunks <= 0 or epochs_of_service <= 0:
-        raise CensusError("job size / service epochs must be positive")
+    _check_target(target)
+    _check_int("epoch", epoch, 0, MAX_EPOCH)
+    _check_int("epochs_of_service", epochs_of_service, 1, 1 << 20)
+    _check_int("max_job_chunks", max_job_chunks, 1,
+               _transport.MAX_LEAVES_PER_FILE)
     _check_clock(start_rate, ceiling_rate, rise_bps)
     jobs = []
     for under in census.under_replicated(target):
@@ -760,18 +1260,40 @@ def plan_repair(census, budget=None, **job_kwargs):
 
 
 def _check_clock(start_rate, ceiling_rate, rise_bps):
-    if not (0 < start_rate <= ceiling_rate):
+    _check_int("start_rate", start_rate, 1, MAX_RATE)
+    _check_int("ceiling_rate", ceiling_rate, 1, MAX_RATE)
+    if start_rate > ceiling_rate:
         raise CensusError("need 0 < start_rate <= ceiling_rate")
-    if rise_bps <= 0:
-        raise CensusError("rise_bps must be positive")
+    _check_int("rise_bps", rise_bps, 1, 1_000_000)
 
 
 def clock_rate(start_rate, ceiling_rate, rise_bps, tick):
-    """Rate at a tick: geometric rise, integer arithmetic, capped at the
-    ceiling. Pure; tick 0 is the opening (near-zero) rate."""
+    """Rate at a tick: geometric rise, integer arithmetic, capped at
+    the ceiling. Pure; tick 0 is the opening (near-zero) rate.
+
+    Bounded work (LOW): tick is capped at MAX_CLOCK_TICKS (typed
+    CensusError beyond), rates fit uint256, and two closed-form
+    shortcuts avoid the loop entirely when the ceiling is provably
+    reached — rate rises by >= 1 per tick, and by a factor
+    (1 + rise_bps/10000) per tick once multiplicative. The loop only
+    runs while the rate is provably below the ceiling."""
     _check_clock(start_rate, ceiling_rate, rise_bps)
-    if tick < 0:
-        raise CensusError("tick must be non-negative")
+    _check_int("tick", tick, 0, MAX_CLOCK_TICKS)
+    if start_rate >= ceiling_rate:
+        return ceiling_rate
+    if tick >= ceiling_rate - start_rate:
+        return ceiling_rate       # +>=1 per tick reaches it
+    # Geometric lower bound (exact): with q = 1 + bps/10000 and
+    # c = 10000/bps, rate' >= floor(rate*q) implies
+    # rate(tick) >= c + (start-c)*q^tick whenever start > c (floor
+    # loss is absorbed by the c offset). If that bound clears the
+    # ceiling, no loop. Compared in log space to avoid huge powers.
+    c = 10000 / rise_bps
+    if tick and start_rate > c:
+        log_bound = (math.log(start_rate - c)
+                     + tick * math.log1p(rise_bps / 10000))
+        if log_bound > math.log(ceiling_rate) + 1e-9:
+            return ceiling_rate
     rate = start_rate
     for _ in range(tick):
         if rate >= ceiling_rate:
@@ -787,6 +1309,7 @@ def price_schedule(start_rate, ceiling_rate, rise_bps,
     increasing until the ceiling — a clock that stalls below ceiling
     would starve repair silently, so every tick rises by at least 1."""
     _check_clock(start_rate, ceiling_rate, rise_bps)
+    _check_int("max_ticks", max_ticks, 0, MAX_CLOCK_TICKS)
     rates, rate = [], start_rate
     while len(rates) <= max_ticks:
         rates.append(min(rate, ceiling_rate))
@@ -799,8 +1322,9 @@ def price_schedule(start_rate, ceiling_rate, rise_bps,
 @dataclass(frozen=True)
 class ProviderAsk:
     """A willing provider's reservation price for a repair job, as the
-    simulation models it. addrs/payout/operator_hint feed the post-repair
-    census so Sybil acceptances discount exactly like existing holders."""
+    simulation models it. Only operator_hint (observer-measured) feeds
+    diversity; addrs/payout are self-reported and ignored for it (H2),
+    kept only to model what a statement would claim."""
     peer: bytes
     ask_rate: int               # min rate (per GiB-epoch) it accepts at
     addrs: tuple = ()
@@ -829,8 +1353,7 @@ class ClockOutcome:
         rounded up per acceptance. Each provider is paid the rate at
         *its* acceptance tick — early (cheap) acceptors are not repriced
         up to the final rate."""
-        return sum(math.ceil(a.rate * self.job.gib
-                             * self.job.epochs_of_service)
+        return sum(self.job.cost_at_rate(a.rate)
                    for a in self.acceptances)
 
 
@@ -866,9 +1389,7 @@ def simulate_clock(job, asks, max_ticks=DEFAULT_MAX_TICKS):
                 break
             if ask.ask_rate > rate:
                 continue
-            keys = diversity_keys(
-                {"payout": ask.payout, "addrs": list(ask.addrs)},
-                ask.operator_hint)
+            keys = diversity_keys(None, ask.operator_hint)
             if ask.peer in accepted_peers:
                 continue        # same PeerId as an accepted copy (H5)
             if any(keys & taken for taken in accepted_keys):

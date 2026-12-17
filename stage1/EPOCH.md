@@ -53,7 +53,40 @@ settlement constants (SPEC §6.2), never node clocks. An event belongs to
 the epoch containing its block. A fee paid in epoch *e* is demand in *e*
 even if the artifact is replicated in *e+3*; smoothing across epochs, if
 wanted, is a scoring-layer choice (`PROPOSED`, sim) and must not rewrite
-the underlying attribution, or recomputation forks.
+the underlying attribution, or recomputation forks. The prototype
+enforces this in the types (gate M4): every demand event carries chain
+provenance (`tx_hash`, `log_index`, `block_number`, `chain_id`) plus a
+typed source binding (`source_contract`, `source_event` signature);
+there is no asserted epoch field — `compute_demand`/`net_fees` derive
+the epoch from `block_number` (default 50,400-block epochs from genesis
+0, `PROPOSED`). Duplicate provenance dedupes (the same event fed twice
+counts once); the same log with a different type/payload is a conflict
+and rejects. `Sponsored` fees must satisfy the contract rule exactly,
+`fee == floor((net+fee)·3/100)` — `Sponsored(net=0, fee=1 ETH)` is
+refused, not counted. Procurement principal cannot be reclassified as
+spread: `ProcurementSpreadEvent` binds only to the
+`ProcurementSpreadCollected` source signature, `ProcurementPaidEvent`
+only to `ProcurementPaid`, and a second claim on the same log
+conflicts at dedupe. The registry reader (`protocol/registry.py`)
+emits the same provenance and names the fields `net_principal_wei`
+(refundable, demand 0) and `fee_wei` — there is no ambiguous `amount`
+field to wire into demand by mistake — and drops any log whose
+emitting `log.address` is not the SponsorshipVault itself, so a
+lying RPC's wrong-contract log is never relabeled as vault
+provenance. Both `net_fees` **and `compute_demand`** require a **mandatory**,
+non-empty `allowed_source_contracts` allowlist (no default-accept;
+omitting it is a `TypeError`, `None`/empty/a bare string rejects):
+`net_fees` feeds the pool cap, so an invented event from an
+unlisted contract must not manufacture alpha denominator, and
+demand `D(A,e)` is the allocation-weight input, so an invented
+procurement/sponsored event from an unlisted contract must not
+manufacture demand weight either (gate G2 — the allowlist was
+mandatory on the denominator path and optional on the weight path;
+now both mandates are identical). The honest boundary is
+unchanged: a forgery *claiming* an allowlisted contract address
+still counts until the §8 contract-verification gate; the
+allowlist stops unlisted-source invention and integrator
+accidents, not a liar who knows the vault address.
 
 **Demand ≠ net fees.** This distinction is load-bearing and the prototype
 keeps them as separate functions:
@@ -91,7 +124,14 @@ Per payout identity (address), per epoch, prototype `provider_scores`:
 ```
 rarity(provider) = Σ_slices verifiedBytes × scarcity(liveReplicas)
                              × possessionBps × serviceBps
-score(provider)  = concave(rarity(provider)) × seatMultiplier(provider)
+weight(provider) = rarity(provider) × (1 − identityCostBps/10000)
+                             × seatMultiplier(provider)
+score(component) = concave(Σ weight over the operator component),
+                   split pro-rata to its identities
+                   (operator_components is MANDATORY and must cover
+                   every payout identity; unattributed identities
+                   share one component; proportional identity cost
+                   deducted before seat/concavity)
 ```
 
 Order is the design:
@@ -101,59 +141,85 @@ Order is the design:
    ≈ 0. A 7 GiB slice of sole-copy ranges outscores a 70 GiB mirror of
    500-replica ranges (tested). Exact curve is sim/Wolf-lock; the shape —
    →0 as replicas saturate — is §5.7.
-2. **Concavity per identity, on the aggregate.** Linear to 7 GiB of
+2. **Concavity per operator component, on the aggregate.** Linear to 7 GiB of
    rarity-weighted bytes, then `tier + excess·tier/(excess+tier)`:
    marginal rate 1 at the tier decaying to 0, asymptote 14 GiB-equivalent.
-   70 GiB earns <2× the score of 7 GiB (tested). Applied to the identity
-   total across artifacts, so splitting one disk across artifacts does
-   not reset the tier (tested). Integer arithmetic only — a `log` curve
+   70 GiB earns <2× the score of 7 GiB (tested). Applied to the component
+   total across artifacts and payout identities, so splitting one
+   disk across artifacts or payouts does not reset the tier
+   (tested). Integer arithmetic only — a `log` curve
    would need a pinned fixed-point specification to stay byte-identical
    across implementations (SPEC §6.3 determinism); the rational curve is
    exactly reproducible in any language. Curve choice `PROPOSED`.
-   **Honest limit (gate H4): splitting across payout identities DOES
-   reset the tier, and nothing currently prices that.** Payout
-   addresses are free, no-seat entry is 1.0×, and no bond or
-   per-identity challenge cost exists in the prototype — an earlier
-   test comment claiming the split is "priced by bond/challenge cost
-   per identity" was wrong and has been corrected. Measured: 70 GiB
-   under one payout scores 14,280,766,259; split as 10 payouts × 7 GiB
-   scores 75,161,927,680 total — **5.26×** for identical bytes (pinned
-   by a known-limit regression test). As typed, concavity taxes only
-   honest single-identity whales and splitting is strictly optimal.
-   Before any epoch money: either price identity (bond / stake /
-   per-identity challenge cost ≥ the split gain), or explicitly accept
-   splitting as the intended small-provider preference and set
-   parameters knowing the split is the equilibrium. The pool caps
-   still bound total extraction (§5) — this is share manipulation
-   within the pool, not pool inflation.
-3. **Seat multiplier last, on the rarity score.** Bounded concave
-   `1 + 0.5·s/(s+1 MNST)`, cap 1.5× (`PROPOSED` curve and cap). Because it
-   multiplies the post-rarity, post-concavity score, a max-seat provider
-   with zero rarity (saturated ranges, failed challenges) earns exactly
-   zero (tested) — seats amplify useful work, they do not rent-seek on
-   capacity. No seat = 1.0×; permissionless entry is not negotiable.
+   **Identity splitting is structurally priced (gate H4, fixed).**
+   Gross per-payout concavity rewards splitting: 70 GiB under one
+   payout scores 14,280,766,259 gross; split as 10 payouts × 7 GiB
+   it scores 75,161,927,680 — **5.26×** for identical bytes. The
+   first fix, a flat per-identity cost of 6.8e9, priced only that
+   measured case and failed at scale (final audit F1): against a
+   saturating curve (asymptote 2·tier) a flat toll is re-bought per
+   identity, so 140 GiB split 10×14 GiB netted **5.58×** and
+   700 GiB split 10×70 GiB netted **9.50×** one identity — while
+   the same flat toll zeroed an honest 7 GiB slice at the target
+   replication of 7 (rarity ≈1 GiB). The structural fix has two
+   mandatory halves. (1) **Operator-component concavity:**
+   `operator_components` is a required argument covering every
+   payout identity — there is no per-payout default curve to split
+   into; identities the observer cannot attribute map to `None`
+   and all share one unattributed component. (2) **Proportional
+   identity cost:** each identity keeps
+   `(10000 − identity_cost_bps)/10000` of its rarity (default cost
+   1000 bps = 10%, `PROPOSED`), so the cost scales with the holding
+   and any positive-rarity slice scores > 0 (7 GiB at
+   `live_replicas=7` included). Proof: with rarities `r_i` summing
+   to `R`, seats `s_i ≤ s_max`, cost rate `p`, each split weight
+   `w_i = floor(floor(r_i(1−p))·s_i) ≤ r_i(1−p)s_max`, and floors
+   are subadditive, so the component total `W = Σw_i` is at most
+   the single identity's weight at seat `s_max`; concavity is
+   monotone and applied **once** to `W` (pro-rata split, dust
+   assigned inside the component), hence split net ≤ single net
+   at **any** scale and partition — regression-tested at
+   70/140/700 GiB (10× and 100× splits), 7 TiB (14×512 GiB), and
+   max seat on every identity. The honest boundary: distinct
+   component ids assert the observer measured distinct operators;
+   an observer fooled into splitting one operator across components
+   re-opens the gain exactly as fooled census diversity does —
+   component derivation from observer hints is therefore part of
+   the settlement derivation gate (§8), not an optional input.
+   The pool caps still bound total extraction (§5) — this was
+   share manipulation within the pool, not pool inflation.
+3. **Seat multiplier on the rarity score, before concavity.** Bounded
+   concave `1 + 0.5·s/(s+1 MNST)`, cap 1.5× (`PROPOSED` curve and cap).
+   Because it multiplies rarity-weighted bytes (never raw capacity), a
+   max-seat provider with zero rarity (saturated ranges, failed
+   challenges) earns exactly zero (tested) — seats amplify useful work,
+   they do not rent-seek on capacity. No seat = 1.0×; permissionless
+   entry is not negotiable.
 
 Possession and service factors are challenge pass rate (§5.3) and audit
 factor (§5.4) in basis points, capped inputs, from public transcripts.
 
-**Slice identity + asserted-input validation (gate H4).**
-`ProviderSlice` carries optional range identity (`file_index`,
-`range_lo`, `range_hi`). Scoring rejects: duplicate unidentified slices
-for one payout+artifact (aggregate, or identify ranges); overlapping
-identified ranges for one payout+artifact+file (the same bytes scoring
-twice); `verified_bytes` larger than the identified range; non-int /
-out-of-bound `live_replicas` (1…1,000,000) and bps factors; and an
-identified slice whose asserted `live_replicas` is below the number of
-distinct payout identities claiming an overlapping range in the same
-scoring set — N providers cannot each assert sole-copy scarcity
+**Slice identity + asserted-input validation (gate H4, fixed).**
+`ProviderSlice` range identity (`file_index`, `range_lo`, `range_hi`)
+is **required for every slice**: unidentified slices are rejected, so
+omitting identity cannot dodge the sole-copy check (the re-audit's
+100-unidentified-sole-copy bypass) and identified+unidentified
+double-counting is impossible by construction. Scoring rejects:
+overlapping ranges for one payout+artifact+file (the same bytes
+scoring twice); `verified_bytes` larger than the identified range
+(and zero/over-cap verified bytes); non-int / out-of-bound
+`live_replicas` (1…1,000,000) and bps factors; file/range bounds
+(`file_index < 4096`, `range_hi ≤ 2^22`); and a slice whose asserted
+`live_replicas` is below the number of distinct payout identities
+claiming an overlapping range in the same scoring set (sole-copy
+claimant bound) — N providers cannot each assert sole-copy scarcity
 (`live_replicas=1`) for the same range. What validation cannot do:
 see claimants omitted from the set, or bind `live_replicas` /
 `verified_bytes` / `seat_multiplier_bps` to reality — they remain
 caller-asserted ints. Settlement must derive slices from
 (censusHash, transcriptsRoot, stake snapshot), not assertions; that
-derivation is an epoch-money gate (§8), and census effective counts
-feeding it are arithmetic-only until observer hints exist (CENSUS.md
-H2).
+derivation is an epoch-money gate (§8), and census custody feeding it
+now requires observer hints + possession transcripts (CENSUS.md H2).
 
 ## 3. Allocation under the locked caps
 

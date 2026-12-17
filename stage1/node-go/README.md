@@ -26,7 +26,8 @@ otherwise anywhere public.
 ```
 cmd/modelnet-node/     binary: flags, identity load, host, NOT_HAVE sources
 internal/identity/     Ed25519 identity, libp2p PeerId derivation, base58btc,
-                       seed-file keystore (0600; skeleton-grade, see below)
+                       seed-file keystore (0600 in 0700 dir, symlink/perms
+                       fail-closed, fsynced; optional passphrase encryption)
 internal/cbordet/      deterministic CBOR subset (== protocol/cbor_det.py)
 internal/statement/    signed provider statement build/verify (§4.1),
                        DHT record keys (§4.2), caps/TTL constants
@@ -35,7 +36,8 @@ internal/records/      capped expiring provider-record store (admission),
 internal/merkle/       RFC 6962-style proof verification (== protocol/merkle.py)
 internal/transport/    protocol IDs, gossip topics, chunk/manifest/have codecs,
                        stream-handler logic, verify-before-store hook
-internal/node/         go-libp2p wiring: host, KadDHT, Gossipsub, NAT ladder
+internal/node/         go-libp2p wiring: host, KadDHT, Gossipsub, NAT ladder,
+                       merged discovery fallback (discovery.go)
 ```
 
 ## What's real vs stub
@@ -50,9 +52,18 @@ Real (implemented + tested):
   `transport.py` (deterministic CBOR, domain-separated Ed25519,
   peer↔pub binding, ranges/addrs/expiry schema, fail-closed).
   Go-built envelope == Python-built envelope for the pinned vector.
+  `Build` never mints a statement its own `Verify` rejects:
+  sub-second TTLs round up, and out-of-cap TTLs (including
+  `math.MaxInt64` duration, which used to wrap the round-up) are
+  rejected before any arithmetic.
 - **Record store admission** — expiry, stale-seq refusal, per-key
-  (64) / per-peer (512) caps, replacement across keys. (Local store;
-  see wire-path cap gap below.)
+  (64) / per-peer (512) caps, replacement across keys, global
+  ident/bucket bounds, bounded seq tombstones (pruned after
+  expiry+grace). Full buckets admit by diversity-aware eviction
+  (oldest of the most-represented payout/addr-prefix group,
+  rate-limited per bucket) so a Sybil flood cannot permanently
+  eclipse an honest 65th provider. The same caps run on the kad
+  wire path via a capped datastore wrapper (below).
 - **Wire codecs** — `/modelnet/chunk/1.0.0`, `/modelnet/manifest/1.0.0`,
   `/modelnet/have/1.0.0` request/response, status codes
   `OK/NOT_HAVE/BUSY/BAD_REQUEST`, chunk/manifest codecs pinned to
@@ -64,27 +75,71 @@ Real (implemented + tested):
   to substitute); `AdmitManifest` likewise hash-gates. Poisoned-leaf
   and wrong-index tests assert the store is never touched.
 - **libp2p host** — TCP + QUIC, Noise XX (`/noise`), yamux
-  (`/yamux/1.0.0`), identify + ping (stock), mDNS (LAN), stream
-  handlers for the three application protocols (uvarint
-  length-prefixed frames, request size caps, BUSY load shedding).
+  (`/yamux/1.0.0`), identify + ping (stock), stream handlers for
+  the three application protocols (uvarint length-prefixed frames,
+  request size caps, mandatory BUSY load shedding: 64 global / 8
+  per-peer across all protocols, zero value = default, never
+  unlimited). Every stream read/write is deadline-bound and
+  ctx-cancellable (handler ctx derives from node lifetime, never
+  `context.Background()`); explicit ResourceManager per-peer /
+  per-protocol stream+memory limits and a connection-manager
+  high-water mark are configured. **Default listen is loopback**
+  (`-public-listen` / `-listen` to expose); **mDNS is opt-in**
+  (`-mdns`, default off — it auto-connects to LAN peers).
 - **Private Kademlia** — stock kad-dht with `ProtocolPrefix
   "/modelnet"` → `/modelnet/kad/1.0.0`, k=20, alpha=3, ModeAuto
   (AutoNAT-driven) or forced server. Provider publish/find and
   small-manifest put/get implement `records.DHT`; store-side
   admission via namespaced record validator (statement
-  signature/expiry/key-binding, manifest hash) on every PUT_VALUE.
+  signature/expiry/key-binding/key-count cap, manifest hash) on
+  every PUT_VALUE, plus a capped datastore wrapper enforcing
+  per-key/per-peer/global caps with diversity eviction on statement
+  values, provider records, and manifest values. Publishing is
+  local-peer only (another peer's statement is refused). Record-key
+  hex is canonical lowercase only: the validator refuses uppercase
+  hex keys, and the datastore bucket-normalizes the hex segment
+  (plus peer-segment binding) as defense in depth, so one record
+  key cannot split into two cap namespaces. Residual:
+  the wrapper recognizes kad-dht's current datastore key shapes; an
+  upstream format change degrades caps to validator-only until
+  updated (tests pin the shapes).
 - **Gossipsub StrictSign** — signed + verified before forwarding,
   64 KiB message cap; `/modelnet/1/have` topic validator verifies
   the statement envelope and that the originator is the statement's
-  peer (validate-before-forward, real for this topic).
+  peer (validate-before-forward, real for this topic), ignores
+  exact-envelope replays and stale/equal-seq re-injections, and
+  rate-limits accepted messages (30/min/peer, 600/min global,
+  bounded state). The per-peer check runs before the global check
+  and the global window counts accepted messages only (gate F4):
+  one peer flooding past its own limit cannot exhaust the shared
+  window with ignored messages and silence honest peers. The node
+  subscribes to `/have` at construction and indexes every Accepted
+  statement into the capped diversity store (passive discovery
+  index); republishing your own envelope bypasses your own replay
+  limiter so late-mesh peers still receive it.
+- **Merged discovery fallback (GO-2024-3218)** — `FindProviders` /
+  `FindProvidersForArtifact` / `FindProvidersForLeaf` merge DHT
+  (bounded, default 10s) + gossip index by (peer, artifact),
+  highest seq, equal-seq smallest envelope, 64-cap diversity
+  round-robin, every leg re-verified + key-claim checked; DHT
+  empty/timeout/error/unverifiable falls back to the index
+  automatically. Last resort: bounded (fanout 8, max 32)
+  diversity-chosen direct `/have` solicitation of known peers,
+  answers verified + bound to the queried peer, indexed under the
+  same caps, outbound rate-limited. `PublishProviderStatement`
+  announces on gossip + DHT; `-no-dht` runs fallback-only.
+  Two-node tests: DHT-disabled and DHT-empty discovery via the
+  index alone (solicitation off, handler `NOT_HAVE`), solicitation
+  with an empty index.
 - **NAT ladder config** — AutoNAT (stock client), circuit relay v2
   client + AutoRelay (static relays or default), optional relay
   service with resource fences (reservations/duration/data caps),
   DCUtR hole punching, optional AutoNAT service. Ladder order and
   roles in `internal/node/config.go` (`NATLadder`).
-- **Two-node loopback test** — connect, chunk fetch +
+- **Two-node loopback tests** — connect, chunk fetch +
   verify-before-store admit, manifest/have fetch, DHT
-  publish/find + manifest value round-trip.
+  publish/find + manifest value round-trip; discovery fallback
+  with DHT disabled/empty and via solicitation.
 
 Stub / not yet / honest gaps:
 
@@ -102,20 +157,55 @@ Stub / not yet / honest gaps:
   `/modelnet/stmt/<hex key>/<peerId>`, manifests under
   `/modelnet/manifest/<hex artifactId>`. Literal keyspace placement
   would need a custom provider store — flag for design review.
-- **Per-key/per-peer caps not enforced on the wire path.** The
-  validator enforces signature/expiry/schema/key-binding store-side;
-  caps need a datastore wrapper around the stock kad record store.
-  `records.Store` enforces caps locally (client cache / future
-  custom store).
+- **Free-PeerId flooding is bounded, not solved.** Diversity
+  eviction + rate limits bound the eclipse window; an attacker who
+  continuously mints identities can still churn buckets slowly.
+  Observer-measured diversity hints are the real fix (0.6).
+- **`GO-2024-3218` kad-dht censorship residual (no upstream fix).**
+  `govulncheck` reports exactly one vulnerability:
+  `GO-2024-3218` ("Content Censorship in IPFS via Kademlia DHT
+  abuse") in `go-libp2p-kad-dht` v0.43.1, **Fixed in: N/A**. An
+  attacker positioning Sybil identities near a record key (or
+  eclipsing a routing table) can make provider/value discovery
+  for that key unfindable, renewably — a liveness/censorship
+  exposure, not integrity: records still cannot be forged
+  (validator fail-closed on every PUT, capped datastore with
+  diversity eviction, `FindProviders` re-verification + peer/key
+  binding, hash-is-truth manifests, private protocol prefix, no
+  shipped bootstrap list). Full assessment + mitigations in
+  `../TRANSPORT.md` §6. The discovery fallback there (passive
+  `/have` index in the capped store, merged DHT+gossip lookup,
+  bounded direct `/have` solicitation) is **shipped** (see
+  Merged discovery fallback above), satisfying gate §5.5's
+  ship-the-fallback alternative to written acceptance. It bounds,
+  not eliminates, censorship: providers must gossip or answer
+  `/have`, the gossip mesh itself can be eclipsed, and the index
+  is a ≤24h freshness cache. Name the residual in release notes
+  and never quote discovery as guaranteed.
 - **Gossip validators for jobs/epoch/challenges/manifest-announce**
-  — payload schemas not pinned yet; size cap + StrictSign only.
-  Per-topic rate limits and peer scoring (TRANSPORT.md §6) not
-  implemented.
+  — payload schemas not pinned yet; size cap + StrictSign only
+  (`/have` has replay/rate limiting; other topics get theirs with
+  their schemas). Peer scoring (TRANSPORT.md §6) not implemented.
 - **`/have` response framing** (`[status, envelope]`) follows the
   manifest pattern; `transport.py` pins the statement format but
   not this envelope — pin it there in the next cross-impl pass.
-- **Keystore is a raw seed file** (0600, refuses loose perms).
-  Encrypted-at-rest / libp2p keystore format is an open item.
+- **Keystore**: seed file 0600 inside a 0700 parent (both enforced
+  fail-closed; symlinks refused at file, parent, and every
+  ancestor component — name the real path; perm/owner checked on
+  the open fd before reading; creation fsyncs file+dir and
+  explicitly chmods created dirs/file 0700/0600, so umask 0777
+  cannot brick startup with a 0000 seed). Ancestor TOCTOU:
+  openat-style component walk pins each dir by fd
+  (`O_PATH|O_DIRECTORY|O_NOFOLLOW` on Linux via `x/sys/unix`,
+  `mkdirat` creation, chmod via pinned fd) and all seed ops are
+  relative to the pinned parent fd — an ancestor swapped for a
+  symlink after the check cannot redirect the seed (regression
+  test swaps it mid-operation). Set
+  `MODELNET_IDENTITY_PASSPHRASE` (or `-identity-passphrase-env`) for
+  encrypted-at-rest (PBKDF2-HMAC-SHA256 600k + AES-256-GCM, `MNID1`
+  framing; legacy plaintext migrates in place). Without a
+  passphrase the seed is plaintext — disk access is then key access.
+  Not the libp2p keystore format.
 - **No shipped bootstrap list** (deliberate): operators pass
   `-bootstrap` explicitly until two independent seed operators
   exist (TRANSPORT.md §7 step 6). Bootstrap is convenience, not
@@ -130,12 +220,12 @@ Stub / not yet / honest gaps:
 
 ## Build / run
 
-Requires Go ≥ the version in `go.mod` (1.26.6; deps: go-libp2p
+Requires Go ≥ the version in `go.mod` (1.26.12; deps: go-libp2p
 v0.53.0, go-libp2p-kad-dht v0.43.1, go-libp2p-pubsub v0.19.0 —
 fetched from proxy.golang.org; first build downloads ~500 MB of
 modules and is slow on this VM). In this workspace the toolchain
 lives off-PATH at `~/workspace/tools/go-sdk` (go1.25.0; with the
-default `GOTOOLCHAIN=auto` it fetched go1.26.6 on first build —
+default `GOTOOLCHAIN=auto` it fetches the `go.mod` toolchain —
 verified 2026-12-16: `go build`, `go vet`, `go test ./...` all
 pass, plus a binary smoke run):
 
@@ -154,7 +244,11 @@ go run ./cmd/modelnet-node -listen /ip4/127.0.0.1/tcp/4002 \
 ```
 
 Identity seed defaults to `~/.modelnet/identity.seed` (created
-0600). Relay service (public nodes only):
+0600 in a 0700 dir; an existing loose-perm parent is refused —
+`chmod 700 ~/.modelnet`). Encrypted at rest:
+`MODELNET_IDENTITY_PASSPHRASE=… go run ./cmd/modelnet-node`.
+Default listen is loopback; public nodes add `-public-listen`.
+Relay service (public nodes only):
 `-relay-service -nat-service`. Static relays for AutoRelay:
 `-static-relays /ip4/…/tcp/4001/p2p/<relayPeerId>`.
 
@@ -165,8 +259,8 @@ Identity seed defaults to `~/.modelnet/identity.seed` (created
    two-node local chunk fetch against persistent store.
 3. Pin `/have` framing + gossip payload schemas in `transport.py`;
    validators + rate limits + scoring for remaining topics.
-4. DHT caps via datastore wrapper; decide literal-vs-derived keyspace
-   keys.
+4. Decide literal-vs-derived keyspace keys; observer-measured
+   diversity hints for record admission/census.
 5. AutoNAT + relay v2 + DCUtR between two residential NATs; measure
    hole-punch success. **Lane 3 done-criterion.**
 6. Bootstrap list format + two independent seed operators before any

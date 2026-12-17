@@ -16,9 +16,11 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"math/bits"
 
 	"modelnet/node-go/internal/cbordet"
 	"modelnet/node-go/internal/merkle"
+	"modelnet/node-go/internal/statement"
 )
 
 // Application protocol IDs (TRANSPORT.md §3). Versioned strings; a v2
@@ -70,6 +72,16 @@ func (s Status) valid() bool { return s <= StatusBadRequest }
 
 const MaxChunkLeaves = 4 // SPEC §2.3 transfer unit: <=4 leaves (1 MiB)/request
 
+// MaxManifestBytes is the manifest format bound (SPEC §2.6,
+// protocol/manifest.py MAX_MANIFEST_BYTES): no manifest larger than
+// 1 MiB is valid, so no fetch/handler ever moves more than that
+// (plus CBOR framing) for one manifest (M7).
+const MaxManifestBytes = 1 << 20
+
+// MaxProofHashes bounds Merkle proof length on the wire: a file has
+// at most 2^22 leaves (depth <=22); 64 is generous headroom.
+const MaxProofHashes = 64
+
 var ErrBadRequest = errors.New("transport: bad request")
 
 // --- /modelnet/chunk/1.0.0 ---
@@ -84,12 +96,30 @@ type ChunkRequest struct {
 	WantProof  bool
 }
 
-func EncodeChunkRequest(r ChunkRequest) ([]byte, error) {
+// ValidateChunkRequest bounds a chunk request with checked
+// arithmetic: file/leaf indices must name leaves that could exist
+// (manifest caps), and LeafStart+LeafCount must not wrap (M7 —
+// LeafStart=2^64-1 previously wrapped to indices [2^64-1,0,1,2]).
+func ValidateChunkRequest(r ChunkRequest) error {
 	if len(r.ArtifactID) != 32 {
-		return nil, fmt.Errorf("%w: artifactId must be 32 bytes", ErrBadRequest)
+		return fmt.Errorf("%w: artifactId must be 32 bytes", ErrBadRequest)
 	}
 	if r.LeafCount < 1 || r.LeafCount > MaxChunkLeaves {
-		return nil, fmt.Errorf("%w: leafCount must be 1..%d", ErrBadRequest, MaxChunkLeaves)
+		return fmt.Errorf("%w: leafCount must be 1..%d", ErrBadRequest, MaxChunkLeaves)
+	}
+	if r.FileIndex >= statement.MaxFilesPerArtifact {
+		return fmt.Errorf("%w: fileIndex out of bounds", ErrBadRequest)
+	}
+	end, carry := bits.Add64(r.LeafStart, r.LeafCount, 0)
+	if carry != 0 || end > statement.MaxLeavesPerFile {
+		return fmt.Errorf("%w: leaf range out of bounds", ErrBadRequest)
+	}
+	return nil
+}
+
+func EncodeChunkRequest(r ChunkRequest) ([]byte, error) {
+	if err := ValidateChunkRequest(r); err != nil {
+		return nil, err
 	}
 	want := uint64(0)
 	if r.WantProof {
@@ -112,11 +142,14 @@ func DecodeChunkRequest(data []byte) (ChunkRequest, error) {
 	start, ok2 := arr[2].(uint64)
 	count, ok3 := arr[3].(uint64)
 	want, ok4 := arr[4].(uint64)
-	if !ok || len(art) != 32 || !ok1 || !ok2 || !ok3 || !ok4 ||
-		count < 1 || count > MaxChunkLeaves || want > 1 {
+	if !ok || !ok1 || !ok2 || !ok3 || !ok4 || want > 1 {
 		return ChunkRequest{}, fmt.Errorf("%w: malformed chunk request", ErrBadRequest)
 	}
-	return ChunkRequest{art, file, start, count, want == 1}, nil
+	req := ChunkRequest{art, file, start, count, want == 1}
+	if err := ValidateChunkRequest(req); err != nil {
+		return ChunkRequest{}, err
+	}
+	return req, nil
 }
 
 type ChunkResponse struct {
@@ -131,6 +164,24 @@ func EncodeChunkResponse(r ChunkResponse) ([]byte, error) {
 	}
 	if r.Status == StatusOK && len(r.Leaves) != len(r.Proofs) {
 		return nil, fmt.Errorf("%w: leaves/proofs length mismatch", ErrBadRequest)
+	}
+	if len(r.Leaves) > MaxChunkLeaves {
+		return nil, fmt.Errorf("%w: too many leaves", ErrBadRequest)
+	}
+	for _, l := range r.Leaves {
+		if len(l) > merkle.LeafSize {
+			return nil, fmt.Errorf("%w: leaf exceeds %d bytes", ErrBadRequest, merkle.LeafSize)
+		}
+	}
+	for _, proof := range r.Proofs {
+		if len(proof) > MaxProofHashes {
+			return nil, fmt.Errorf("%w: proof too long", ErrBadRequest)
+		}
+		for _, h := range proof {
+			if len(h) != sha256.Size {
+				return nil, fmt.Errorf("%w: proof hash must be 32 bytes", ErrBadRequest)
+			}
+		}
 	}
 	leaves := make([]any, len(r.Leaves))
 	for i, l := range r.Leaves {
@@ -176,6 +227,9 @@ func DecodeChunkResponse(data []byte) (ChunkResponse, error) {
 		if !ok {
 			return ChunkResponse{}, fmt.Errorf("%w: malformed proof", ErrBadRequest)
 		}
+		if len(inner) > MaxProofHashes {
+			return ChunkResponse{}, fmt.Errorf("%w: proof too long", ErrBadRequest)
+		}
 		var proof [][]byte
 		for _, rh := range inner {
 			h, ok := rh.([]byte)
@@ -220,6 +274,9 @@ func EncodeManifestResponse(status Status, manifestBytes []byte) ([]byte, error)
 	if !status.valid() {
 		return nil, fmt.Errorf("%w: unknown status", ErrBadRequest)
 	}
+	if len(manifestBytes) > MaxManifestBytes {
+		return nil, fmt.Errorf("%w: manifest exceeds %d-byte format bound", ErrBadRequest, MaxManifestBytes)
+	}
 	if manifestBytes == nil {
 		manifestBytes = []byte{}
 	}
@@ -230,6 +287,12 @@ func EncodeManifestResponse(status Status, manifestBytes []byte) ([]byte, error)
 // (SPEC §2.6): OK bytes that do not hash to the requested artifactId
 // are refused here, so no caller can forget the check.
 func DecodeManifestResponse(data, expectedArtifactID []byte) (Status, []byte, error) {
+	if len(expectedArtifactID) != 32 {
+		return 0, nil, fmt.Errorf("%w: artifactId must be 32 bytes", ErrBadRequest)
+	}
+	if len(data) > MaxManifestBytes+4096 {
+		return 0, nil, fmt.Errorf("%w: manifest response exceeds format bound", ErrBadRequest)
+	}
 	obj, err := cbordet.Decode(data)
 	if err != nil {
 		return 0, nil, fmt.Errorf("%w: malformed manifest response", ErrBadRequest)
@@ -242,6 +305,9 @@ func DecodeManifestResponse(data, expectedArtifactID []byte) (Status, []byte, er
 	body, ok2 := arr[1].([]byte)
 	if !ok || !Status(status).valid() || !ok2 {
 		return 0, nil, fmt.Errorf("%w: malformed manifest response", ErrBadRequest)
+	}
+	if len(body) > MaxManifestBytes {
+		return 0, nil, fmt.Errorf("%w: manifest exceeds format bound", ErrBadRequest)
 	}
 	if Status(status) == StatusOK && sha256.Sum256(body) != [32]byte(expectedArtifactID) {
 		return 0, nil, fmt.Errorf("%w: manifest bytes do not hash to artifactId", ErrBadRequest)
@@ -263,6 +329,9 @@ func EncodeHaveResponse(status Status, envelope []byte) ([]byte, error) {
 }
 
 func DecodeHaveResponse(data []byte) (Status, []byte, error) {
+	if len(data) > statement.MaxStatementBytes+4096 {
+		return 0, nil, fmt.Errorf("%w: have response exceeds statement bound", ErrBadRequest)
+	}
 	obj, err := cbordet.Decode(data)
 	if err != nil {
 		return 0, nil, fmt.Errorf("%w: malformed have response", ErrBadRequest)
@@ -273,7 +342,7 @@ func DecodeHaveResponse(data []byte) (Status, []byte, error) {
 	}
 	status, ok := arr[0].(uint64)
 	body, ok2 := arr[1].([]byte)
-	if !ok || !Status(status).valid() || !ok2 {
+	if !ok || !Status(status).valid() || !ok2 || len(body) > statement.MaxStatementBytes {
 		return 0, nil, fmt.Errorf("%w: malformed have response", ErrBadRequest)
 	}
 	return Status(status), body, nil
@@ -333,6 +402,15 @@ var ErrUnverified = errors.New("transport: leaf failed Merkle verification, not 
 func AdmitChunk(ctx context.Context, store VerifiedStore, verifier LeafVerifier,
 	artifactID, root []byte, leafCount, fileIndex, leafIndex uint64,
 	leaf []byte, proof [][]byte) error {
+	if len(artifactID) != 32 || len(root) != sha256.Size {
+		return fmt.Errorf("%w: artifactId/root must be 32 bytes", ErrUnverified)
+	}
+	if len(leaf) > merkle.LeafSize || len(proof) > MaxProofHashes {
+		return fmt.Errorf("%w: leaf/proof exceeds size bounds", ErrUnverified)
+	}
+	if store == nil {
+		return fmt.Errorf("%w: no verified store configured", ErrUnverified)
+	}
 	if verifier == nil {
 		verifier = MerkleVerifier{}
 	}
@@ -345,6 +423,15 @@ func AdmitChunk(ctx context.Context, store VerifiedStore, verifier LeafVerifier,
 // AdmitManifest applies the same discipline to manifests: bytes enter
 // the store only if SHA-256(bytes) == artifactId (SPEC §2.6).
 func AdmitManifest(ctx context.Context, store ManifestStore, artifactID, manifestBytes []byte) error {
+	if len(artifactID) != 32 {
+		return fmt.Errorf("%w: artifactId must be 32 bytes", ErrUnverified)
+	}
+	if len(manifestBytes) > MaxManifestBytes {
+		return fmt.Errorf("%w: manifest exceeds format bound", ErrUnverified)
+	}
+	if store == nil {
+		return fmt.Errorf("%w: no manifest store configured", ErrUnverified)
+	}
 	if sha256.Sum256(manifestBytes) != [32]byte(artifactID) {
 		return fmt.Errorf("%w: manifest bytes do not hash to artifactId", ErrUnverified)
 	}

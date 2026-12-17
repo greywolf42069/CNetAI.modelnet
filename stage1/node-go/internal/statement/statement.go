@@ -17,9 +17,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"modelnet/node-go/internal/cbordet"
 	"modelnet/node-go/internal/identity"
@@ -108,8 +110,13 @@ func checkAddrs(addrs []string) error {
 		return fmt.Errorf("%w: too many addrs", ErrInvalid)
 	}
 	for _, a := range addrs {
-		if !strings.HasPrefix(a, "/") || len(a) > 512 {
-			return fmt.Errorf("%w: addr must be a multiaddr string <=512 chars", ErrInvalid)
+		// Valid UTF-8 is part of the wire schema (CBOR text): Build
+		// must not mint a statement its own Verify rejects as
+		// malformed (gate LOW — invalid-UTF-8 addr "/\xff\xfe" used
+		// to build, then fail Verify). checkAddrs is shared by
+		// Build and Verify, so both refuse it identically.
+		if !strings.HasPrefix(a, "/") || len(a) > 512 || !utf8.ValidString(a) {
+			return fmt.Errorf("%w: addr must be a valid-UTF-8 multiaddr string <=512 bytes", ErrInvalid)
 		}
 	}
 	return nil
@@ -133,11 +140,32 @@ func Build(id *identity.Identity, artifactID []byte, ranges []Range,
 	if err != nil {
 		return nil, err
 	}
+	// TTL is whole seconds on the wire. Round UP so a sub-second (or
+	// fractional-second) ttl never produces expires<=issued, which
+	// Verify would reject — Build must not mint statements its own
+	// Verify refuses (LOW). Reject out-of-cap ttls BEFORE any
+	// arithmetic on them: ttl is a signed nanosecond count, so the
+	// round-up addition wraps for ttl near math.MaxInt64 and the
+	// wrapped (negative) quotient used to slip past the cap check,
+	// minting a statement Verify then refused for its expiry
+	// window (gate LOW, max-duration end of the sub-second class).
+	// With ttl <= cap established first, the round-up cannot wrap
+	// and the rounded value is in [1, RecordTTLSeconds] by
+	// construction — every Build output verifies at build time.
 	if ttl <= 0 || ttl > RecordTTLSeconds*time.Second {
 		return nil, fmt.Errorf("%w: ttl out of bounds", ErrInvalid)
 	}
+	ttlSeconds := int64((ttl + time.Second - 1) / time.Second)
 	if now.IsZero() {
 		now = time.Now()
+	}
+	// Same always-verifies rule at the issued end: a pre-epoch or
+	// near-MaxInt64 issued would wrap the uint64 wire fields (or
+	// Verify's int64 expiry comparison) into a statement Verify
+	// refuses as future-dated/expired. Reject instead of minting.
+	if nowUnix := now.Unix(); nowUnix < 0 ||
+		nowUnix > math.MaxInt64-RecordTTLSeconds-clockSkewTolerance {
+		return nil, fmt.Errorf("%w: issued time out of bounds", ErrInvalid)
 	}
 	issued := uint64(now.Unix())
 	rangesCBOR := make([]any, len(norm))
@@ -152,10 +180,10 @@ func Build(id *identity.Identity, artifactID []byte, ranges []Range,
 		payout = []byte{}
 	}
 	stmtBytes, err := cbordet.Encode(map[string]any{
-		"v": uint64(1), "peer": id.PeerIDBytes(), "pub": []byte(id.Pub),
+		"v": uint64(1), "peer": id.PeerIDBytes(), "pub": []byte(id.Pub()),
 		"payout": payout, "artifact": artifactID, "ranges": rangesCBOR,
 		"addrs": addrsCBOR, "issued": issued,
-		"expires": issued + uint64(ttl/time.Second), "seq": seq,
+		"expires": issued + uint64(ttlSeconds), "seq": seq,
 	})
 	if err != nil {
 		return nil, err
@@ -322,12 +350,37 @@ func ManifestKey(artifactID []byte) []byte {
 	return h[:]
 }
 
+// validateRangesForKeys re-checks the normalizeRanges bounds on a
+// possibly directly-constructed Statement (not via Verify/Build), so
+// Keys/KeyCount can never truncate a huge file/shard index into
+// uint32 key space or materialize attacker-sized key sets (M3).
+func (s *Statement) validateRangesForKeys() error {
+	if len(s.Artifact) != 32 {
+		return fmt.Errorf("%w: artifactId must be 32 bytes", ErrInvalid)
+	}
+	if len(s.Ranges) > MaxRanges {
+		return fmt.Errorf("%w: too many ranges", ErrInvalid)
+	}
+	for _, r := range s.Ranges {
+		if r.Hi <= r.Lo || r.File >= MaxFilesPerArtifact || r.Hi > MaxLeavesPerFile {
+			return fmt.Errorf("%w: range out of bounds", ErrInvalid)
+		}
+	}
+	return nil
+}
+
 // KeyCount returns how many DHT keys Keys would materialize, computed
 // arithmetically (merged shard intervals per file) WITHOUT building
 // any key. Admission checks this against the per-peer cap first, so a
 // statement spanning many shards is refused by counting, not by
-// allocating (H3). Assumes ranges passed normalizeRanges (Verify/Build).
+// allocating (H3). A statement with out-of-bounds ranges (only
+// possible if directly constructed, bypassing Verify) reports
+// MaxRecordsPerPeer+1 — over every admission cap — instead of a
+// truncated/overflowed count.
 func (s *Statement) KeyCount() int {
+	if err := s.validateRangesForKeys(); err != nil {
+		return MaxRecordsPerPeer + 1
+	}
 	intervals := map[uint64][][2]uint64{} // file -> [firstShard, lastShard]
 	for _, r := range s.Ranges {
 		intervals[r.File] = append(intervals[r.File],
@@ -355,11 +408,15 @@ func (s *Statement) KeyCount() int {
 // Keys returns every DHT key the statement is published under: the
 // artifact key plus each range-shard key its ranges overlap. It
 // refuses (rather than materializing) a statement whose key count
-// exceeds the per-peer record cap — such a statement can never be
-// admitted to a record store or published to the DHT (H3). Range
-// bounds from normalizeRanges keep file/shard indices inside uint32,
-// so the conversions below cannot truncate.
+// exceeds the per-peer record cap, and refuses out-of-bounds ranges
+// outright — such a statement can never be admitted to a record
+// store or published to the DHT (H3/M3). Range bounds keep
+// file/shard indices inside uint32, so conversions cannot truncate,
+// including for directly-constructed Statement structs.
 func (s *Statement) Keys() ([][]byte, error) {
+	if err := s.validateRangesForKeys(); err != nil {
+		return nil, err
+	}
 	if s.KeyCount() > MaxRecordsPerPeer {
 		return nil, fmt.Errorf("%w: statement spans too many record keys", ErrInvalid)
 	}

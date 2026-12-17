@@ -127,10 +127,14 @@ func TestHandlers(t *testing.T) {
 	if resp.Status != StatusBadRequest {
 		t.Fatalf("want BAD_REQUEST, got %d", resp.Status)
 	}
-	// BUSY shedding at capacity.
-	h.MaxInFlight = 0 // shed everything via negative capacity check path
-	h.inFlight.Store(1)
+	// BUSY shedding at capacity (mandatory: <=0 means default, so
+	// hold the single slot explicitly).
 	h.MaxInFlight = 1
+	release, ok := h.acquire("")
+	if !ok {
+		t.Fatal("acquire failed")
+	}
+	defer release()
 	req, _ = EncodeChunkRequest(ChunkRequest{artifact, 0, 0, 1, true})
 	resp, _ = DecodeChunkResponse(h.HandleChunk(context.Background(), req))
 	if resp.Status != StatusBusy {

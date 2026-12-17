@@ -1,18 +1,24 @@
 # ModelNet Stage 1 — Transport Design (libp2p minimum viable)
 
-**Status:** DESIGN + record-format prototype (2026-12-16). This document
-specifies the Stage 1 transport and pins the wire/record formats that
-independent implementations must agree on. `protocol/transport.py`
-implements and tests those formats (peer identity, signed provider
-statements, provider-record keying/store, chunk/manifest codecs,
-verify-before-store admission) in dependency-free Python.
+**Status:** DESIGN + record-format prototype + Go node skeleton
+(2026-12-16). This document specifies the Stage 1 transport and pins
+the wire/record formats that independent implementations must agree
+on. `protocol/transport.py` implements and tests those formats (peer
+identity, signed provider statements, provider-record keying/store,
+chunk/manifest codecs, verify-before-store admission) in
+dependency-free Python; `node-go/` is a go-libp2p skeleton (stack
+call still Wolf's to lock) implementing the same formats
+byte-identically, with two loopback hosts exchanging a verified
+chunk in tests.
 
-**What does not exist yet:** a running libp2p node. No Noise handshake, no
-DHT RPC, no NAT traversal has been exercised between real machines. Claim
-discipline: "transport formats pinned and tested," never "mesh live,"
-until two real machines behind real NATs exchange a verified chunk
-(the Lane 3 done-criterion). Stage 0 contracts are untouched by anything
-here; transport is Stage 1 construction.
+**What does not exist yet:** a live mesh. No NAT traversal has been
+exercised between real machines, the binary serves `NOT_HAVE` (no
+slice store wired), and there is no shipped bootstrap list. Claim
+discipline: "transport formats pinned and tested; node skeleton
+builds; two loopback hosts exchange a verified chunk," never "mesh
+live," until two real machines behind real NATs exchange a verified
+chunk (the Lane 3 done-criterion). Stage 0 contracts are untouched
+by anything here; transport is Stage 1 construction.
 
 Basis: SPEC §3 (node & network), §3.4 (Kademlia), §3.6 (chunk transfer),
 §5.2/§5.7 (provider/slice statements). Parameters marked `PROPOSED` are
@@ -30,7 +36,7 @@ design choices awaiting testnet measurement, not locks.
 | Muxing | yamux (`/yamux/1.0.0`) | Over TCP; QUIC muxes natively. mplex legacy only. |
 | Identify | `/ipfs/id/1.0.0` + push | Learn listen addrs, protocols, observed addr (feeds AutoNAT). |
 | Ping | `/ipfs/ping/1.0.0` | Liveness/RTT for peer scoring and relay health. |
-| Discovery | Kademlia DHT (`/modelnet/kad/1.0.0`), mDNS (LAN), Gossipsub peer exchange | Private DHT protocol ID: ModelNet records never pollute (or depend on) the IPFS DHT. |
+| Discovery | Kademlia DHT (`/modelnet/kad/1.0.0`), mDNS (LAN, **opt-in, default off** — it auto-connects to LAN peers), Gossipsub peer exchange | Private DHT protocol ID: ModelNet records never pollute (or depend on) the IPFS DHT. Default listen is **loopback**; all-interfaces is an explicit operator opt-in. |
 | Pub/sub | Gossipsub, strict signing | Topics per SPEC §3.3; validate-before-forward. |
 | NAT | AutoNAT + circuit relay v2 + DCUtR | §5 below. |
 
@@ -86,7 +92,20 @@ Rules that carry over unchanged from v0.1:
   peer fetch, `manifestURI`) are used only after
   `SHA-256(bytes) == artifactId` (SPEC §2.6).
 - **Transfer unit ≤ 4 leaves** (1 MiB) per chunk request (SPEC §2.3);
-  bulk sync pipelines requests across streams/peers.
+  bulk sync pipelines requests across streams/peers. Chunk indices
+  are bounds-checked with checked arithmetic (file < 4096,
+  leaf range within the 2^22-leaf file cap, no wraparound).
+- **Manifest bound:** no manifest over 1 MiB is valid (SPEC §2.6);
+  fetches and handlers enforce it (frame cap = bound + framing),
+  and handler source responses are size/hash-checked before serving
+  — oversized or wrong-hash source bytes are `NOT_HAVE`, never
+  relayed as-is.
+- **Load shedding is mandatory:** `BUSY` caps concurrent serves
+  globally and per peer across all application protocols (Go
+  skeleton: 64 / 8; zero config selects the defaults, never
+  unlimited). Every stream read/write is deadline-bound and
+  ctx-cancellable; per-peer/per-protocol stream and connection
+  limits are configured at the libp2p resource-manager layer.
 - Leaf-hash lists (v0.1 `/hashes`) have no v1 protocol: proofs ride with
   chunks, and a partial holder serves proofs from its persisted proof
   data. If hash-list exchange proves necessary at scale it gets its own
@@ -96,7 +115,22 @@ Gossipsub topics (SPEC §3.3, unchanged): `/modelnet/1/manifest-announce`,
 `/modelnet/1/jobs`, `/modelnet/1/have`, `/modelnet/1/epoch`,
 `/modelnet/1/challenges`. StrictSign + validate-before-forward; the
 `/modelnet/1/have` payload is the signed provider statement of §4, so a
-gossip hint and a DHT record are the same verifiable object.
+gossip hint and a DHT record are the same verifiable object. The
+`/have` validator additionally ignores exact-envelope replays and
+stale/equal-seq re-injections and rate-limits accepted messages per
+originator (30/min) and globally (600/min, bounded state) — the
+per-originator check runs **before** the global check and the
+global window counts accepted messages only, so one peer flooding
+past its own limit cannot burn the shared window with ignored
+messages and silence honest peers (gate F4). Publishing is
+local-peer only; a provider republishing its own envelope (e.g.
+first published before the mesh formed) bypasses its *own* replay
+limiter so late peers can still receive it, while every receiver's
+limiter still ignores replays/stale seq. The Go node subscribes to
+`/modelnet/1/have` at construction and indexes every Accepted
+statement into the capped diversity store — the passive leg of
+merged discovery (§6, shipped). Other topics have size caps only
+until their schemas pin.
 
 ## 4. Provider records: signed statements + Kademlia keying
 
@@ -169,14 +203,32 @@ shardIndex   = leafIndex // 4096        // 4096 × 256 KiB = 1 GiB shards
 - **Store-side admission** (what a DHT node enforces locally; local
   policy, not consensus): signature/expiry/seq verification as above,
   per-key cap (64 `PROPOSED`) and per-peer cap (512 keys `PROPOSED`,
-  checked arithmetically before any key is materialized) —
-  a flooding peer's records are refused/evicted, the network's
-  attention is not consumed. Expired records are pruned, never served.
-  Seq discipline (gate M2): stale seq refused; **equal seq admitted
-  only if byte-identical** to the held envelope (idempotent re-put) —
-  a captured earlier equal-seq statement cannot roll a record back,
-  and DHT value selection breaks equal-seq ties by envelope bytes,
-  never arrival order.
+  checked arithmetically before any key is materialized), plus
+  global ident/bucket bounds. Full buckets are **not
+  first-come-forever**: a newcomer is admitted by evicting the
+  oldest entry of the most-represented diversity group (single key
+  per peer: payout, else one addr prefix, else peer-unique — the
+  census anti-bridging rule), with per-bucket eviction rate limits,
+  so a Sybil flood cannot permanently eclipse an honest provider
+  who arrives after the bucket fills. Free PeerIds mean this bounds
+  the eclipse window rather than solving Sybil flooding;
+  observer-measured hints are the real fix. Expired records are
+  pruned, never served; seq tombstones are bounded and pruned after
+  expiry+grace (seq may then reset), so seq state cannot leak per
+  (peer, artifact) ever seen. Seq discipline (gate M2): stale seq
+  refused; **equal seq admitted only if byte-identical** to the held
+  envelope (idempotent re-put) — a captured earlier equal-seq
+  statement cannot roll a record back, and DHT value selection
+  breaks equal-seq ties by envelope bytes, never arrival order.
+  The Go node enforces these caps on the kad wire path via a capped
+  datastore wrapper (statement values, provider records, manifest
+  values) under the record validator; publishing a statement is
+  local-peer only. Record keys carry the §4.2 key / artifactId as
+  **canonical lowercase hex** only: the validator refuses uppercase
+  hex keys (which would split one record key into two cap
+  namespaces and file records under keys no finder constructs),
+  and the datastore bucket-normalizes the hex segment to lowercase
+  as defense in depth for direct writes.
 
 `protocol/transport.py` implements §4.1–4.2 exactly (statement
 build/verify, key derivation, capped expiring record store, closest-peer
@@ -247,14 +299,113 @@ metadata exposure is real even though payloads are encrypted.
 
 - **Eclipse/Sybil on the DHT** can hide providers or flood lookups; it
   cannot corrupt bytes or move money (verify-before-store, §3).
-  Mitigations are stock kad-dht hardening (disjoint lookup paths,
-  peer diversity) plus census diversity discounting (SPEC §5.5).
-- **Statement spam** is bounded by store caps, expiry, and signature
-  cost; **gossip spam** by StrictSign, validate-before-forward, and
-  per-topic rate limits (SPEC §3.3).
-- **Chunk-serving DoS**: `BUSY` shedding, per-peer stream/rate limits
-  (local policy). No provider owes bandwidth; paid availability is
-  proven by challenges/audits, not by serving strangers on demand.
+  Census diversity discounting (SPEC §5.5) bounds what hidden or
+  Sybil providers can claim. See the named residual below.
+- **`GO-2024-3218` — kad-dht content censorship (named residual, no
+  upstream fix).** `govulncheck` (2026-12-16) reports exactly one
+  vulnerability in the Go node: `GO-2024-3218`, "Content Censorship
+  in IPFS via Kademlia DHT abuse," in `go-libp2p-kad-dht` v0.43.1,
+  **Fixed in: N/A** — there is no upstream patch to take, and a
+  version bump cannot clear it. The class is inherent to stock
+  kad-dht: an attacker who mints identities positioned near a
+  record key (or eclipses a victim's routing table) can censor
+  provider/value discovery for that key — records are made
+  *unfindable*, renewably, for the cost of free PeerIds. This is a
+  **liveness/censorship residual, not an integrity one**: censored
+  or Sybil-served records still cannot be forged, because every
+  statement is signature/expiry/schema/key-binding verified
+  store-side and re-verified by the finder (§4), manifests are
+  hash-is-truth (§3), and chunks are Merkle-verified before store.
+  Mitigations already in place: private protocol prefix
+  (`/modelnet/kad/1.0.0` — no IPFS DHT pollution or dependence), no
+  shipped bootstrap list (no default seed set to eclipse first),
+  fail-closed validator on every `PUT_VALUE`, capped datastore
+  with diversity-aware eviction on the wire path (§4.2),
+  statement re-verification + peer/key binding in `FindProviders`,
+  local-peer-only publishing, and `/have` gossip rate limits that
+  one peer cannot use to silence others (gate F4). What remains
+  exposed despite all of that: routing-table eclipse and
+  closest-peer censorship of the DHT leg itself. The discovery
+  fallback below now **ships** (gate §5.5's alternative to written
+  acceptance), so DHT censorship alone no longer hides a provider
+  that gossips or answers `/have`; it bounds, not eliminates, the
+  residual — gossip meshes can be eclipsed too, and discovery
+  availability must still never be quoted as guaranteed. Name the
+  residual in release notes for any version shipping stock kad-dht.
+  - **Discovery fallback (SHIPPED in the Go node, 2026-12-16).**
+    Gossip-carried `/have` statements are a second discovery path,
+    not a hint. (1) *Passive index:* the node subscribes to
+    `/modelnet/1/have` at construction and indexes every statement
+    the validator Accepts (StrictSign originator binding, replay/
+    stale-seq refusal, per-peer-before-global rate limits) into
+    the same capped, diversity-evicting record store the DHT
+    admission path uses (per-key 64, per-peer 512 keys checked
+    arithmetically, global bounds, expiry pruning) — gossip fills
+    the index only within the caps that already bound DHT spam,
+    and index refusal under caps never penalizes forwarding.
+    Providers publish via `PublishProviderStatement` (gossip +
+    DHT; `-no-dht`/`DisableDHT` runs gossip+solicitation only).
+    (2) *Merged lookup:* `FindProviders` (key),
+    `FindProvidersForArtifact`, and `FindProvidersForLeaf` query
+    the DHT (bounded, default 10 s) and the gossip index and merge
+    by (peer, artifact), highest-seq verified statement per peer,
+    equal-seq smallest envelope, capped at 64 with diversity
+    round-robin selection; every leg's statements are re-verified
+    and must claim the queried key. The fallback therefore engages
+    automatically when the DHT returns nothing, times out, errors,
+    or returns only unverifiable records (dropped in
+    `FindProviders`, whose examination is hard-capped at 256
+    discovered records so an all-invalid flood bounds the seen-set
+    and fetch count). Fetches dial the addrs in the signed
+    statement directly (relay addrs included, §5) — no DHT
+    round-trip is needed to reach a gossip-discovered provider.
+    Nothing found anywhere plus a failed DHT leg returns that
+    error, never a false "no providers." (3) *Active solicitation
+    (last resort):* when DHT+gossip both come up empty and the
+    artifact is known, direct `/modelnet/have/1.0.0` queries to a
+    bounded (default fanout 8, max 32, disable-able),
+    diversity-chosen set of already-known peers (connected first,
+    then peerstore/bootstrap/relay contacts); each answer is
+    verified, bound to the queried peer and artifact, must claim
+    the key, and is indexed under the same caps. Outbound
+    solicitation is rate-limited (once per peer+artifact per
+    minute, global window, bounded state); inbound serving is
+    bounded by the handlers' BUSY shedding. Passive-first ordering
+    is deliberate: subscribing to `/have` reveals far less interest
+    than an active want-query naming an artifact. Honest limits:
+    it helps only for providers who gossip (or answer `/have`) and
+    only while the victim's gossip mesh is not itself eclipsed;
+    statements are ≤24 h claims, so the index is a
+    freshness-bounded cache, not an archive (providers must
+    republish before expiry and after mesh formation); and
+    possession is still proven by challenges, never by discovery
+    (§4.1). Two-node loopback tests cover DHT-disabled and
+    DHT-empty discovery via the gossip index (solicitation
+    disabled, `/have` handler serving `NOT_HAVE`, so the index leg
+    is isolated) and solicitation with an empty index.
+- **Statement spam** is bounded by store caps with diversity
+  eviction, expiry, and signature cost; **gossip spam** by
+  StrictSign, validate-before-forward, and per-topic rate limits
+  (`/have` implemented; other topics with their schemas, SPEC §3.3).
+- **Chunk-serving DoS**: mandatory `BUSY` shedding (global +
+  per-peer, all protocols), stream deadlines, resource-manager
+  stream/connection/memory limits (local policy). No provider owes
+  bandwidth; paid availability is proven by challenges/audits, not
+  by serving strangers on demand.
+- **Keystore**: seed file 0600 in a 0700 parent, symlinks refused
+  at the file, the parent, and every ancestor component (name the
+  real path), permissions/owner checked on the open descriptor
+  before reading, fsynced creation, and created dirs/file
+  explicitly chmodded 0700/0600 so a hostile umask (0777) cannot
+  leave a 0000 seed that bricks startup; optional passphrase
+  encryption at rest (PBKDF2-HMAC-SHA256 + AES-256-GCM). Ancestor
+  TOCTOU is mitigated by an openat-style component walk: each
+  component is pinned by dir fd (`O_PATH|O_DIRECTORY|O_NOFOLLOW`
+  on Linux, missing components `mkdirat`-created and chmodded via
+  the pinned fd) and every seed operation is relative to the
+  pinned parent fd, so swapping a component for a symlink after
+  the check cannot redirect the seed. Without a passphrase, disk
+  access is key access.
 - **Peer scoring** is local and non-transferable (SPEC §3.5): invalid
   records, bad chunks, and failed challenges lower local score;
   nothing propagates as authority.
@@ -263,12 +414,15 @@ metadata exposure is real even though payloads are encrypted.
 
 1. Pick node stack (go-libp2p default assumption).
 2. Node skeleton: identity keystore, TCP+QUIC, Noise, yamux, identify,
-   ping, mDNS; two-node local chunk fetch over `/modelnet/chunk/1.0.0`
-   with verify-before-store against the persistent slice store.
+   ping, mDNS (opt-in); two-node local chunk fetch over
+   `/modelnet/chunk/1.0.0` with verify-before-store — **done in
+   skeleton form** (`node-go/`, loopback tests); wiring the
+   persistent slice store remains.
 3. Kad-dht (`/modelnet/kad/1.0.0`) publishing/looking up §4 records
    byte-identically to `transport.py` vectors; cross-implementation
-   record test (Python-built statement verified by the node and back).
-4. Gossipsub topics with validate-before-forward; `/have` = §4 statement.
+   record test (Python-built statement verified by the node and back)
+   — **done in skeleton form**, including wire-path record caps.
+4. Gossipsub topics with validate-before-forward; `/have` = §4 statement — **done**, including the §6 discovery fallback (passive `/have` index, merged DHT+gossip lookup, bounded solicitation).
 5. AutoNAT + relay v2 (client + optional service) + DCUtR; measure
    hole-punch success between two residential NATs. **This is the
    Lane 3 done-criterion.**

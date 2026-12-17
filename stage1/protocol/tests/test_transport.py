@@ -8,7 +8,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from protocol import cbor_det, merkle, transport as tr
+from protocol import cbor_det, merkle, registry, transport as tr
 from protocol.slices import SliceStore
 
 NOW = 1_800_000_000
@@ -173,6 +173,47 @@ class TestProviderStatement(unittest.TestCase):
                                         payout=b"\x00" * 19, now=NOW)
 
 
+    def test_addr_length_cap_is_utf8_bytes_like_go(self):
+        # LOW divergence: Go caps addr at 512 BYTES (len(string));
+        # Python capped chars, so a 300-rune/600-byte addr built
+        # here and rejected there. Both build and verify now cap
+        # UTF-8 bytes.
+        a = ident()
+        ok_addr = "/" + "\u00e9" * 255       # 511 bytes, 256 chars
+        env = tr.build_provider_statement(
+            a, AID, [[0, 0, 1]], addrs=[ok_addr], now=NOW)
+        self.assertEqual(
+            tr.verify_provider_statement(env, now=NOW)["addrs"],
+            [ok_addr])
+        big_addr = "/" + "\u00e9" * 300      # 601 bytes, 301 chars
+        with self.assertRaises(tr.TransportError):
+            tr.build_provider_statement(
+                a, AID, [[0, 0, 1]], addrs=[big_addr], now=NOW)
+        # Hand-signed statement carrying it: refused at verify.
+        stmt = {"v": 1, "peer": a.peer_id, "pub": a.pubkey,
+                "payout": b"", "artifact": AID, "ranges": [[0, 0, 1]],
+                "addrs": [big_addr], "issued": NOW,
+                "expires": NOW + 3600, "seq": 0}
+        stmt_bytes = cbor_det.encode(stmt)
+        sig = a.sign(b"modelnet/1/provider-statement\x00" + stmt_bytes)
+        with self.assertRaises(tr.TransportError):
+            tr.verify_provider_statement(
+                cbor_det.encode([1, stmt_bytes, sig]), now=NOW)
+
+    def test_surrogate_addr_raises_transport_error(self):
+        # LOW: a surrogate code point in an addr used to escape as
+        # a raw UnicodeEncodeError from the CBOR encoder. It is a
+        # shape-invalid addr: build raises TransportError, and the
+        # observed-addr parser rejects it as a hint (None).
+        a = ident()
+        for bad in ("/ip4/45.9.1.5/tcp/4001\ud800", "/dns/\udfff",
+                    "/\ud800"):
+            with self.assertRaises(tr.TransportError):
+                tr.build_provider_statement(
+                    a, AID, [[0, 0, 1]], addrs=[bad], now=NOW)
+            self.assertIsNone(tr.canonical_observed_addr_key(bad))
+
+
 class TestProviderRecordStore(unittest.TestCase):
     def put(self, store, a, aid=AID, ranges=((0, 0, 100),), **kw):
         kw.setdefault("now", NOW)
@@ -253,8 +294,12 @@ class TestProviderRecordStore(unittest.TestCase):
         store = tr.ProviderRecordStore(max_per_key=2, max_per_peer=3)
         self.put(store, ident(1))
         self.put(store, ident(2))
-        with self.assertRaises(tr.TransportError):   # per-key cap
-            self.put(store, ident(3))
+        # Per-key cap is a size bound, not first-come-forever (M3):
+        # the newcomer is admitted by evicting the oldest record.
+        self.put(store, ident(3))
+        peers = {s["peer"]
+                 for s in store.providers_for_artifact(AID, now=NOW)}
+        self.assertEqual(peers, {ident(2).peer_id, ident(3).peer_id})
         store2 = tr.ProviderRecordStore(max_per_peer=2)
         with self.assertRaises(tr.TransportError):   # artifact + 2 shards > 2
             self.put(store2, ident(1), ranges=((0, 0, 9000),))
@@ -331,6 +376,256 @@ class TestVerifyBeforeStore(unittest.TestCase):
         self.assertFalse(tr.admit_chunk(store, 0, 5, leaves[3], proof))
         self.assertFalse(store.has_leaf(0, 4))
         self.assertFalse(store.has_leaf(0, 5))
+
+class TestRecordStoreAntiFlood(unittest.TestCase):
+    """M3 regressions: diversity-aware admission/eviction and bounded
+    seq tombstones. The honest 65th provider is not refused behind a
+    Sybil fill."""
+
+    def env(self, n, seq=0, ttl=tr.RECORD_TTL_SECONDS, now=NOW,
+            ranges=((0, 0, 100),)):
+        return tr.build_provider_statement(
+            ident(n), AID, [list(r) for r in ranges], seq=seq, ttl=ttl,
+            now=now)
+
+    def test_sybil_component_cannot_fill_bucket(self):
+        store = tr.ProviderRecordStore()   # per-key cap 64
+        admitted = 0
+        for i in range(1, 65):
+            try:
+                store.put(self.env(i), now=NOW,
+                          observer_hint="/ip4/45.9.1.%d/tcp/4001"
+                          % (10 + i % 200))
+                admitted += 1
+            except tr.TransportError:
+                pass
+        # One observer-measured /24 component holds at most the
+        # per-component cap, however many PeerIds it mints.
+        self.assertEqual(admitted, tr.MAX_RECORDS_PER_COMPONENT_PER_KEY)
+        # The honest provider from elsewhere is admitted, not eclipsed.
+        store.put(self.env(200), now=NOW,
+                  observer_hint="/ip4/45.77.1.5/tcp/4001")
+        peers = {s["peer"] for s in store.providers_for_artifact(AID, now=NOW)}
+        self.assertIn(ident(200).peer_id, peers)
+
+    def test_full_bucket_evicts_oldest_of_most_represented(self):
+        store = tr.ProviderRecordStore(max_per_key=4,
+                                       max_per_component_per_key=4)
+        # Bucket: 3 from one component + 1 singleton, all same expiry.
+        for i in (1, 2, 3):
+            store.put(self.env(i), now=NOW, observer_hint="one-operator")
+        store.put(self.env(4), now=NOW, observer_hint="other-operator")
+        # Newcomer evicts the oldest of the most-represented
+        # component (ident 1), not the singleton.
+        store.put(self.env(5), now=NOW, observer_hint="honest-operator")
+        peers = {s["peer"] for s in store.providers_for_artifact(AID, now=NOW)}
+        self.assertEqual(peers, {ident(i).peer_id for i in (2, 3, 4, 5)})
+        # Equal expiry / no hint: eviction is unconditional (M3) —
+        # the newcomer is never refused behind a full bucket.
+        store2 = tr.ProviderRecordStore(max_per_key=2)
+        store2.put(self.env(1), now=NOW)
+        store2.put(self.env(2), now=NOW)
+        store2.put(self.env(3), now=NOW)
+        peers2 = {s["peer"]
+                  for s in store2.providers_for_artifact(AID, now=NOW)}
+        self.assertEqual(peers2, {ident(2).peer_id, ident(3).peer_id})
+
+    def test_honest_65th_admitted_behind_floods(self):
+        # M3 residual regressions (Go parity): 64 Sybils fill the
+        # bucket; the honest 65th is admitted by eviction in every
+        # flood shape that used to refuse it.
+        # (a) No observer hint, equal expiry.
+        store = tr.ProviderRecordStore()
+        for i in range(1, 65):
+            store.put(self.env(i), now=NOW)
+        store.put(self.env(200), now=NOW)
+        peers = {s["peer"] for s in store.providers_for_artifact(AID, now=NOW)}
+        self.assertIn(ident(200).peer_id, peers)
+        self.assertEqual(len(peers), 64)
+        # (b) Distinct observed /24 hints, equal expiry.
+        store = tr.ProviderRecordStore()
+        for i in range(1, 65):
+            store.put(self.env(i), now=NOW,
+                      observer_hint="/ip4/45.%d.1.5/tcp/4001" % i)
+        store.put(self.env(200), now=NOW,
+                  observer_hint="/ip4/45.200.1.5/tcp/4001")
+        peers = {s["peer"] for s in store.providers_for_artifact(AID, now=NOW)}
+        self.assertIn(ident(200).peer_id, peers)
+        self.assertEqual(len(peers), 64)
+        # (c) Max-expiry flood: issued at the +3600s skew tolerance
+        # with 24h TTL. Honest at normal expiry AND at equal max
+        # expiry both admitted; attackers refreshing in place gain
+        # no permanent eclipse.
+        for honest_now in (NOW, NOW + 3600):
+            store = tr.ProviderRecordStore()
+            for i in range(1, 65):
+                store.put(self.env(i, now=NOW + 3600), now=NOW)
+            store.put(self.env(200, now=honest_now), now=NOW)
+            peers = {s["peer"]
+                     for s in store.providers_for_artifact(AID, now=NOW)}
+            self.assertIn(ident(200).peer_id, peers, honest_now)
+            self.assertEqual(len(peers), 64)
+
+    def test_global_caps_records_artifacts_buckets(self):
+        # M3: total records / artifacts / buckets are hard-bounded,
+        # refusal is atomic (nobody evicted), and a put whose own
+        # eviction frees the slot still fits under the cap.
+        aid3 = hashlib.sha256(b"third").digest()
+        store = tr.ProviderRecordStore(max_records=3)
+        for i, aid in enumerate((AID, AID2, aid3), start=1):
+            store.put(tr.build_provider_statement(
+                ident(i), aid, [[0, 0, 100]], now=NOW), now=NOW)
+        with self.assertRaises(tr.TransportError):
+            store.put(tr.build_provider_statement(
+                ident(4), AID, [[0, 0, 100]], now=NOW), now=NOW)
+        self.assertEqual(len(store), 3)
+        # Eviction frees the record slot: full bucket + global cap
+        # still admits the newcomer.
+        store = tr.ProviderRecordStore(max_per_key=2, max_records=2)
+        for i in (1, 2, 3):
+            store.put(self.env(i), now=NOW)
+        self.assertEqual(len(store), 2)
+        self.assertIn(ident(3).peer_id, {s["peer"] for s in
+                      store.providers_for_artifact(AID, now=NOW)})
+        # Artifact cap: a third artifact refuses even with record
+        # headroom; a second provider for a known artifact fits.
+        store = tr.ProviderRecordStore(max_artifacts=2)
+        store.put(self.env(1), now=NOW)
+        store.put(tr.build_provider_statement(
+            ident(2), AID2, [[0, 0, 100]], now=NOW), now=NOW)
+        with self.assertRaises(tr.TransportError):
+            store.put(tr.build_provider_statement(
+                ident(3), aid3, [[0, 0, 100]], now=NOW), now=NOW)
+        store.put(self.env(4), now=NOW)
+        self.assertEqual(len(store), 3)
+        # Bucket cap: each statement here occupies 2 buckets
+        # (artifact + shard); a new artifact would need 2 more.
+        store = tr.ProviderRecordStore(max_buckets=3)
+        store.put(self.env(1), now=NOW)
+        with self.assertRaises(tr.TransportError):
+            store.put(tr.build_provider_statement(
+                ident(2), AID2, [[0, 0, 100]], now=NOW), now=NOW)
+        self.assertEqual(len(store), 1)   # atomic: nothing stored
+        store.put(self.env(3), now=NOW)   # same buckets: fits
+        self.assertEqual(len(store), 2)
+
+    def test_expired_pruned_on_put_and_seq_tombstone_bounded(self):
+        store = tr.ProviderRecordStore(max_tombstones=3)
+        # Fill bucket with short-lived records; after expiry a put
+        # prunes them instead of refusing behind stale records.
+        small = tr.ProviderRecordStore(max_per_key=2)
+        small.put(self.env(1, ttl=60), now=NOW)
+        small.put(self.env(2, ttl=60), now=NOW)
+        small.put(self.env(3, now=NOW + 61), now=NOW + 61)
+        self.assertEqual(
+            len(small.providers_for_artifact(AID, now=NOW + 61)), 1)
+        # Tombstone: seq cannot roll back while it lives, resets
+        # after it lapses, and the map stays bounded.
+        store.put(self.env(10, seq=5, ttl=60), now=NOW)
+        store.prune_expired(NOW + 61)
+        self.assertEqual(len(store), 0)
+        # Tombstone expiry = statement expiry (NOW+60), already lapsed
+        # at NOW+61: seq reset is allowed again.
+        store.put(self.env(10, seq=0, now=NOW + 61), now=NOW + 61)
+        # Evicted record leaves a live tombstone: equal seq refused,
+        # higher seq admitted.
+        store2 = tr.ProviderRecordStore(max_per_key=1)
+        store2.put(self.env(20, seq=5), now=NOW, observer_hint="op-a")
+        store2.put(self.env(21, seq=0, now=NOW + 10), now=NOW + 10,
+                   observer_hint="op-b")   # fresher: evicts ident(20)
+        with self.assertRaises(tr.TransportError):
+            store2.put(self.env(20, seq=5, now=NOW + 20), now=NOW + 20,
+                       observer_hint="op-a")
+        store2.put(self.env(20, seq=6, now=NOW + 20), now=NOW + 20,
+                   observer_hint="op-a")
+        # Bounded: many expired identities leave <= max_tombstones.
+        for i in range(30, 40):
+            store.put(self.env(i, ttl=60), now=NOW)
+        store.prune_expired(NOW + 30)   # tombstones still live window
+        store.prune_expired(NOW + 61)
+        self.assertLessEqual(len(store._tombstones), 3)
+
+
+class TestChunkResponseCaps(unittest.TestCase):
+    """M5: decode caps match the Go node (leaves/leaf size/proof)."""
+
+    def test_caps_enforced(self):
+        leaf = b"x" * 32
+        proof = [b"\x01" * 32]
+        ok = tr.decode_chunk_response(tr.encode_chunk_response(
+            tr.STATUS_OK, [leaf] * 4, [proof] * 4))
+        self.assertEqual(len(ok[1]), 4)
+        hostile = (
+            [tr.STATUS_OK, [leaf] * 5, [proof] * 5],          # >4 leaves
+            [tr.STATUS_OK, [b"x" * 300_000], [proof]],        # leaf size
+            [tr.STATUS_OK, [leaf], [[b"\x01" * 32] * 65]],   # proof len
+            [tr.STATUS_OK, [leaf] * 100,
+             [[b"\x01" * 32] * 1000] * 100],                 # audit shape
+        )
+        for obj in hostile:
+            with self.assertRaises(tr.TransportError):
+                tr.decode_chunk_response(cbor_det.encode(obj))
+        with self.assertRaises(tr.TransportError):
+            tr.decode_chunk_response(b"\x00" * (tr.MAX_CHUNK_RESPONSE_BYTES + 1))
+        with self.assertRaises(tr.TransportError):
+            tr.encode_chunk_response(tr.STATUS_OK, [leaf] * 5, [proof] * 5)
+
+
+class TestRegistryGuard(unittest.TestCase):
+    """M4: registry records name principal vs fee, carry provenance,
+    dedupe, and drop fee-ratio-violating logs. No "amount" field."""
+
+    def fake_log(self, net, fee, tx="0x" + "ab" * 32, log_index="0x0",
+                 block="0x64"):
+        data = (net.to_bytes(32, "big") + fee.to_bytes(32, "big")
+                + (96).to_bytes(32, "big") + (3).to_bytes(32, "big")
+                + b"uri" + b"\x00" * 29)
+        return {
+            "address": registry.CONTRACT,
+            "topics": [registry.sponsored_topic(),
+                       "0x" + "aa" * 32,
+                       "0x" + "0" * 24 + "11" * 20],
+            "data": "0x" + data.hex(),
+            "transactionHash": tx,
+            "logIndex": log_index,
+            "blockNumber": block,
+        }
+
+    def test_principal_fee_provenance_dedupe(self):
+        good = self.fake_log(97 * 10 ** 16, 3 * 10 ** 16)
+        bad_fee = self.fake_log(0, 10 ** 18, tx="0x" + "cd" * 32)
+        # M4 residual: a correct-topic, correct-fee log emitted by
+        # ANOTHER contract must be dropped, never relabeled as
+        # vault provenance; a log with no address likewise.
+        wrong_contract = self.fake_log(
+            97 * 10 ** 16, 3 * 10 ** 16, tx="0x" + "ef" * 32)
+        wrong_contract["address"] = "0x" + "de" * 20
+        no_address = self.fake_log(
+            97 * 10 ** 16, 3 * 10 ** 16, tx="0x" + "12" * 32)
+        del no_address["address"]
+        logs = [good, dict(good), bad_fee, wrong_contract, no_address]
+        orig = registry._rpc
+        registry._rpc = lambda url, method, params, timeout=15: (
+            hex(registry.SEPOLIA_CHAIN_ID) if method == "eth_chainId"
+            else logs)
+        try:
+            out = registry.read_sponsored_events(from_block="0x64")
+        finally:
+            registry._rpc = orig
+        self.assertTrue(out["ok"])
+        self.assertEqual(len(out["events"]), 1)   # deduped, bad dropped
+        ev = out["events"][0]
+        self.assertNotIn("amount", ev)
+        self.assertNotIn("net", ev)
+        self.assertEqual(ev["net_principal_wei"], 97 * 10 ** 16)
+        self.assertEqual(ev["fee_wei"], 3 * 10 ** 16)
+        self.assertEqual(ev["txHash"], "0x" + "ab" * 32)
+        self.assertEqual(ev["logIndex"], 0)
+        self.assertEqual(ev["blockNumber"], 100)
+        self.assertEqual(ev["chainId"], registry.SEPOLIA_CHAIN_ID)
+        self.assertEqual(ev["sourceEvent"], registry.SPONSORED_SIGNATURE)
+        self.assertEqual(ev["sourceContract"],
+                         registry.CONTRACT.lower())
 
 
 if __name__ == "__main__":

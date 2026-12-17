@@ -40,9 +40,13 @@ func main() {
 	home, _ := os.UserHomeDir()
 	identityPath := flag.String("identity",
 		filepath.Join(home, ".modelnet", "identity.seed"),
-		"path to Ed25519 identity seed file (created 0600 if absent)")
+		"path to Ed25519 identity seed file (created 0600 in a 0700 dir if absent)")
+	passphraseEnv := flag.String("identity-passphrase-env", identity.PassphraseEnv,
+		"env var holding the keystore passphrase; if set, the seed is encrypted at rest (AES-256-GCM + PBKDF2) and a legacy plaintext seed is migrated")
 	listen := flag.String("listen", "",
-		"comma-separated listen multiaddrs (default: TCP+QUIC :4001 v4+v6)")
+		"comma-separated listen multiaddrs (default: loopback TCP+QUIC :4001 v4+v6)")
+	publicListen := flag.Bool("public-listen", false,
+		"listen on all interfaces (0.0.0.0/:: :4001) instead of loopback; explicit opt-in for public nodes")
 	bootstrap := flag.String("bootstrap", "",
 		"comma-separated bootstrap peer multiaddrs (…/p2p/<peerId>); none shipped by default")
 	staticRelays := flag.String("static-relays", "",
@@ -53,15 +57,20 @@ func main() {
 		"answer AutoNAT dial-backs for other peers (publicly reachable nodes only)")
 	dhtServer := flag.Bool("dht-server", false,
 		"force Kademlia server mode (default: auto, AutoNAT-driven)")
-	mdns := flag.Bool("mdns", true, "LAN discovery via mDNS")
+	noDHT := flag.Bool("no-dht", false,
+		"disable Kademlia; discovery via gossip /have index + direct solicitation only (GO-2024-3218 fallback)")
+	mdns := flag.Bool("mdns", false, "LAN discovery via mDNS (opt-in: auto-connects to LAN peers found)")
 	flag.Parse()
 
-	id, err := identity.LoadOrCreate(*identityPath)
+	id, err := identity.LoadOrCreateWithPassphrase(*identityPath, os.Getenv(*passphraseEnv))
 	if err != nil {
 		log.Fatalf("identity: %v", err)
 	}
 
 	cfg := node.DefaultConfig()
+	if *publicListen {
+		cfg.ListenAddrs = node.PublicListenAddrs
+	}
 	if *listen != "" {
 		cfg.ListenAddrs = strings.Split(*listen, ",")
 	}
@@ -74,11 +83,13 @@ func main() {
 	cfg.NAT.EnableRelayService = *relayService
 	cfg.NAT.EnableNATService = *natService
 	cfg.DHTServerMode = *dhtServer
+	cfg.DisableDHT = *noDHT
 	cfg.EnableMDNS = *mdns
 
+	// BUSY shedding is mandatory with safe defaults (64 global /
+	// 8 per peer across all protocols); zero values select them.
 	handlers := &transport.Handlers{
 		Leaves: emptySources{}, Manifests: emptySources{}, Have: emptySources{},
-		MaxInFlight: 64,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

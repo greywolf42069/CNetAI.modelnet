@@ -1,14 +1,28 @@
 """Registry read: read-only JSON-RPC queries to the Sepolia SponsorshipVault.
 
 Contract: 0xC485cF13B19eed31AA9170AAc56F4E2B794c95aD
-Reads eth_getLogs for `Sponsored` events -> artifact hash floor list
-(artifactId, sponsor, amount).
+Reads eth_getLogs for `Sponsored` events -> artifact hash floor list.
 
 Event verified against ref/reference/SponsorshipVault.sol (2026-12-16):
     Sponsored(bytes32 indexed artifactId, address indexed sponsor,
               uint128 net, uint128 fee, string manifestURI)
 keccak256 is pure Python (hashlib.sha3_256 is NOT Ethereum keccak).
 FAIL SOFT OFFLINE: any RPC/network error returns an empty list with a note.
+
+PRINCIPAL vs FEE GUARD (v0.3 gate M4): the old record carried
+``"amount": net`` — refundable principal under an ambiguous name,
+exactly the field that must never be wired into demand/net-fees
+(EPOCH.md §1). Records now name the fields for what they are:
+``net_principal_wei`` (refundable, demand 0) and ``fee_wei`` (the
+non-recoverable 3%, the only demand). There is no ``amount`` field.
+Each record also carries full provenance (txHash, logIndex,
+blockNumber, chainId) so epoch accounting can dedupe and derive the
+epoch from the block, and logs whose fee is not exactly
+floor((net+fee)*3/100) are rejected as malformed, never counted.
+A log whose emitting address is not the SponsorshipVault itself is
+dropped, never relabeled as vault provenance (M4): a lying or
+confused RPC cannot dress another contract's log in the vault's
+address, however correct its topic and fee ratio look.
 """
 
 import json
@@ -17,6 +31,9 @@ import urllib.request
 CONTRACT = "0xC485cF13B19eed31AA9170AAc56F4E2B794c95aD"
 SPONSORED_SIGNATURE = "Sponsored(bytes32,address,uint128,uint128,string)"
 DEFAULT_RPC = "https://ethereum-sepolia-rpc.publicnode.com"
+SEPOLIA_CHAIN_ID = 11155111
+FEE_NUMERATOR = 3            # SponsorshipVault: fee = gross*3//100
+FEE_DENOMINATOR = 100
 
 # --- pure-python keccak256 (Ethereum variant) --------------------------------
 
@@ -102,12 +119,99 @@ def _rpc(rpc_url, method, params, timeout=15):
     return resp["result"]
 
 
+def _parse_sponsored_log(log, chain_id):
+    """One eth_getLogs entry -> provenance-carrying record, or None if
+    malformed / reorg-removed / fee-ratio-violating. Fail-closed per
+    log: a bad log is dropped and counted, never half-parsed."""
+    if not isinstance(log, dict) or log.get("removed"):
+        return None
+    # Emitting-contract check (M4): log.address must BE the vault
+    # (case-insensitive; checksummed forms accepted). Missing or
+    # wrong-contract logs are dropped — sourceContract below is
+    # this verified address, never a hardcoded relabel.
+    address = log.get("address")
+    if not isinstance(address, str) \
+            or address.lower() != CONTRACT.lower():
+        return None
+    topics = log.get("topics", [])
+    if len(topics) != 3 or topics[0] != sponsored_topic():
+        return None
+    artifact, sponsor_topic = topics[1], topics[2]
+    if not (isinstance(artifact, str) and len(artifact) == 66
+            and artifact.startswith("0x")):
+        return None
+    if not (isinstance(sponsor_topic, str) and len(sponsor_topic) == 66
+            and sponsor_topic[:26] == "0x" + "0" * 24):
+        return None
+    try:
+        artifact_bytes = bytes.fromhex(artifact[2:])
+        sponsor = "0x" + sponsor_topic[-40:].lower()
+        bytes.fromhex(sponsor[2:])
+        data = bytes.fromhex((log.get("data") or "0x")[2:])
+        tx_hash = log["transactionHash"]
+        if not (isinstance(tx_hash, str) and len(tx_hash) == 66
+                and tx_hash.startswith("0x")):
+            return None
+        bytes.fromhex(tx_hash[2:])
+        log_index = int(log["logIndex"], 16)
+        block_number = int(log["blockNumber"], 16)
+    except (ValueError, KeyError, TypeError):
+        return None
+    if log_index < 0 or block_number < 0 or len(data) < 96:
+        return None
+    # Sponsored(bytes32 indexed, address indexed, uint128 net,
+    #           uint128 fee, string manifestURI)
+    net = int.from_bytes(data[0:32], "big")
+    fee = int.from_bytes(data[32:64], "big")
+    if net >= 1 << 128 or fee >= 1 << 128:
+        return None
+    # Fee-ratio sanity (M4): contract fee = floor(gross*3/100) with
+    # gross = net+fee exactly. Anything else is not a Sponsored log
+    # this contract emitted (or is a lying RPC) — reject, don't count.
+    if fee != (net + fee) * FEE_NUMERATOR // FEE_DENOMINATOR:
+        return None
+    off = int.from_bytes(data[64:96], "big")
+    if off != 96 or off + 32 > len(data):
+        return None
+    ln = int.from_bytes(data[off:off + 32], "big")
+    if ln > 4096 or off + 32 + ln > len(data):
+        return None
+    uri = data[off + 32:off + 32 + ln].decode("utf-8", "replace")
+    return {
+        "artifactId": "0x" + artifact_bytes.hex(),
+        "sponsor": sponsor,
+        # Named for what they are (M4 guard): principal is refundable
+        # and counts 0 demand; only the fee is non-recoverable.
+        "net_principal_wei": net,
+        "fee_wei": fee,
+        "manifestURI": uri,
+        "txHash": tx_hash.lower(),
+        "logIndex": log_index,
+        "blockNumber": block_number,
+        "chainId": chain_id,
+        "sourceContract": address.lower(),
+        "sourceEvent": SPONSORED_SIGNATURE,
+    }
+
+
 def read_sponsored_events(rpc_url=DEFAULT_RPC, from_block="0x0",
-                          timeout=15) -> dict:
-    """Returns {"ok": bool, "events": [{"artifactId","sponsor","amount"}], "note": str}.
+                          timeout=15, chain_id=SEPOLIA_CHAIN_ID) -> dict:
+    """Returns {"ok": bool, "events": [record, ...], "note": str} where
+    each record carries artifactId, sponsor, net_principal_wei,
+    fee_wei, manifestURI, and provenance (txHash, logIndex,
+    blockNumber, chainId, sourceContract, sourceEvent). Duplicate
+    (txHash, logIndex) logs are deduped; malformed logs are dropped
+    and counted in the note. There is deliberately no "amount" field.
 
     FAIL SOFT: offline or RPC errors return ok=False with empty events."""
     try:
+        # Verify the RPC is actually on the expected chain before
+        # trusting its logs under that chainId provenance.
+        rpc_chain = int(_rpc(rpc_url, "eth_chainId", [], timeout=timeout), 16)
+        if rpc_chain != chain_id:
+            return {"ok": False, "events": [],
+                    "note": f"registry chain mismatch: rpc={rpc_chain} "
+                            f"expected={chain_id}"}
         if from_block == "0x0":
             # public RPCs cap getLogs range (~50k blocks); scan recent window
             latest = int(_rpc(rpc_url, "eth_blockNumber", [], timeout=timeout), 16)
@@ -119,29 +223,17 @@ def read_sponsored_events(rpc_url=DEFAULT_RPC, from_block="0x0",
         }], timeout=timeout)
     except Exception as e:  # noqa: BLE001 — intentionally fail-soft on anything
         return {"ok": False, "events": [], "note": f"registry read failed soft: {e}"}
-    events = []
-    for log in logs:
-        topics = log.get("topics", [])
-        data = bytes.fromhex(log.get("data", "0x")[2:] or "0")
-        artifact = None
-        sponsor = None
-        amount = 0
-        # Sponsored(bytes32 indexed, address indexed, uint128 net,
-        #           uint128 fee, string manifestURI)
-        net = fee = 0; uri = ""
-        if len(topics) >= 3:
-            artifact = topics[1]
-            sponsor = "0x" + topics[2][-40:]
-            if len(data) >= 96:
-                net = int.from_bytes(data[0:32], "big")
-                fee = int.from_bytes(data[32:64], "big")
-                off = int.from_bytes(data[64:96], "big")
-                if off + 32 <= len(data):
-                    ln = int.from_bytes(data[off:off+32], "big")
-                    uri = data[off+32:off+32+ln].decode("utf-8", "replace")
-        amount = net
-        events.append({"artifactId": artifact, "sponsor": sponsor,
-                       "amount": amount, "net": net, "fee": fee, "manifestURI": uri,
-                       "txHash": log.get("transactionHash")})
+    events, seen, dropped = [], set(), 0
+    for log in logs if isinstance(logs, list) else []:
+        record = _parse_sponsored_log(log, chain_id)
+        if record is None:
+            dropped += 1
+            continue
+        key = (record["chainId"], record["txHash"], record["logIndex"])
+        if key in seen:
+            dropped += 1
+            continue
+        seen.add(key)
+        events.append(record)
     return {"ok": True, "events": events,
-            "note": f"topic0={sponsored_topic()}"}
+            "note": f"topic0={sponsored_topic()} dropped={dropped}"}
