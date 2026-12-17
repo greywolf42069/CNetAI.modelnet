@@ -16,13 +16,15 @@ window.MODELNET_CONFIG = {
   // config — an older shell may still browse, but txs refuse with
   // "terminal outdated — restart". Bump minAppVersion whenever a config
   // change needs newer shell behavior (selectors, confirm copy, guards).
-  configVersion: 3, // bumped 2026-12-14: modelnet.one canonical, telegram live
-  minAppVersion: 5,
+  configVersion: 4, // bumped 2026-12-17: DEX section (canonical router + six allowlisted quotes)
+  minAppVersion: 5, // unchanged for config v4: DEX is additive; older shells simply lack #win-dex
   // Approval doctrine (F3) — precise form, shown in the wallet note.
   // Buy/sponsor: no approval, ever. Staking: exactly one approval, exact
-  // amount, to the staking contract in CANONICAL.md. We never ask for a
-  // message signature, permit, or unlimited approval.
-  approvalDoctrine: "Buy/sponsor: no approval, ever. Staking: exactly one approval, exact amount, to the staking contract. Never a message signature, permit, or unlimited approval.",
+  // amount, to the staking contract in CANONICAL.md. DEX: exact-amount
+  // approval to the canonical Uniswap V2 router only, only when allowance
+  // is short (ETH-in needs no approval). We never ask for a message
+  // signature, permit, or unlimited approval.
+  approvalDoctrine: "Buy/sponsor: no approval, ever. Staking: exactly one approval, exact amount, to the staking contract. DEX: exact-amount approval to the canonical Uniswap V2 router only, and only when allowance is short (ETH-in needs no approval). Never a message signature, permit, or unlimited approval.",
 
   // ---- identity ----
   name: "ModelNet",
@@ -81,6 +83,27 @@ window.MODELNET_CONFIG = {
   // AMM=Uniswap V2 pair (post-seed), BOUNTY_RESERVE, SEAT_STAKING,
   // FOUNDER_VESTING, LIQUIDITY_SEEDER. The frontend reads addresses ONLY
   // from this object — no contract address is hardcoded anywhere else.
+
+  // ---- DEX (MNST State Exchange) ----
+  // MNST trades ONLY against these exactly six quote assets; MNST is always
+  // one side. No token search, no custom import, no other pairs, ever.
+  // Every address lives here — dex.js hardcodes none.
+  // FLIP TO LIVE (config-only, no code change): set launched:true and set
+  // contracts.MNST + contracts.AMM (the Uniswap V2 MNST/WETH pair) to their
+  // canonical deployed addresses. Until AMM reserves are nonzero (liquidity
+  // seeds after 111 seats sell) the DEX stays read-only "AMM NOT SEEDED".
+  dex: {
+    router: "0x7a250d5630B4cF539739dF2C5dAcb4c659F2488D", // Uniswap V2 Router02 (canonical)
+    weth:   "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", // WETH9 (canonical); native ETH in/out
+    quotes: [
+      { symbol: "USDC",    display: "USDC",    name: "USD Coin",                  address: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", decimals: 6 },
+      { symbol: "USDT",    display: "USDT",    name: "Tether USD",                address: "0xdAC17F958D2ee523a2206206994597C13D831ec7", decimals: 6 },
+      { symbol: "WETH",    display: "ETH",     name: "Wrapped Ether",             address: "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", decimals: 18, native: true },
+      { symbol: "SPX",     display: "SPX6900", name: "SPX6900",                   address: "0xe0f63a424a4439cbe457d80e4f4b51ad25b2c56c", decimals: 8 },
+      { symbol: "Mog",     display: "MOG",     name: "Mog Coin",                  address: "0xaaee1a9723aadb7afa2810263653a34ba2c21c7a", decimals: 18 },
+      { symbol: "BITCOIN", display: "BITCOIN", name: "HarryPotterObamaSonic10Inu", address: "0x72e4f9f808c49a2a61de9c5896298920dc4eeea9", decimals: 8 }
+    ]
+  },
 
   // ---- VRGDA auction params (linear-multiplier form) ----
   // multiplier(t) = clamp(1 + slope * (actualSold - targetSold(t)) / emissionPerDay,

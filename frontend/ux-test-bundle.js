@@ -260,6 +260,7 @@ window.fetch = global.fetch;
 
 eval(fs.readFileSync(path.join(dir, "config.js"), "utf8"));
 eval(fs.readFileSync(path.join(dir, "app.js"), "utf8"));
+eval(fs.readFileSync(path.join(dir, "dex.js"), "utf8"));
 
 /* ---------- CSS cascade: parse style.css, compute display ----------
  * Handles: author rules, specificity (id/class/tag), source order,
@@ -618,7 +619,7 @@ const MOBILE = 375, DESKTOP = 1280;
 // We verify the fixed state directly below; here verify harness honesty:
 // if [hidden]{display:none!important} were missing, win-auction hidden would
 // compute to flex. Detect regression either way.
-const winIds = ["win-manifesto", "win-auction", "win-leaderboard", "win-treasury", "win-addresses", "win-constitution", "win-dialog", "win-shard"];
+const winIds = ["win-manifesto", "win-auction", "win-leaderboard", "win-treasury", "win-addresses", "win-constitution", "win-dialog", "win-shard", "win-dex"];
 
 // close everything first
 for (const id of winIds) $id(id).hidden = true;
@@ -647,7 +648,7 @@ assert("outside tap collapses menu (computed, mobile)", computedDisplay(menu, MO
 
 // desktop icons visible at mobile width — the Android-reachability bug
 const icons = qsa(document, ".desktop-icon");
-assert("desktop icons exist (incl. 1071 shard)", icons.length === 11, "count=" + icons.length);
+assert("desktop icons exist (incl. 1071 shard)", icons.length === 12, "count=" + icons.length);
 icons.forEach(ic => {
   if (ic.hidden) return; // #icon-install is a hidden PWA install icon
   const lbl = ic.querySelector(".icon-label");
@@ -845,6 +846,53 @@ assert(".window-body computed overflow is auto/scroll at mobile (content scrolls
 // maximized windows: still exactly viewport minus taskbar in mobile cascade
 const maxRuleMobile = cssRules.filter(r => /window\.maximized/.test(r.sel) && r.prop === "height" && mediaApplies(r.media, MOBILE));
 assert("maximized height rule present in mobile cascade", maxRuleMobile.length > 0);
+
+// 19. MNST DEX
+console.log("\n== MNST DEX ==");
+const dexWin = $id("win-dex");
+assert("win-dex exists", !!dexWin);
+assert("win-dex computed display:none when hidden (desktop)", computedDisplay(dexWin, DESKTOP) === "none", "got " + computedDisplay(dexWin, DESKTOP));
+assert("win-dex computed display:none when hidden (mobile 375)", computedDisplay(dexWin, MOBILE) === "none", "got " + computedDisplay(dexWin, MOBILE));
+const dexIcon = qsa(document, ".desktop-icon").find(ic => ic.attrs["data-open"] === "win-dex");
+assert("desktop icon for win-dex exists", !!dexIcon);
+if (dexIcon) {
+  dexWin.hidden = true;
+  dexIcon.click();
+  assert("single tap desktop icon opens win-dex", dexWin.hidden === false && isVisible(dexWin, DESKTOP));
+  dexWin.querySelector(".tb-close").click();
+  assert("close hides win-dex", dexWin.hidden === true);
+}
+const dexStart = qsa(document, "#start-menu .sm-item").find(el => el.attrs["data-open"] === "win-dex");
+assert("start menu item for win-dex exists", !!dexStart);
+if (dexStart) {
+  dexWin.hidden = true;
+  $id("start-menu").hidden = false;
+  dexStart.click();
+  assert("single tap start item opens win-dex", dexWin.hidden === false);
+  assert("start item closes start menu", $id("start-menu").hidden === true);
+}
+const pairBtns = qsa(dexWin, ".dex-pair-btn");
+const pairLabels = pairBtns.map(b => b.textContent.replace(/\s+/g, " ").trim());
+assert("exactly six pair options", pairBtns.length === 6, "count=" + pairBtns.length);
+const wantPairs = ["MNST/USDC", "MNST/USDT", "MNST/ETH", "MNST/SPX6900", "MNST/MOG", "MNST/BITCOIN"];
+assert("pair options are the six allowlisted symbols", JSON.stringify(pairLabels) === JSON.stringify(wantPairs), pairLabels.join("|"));
+const dexSwapBtn = $id("dex-swap-btn");
+const dexReason = $id("dex-swap-reason");
+assert("pre-genesis swap button disabled", !!dexSwapBtn && dexSwapBtn.disabled === true);
+assert("pre-genesis swap reason visible", !!dexReason && !dexReason.hidden && /genesis|AMM seed/i.test(dexReason.textContent), dexReason && dexReason.textContent);
+assert("anti-impersonator line present (before Dec 25 2026 + CANONICAL.md)",
+  /before Dec 25 2026 is fake/i.test(dexWin.textContent) && /CANONICAL\.md/.test(dexWin.textContent));
+const dexChartTitle = $id("dex-chart-title");
+assert("pre-genesis chart title is quote-only", !!dexChartTitle && /USDC \/ USD — quote token only/.test(dexChartTitle.textContent) && /MNST has no market until genesis/.test(dexChartTitle.textContent), dexChartTitle && dexChartTitle.textContent);
+const spxBtn = pairBtns.find(b => b.textContent.trim() === "MNST/SPX6900");
+if (spxBtn) spxBtn.click();
+assert("switching pair updates chart label", !!dexChartTitle && /SPX6900 \/ USD — quote token only/.test(dexChartTitle.textContent), dexChartTitle && dexChartTitle.textContent);
+assert("switching pair updates pair title", $id("dex-pair-title").textContent.includes("SPX6900"), $id("dex-pair-title").textContent);
+const dexPf = $id("dex-portfolio");
+assert("portfolio shows no-wallet state", !!dexPf && /No wallet connected/i.test(dexPf.textContent) && /Connect wallet/i.test(dexPf.textContent), dexPf && dexPf.textContent);
+const dexOut = $id("dex-amount-out");
+assert("pre-genesis amount-out is empty (no fake quote)", !!dexOut && String(dexOut.value) === "", dexOut && dexOut.value);
+assert("pre-genesis shows no MNST price/chart", !/MNST\s*\/\s*USD\b/.test(dexWin.textContent) && !/\$\s*\d/.test(dexPf ? dexPf.textContent : ""), dexPf && dexPf.textContent);
 
 console.log("\n== " + pass + " passed, " + fail + " failed ==");
 if (typeof module !== "undefined") module.exports = { pass, fail };

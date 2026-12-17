@@ -11,7 +11,7 @@
  * That unregisters itself, wipes caches, and reloads clients clean.
  */
 "use strict";
-var VERSION = "modelnet-v14";
+var VERSION = "modelnet-v15";
 var SHELL_CACHE = VERSION + "-shell";
 var STATIC_CACHE = VERSION + "-static";
 /* Config/board cache deliberately survives shell version bumps: the
@@ -34,6 +34,7 @@ var SHELL = [
   "./logo/modelnet-logo-premium-512.png",
   "./logo/modelnet-mono-512.png",
   "./bbs.js",
+  "./dex.js",
   "./pwa.js",
   "./offline.html",
   "./manifest.webmanifest",

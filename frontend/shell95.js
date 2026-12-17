@@ -144,7 +144,8 @@
     "win-treasury": "🏦", "win-addresses": "🔑", "win-constitution": "⚖",
     "win-game": "🕯", "win-shard": "💎", "win-explorer": "📁",
     "win-trash": "🗑", "win-file": "📄", "win-nio": "🖼",
-    "win-find": "🔍", "win-help": "❓", "win-run": "▶", "win-dialog": "⚠"
+    "win-find": "🔍", "win-help": "❓", "win-run": "▶", "win-dialog": "⚠",
+    "win-dex": "⇄"
   };
   function glyphFor(win) { return GLYPHS[win.id] || "▦"; }
   function openWindows(includeDialogs) {
@@ -372,6 +373,8 @@
     wanted: "win-leaderboard", leaderboard: "win-leaderboard",
     addresses: "win-addresses", constitution: "win-constitution",
     shard: "win-shard", "1071": "win-shard", trash: "win-trash", recycle: "win-trash",
+    dex: "win-dex", exchange: "win-dex", trade: "win-dex", swap: "win-dex",
+    mnst: "win-dex",
     find: "win-find", help: "win-help", run: "win-run"
   };
   function runHistory() {
@@ -416,7 +419,7 @@
     API.dlg("Run",
       "Cannot find the file '" + cmd + "' (or one of its components). " +
       "Make sure the path and filename are correct and that all required libraries are available.\n\n" +
-      "Try: auction, treasury, cellar, explorer, control, notepad, wanted, addresses, constitution, shard, trash, help.");
+      "Try: auction, dex, treasury, cellar, explorer, control, notepad, wanted, addresses, constitution, shard, trash, help.");
   }
   $("sh95-run-ok").addEventListener("click", function () { execRun($("sh95-run-input").value); });
   $("sh95-run-cancel").addEventListener("click", function () { API.closeWindow(runWin); });
@@ -572,6 +575,7 @@
   /* ================= Start menu completion ================= */
   var PROGRAMS = [
     ["📄 FOUNDING.TXT", "win-manifesto"], ["💰 Seat Auction", "win-auction"],
+    ["⇄ MNST DEX", "win-dex"],
     ["⭐ MOST WANTED", "win-leaderboard"], ["🏦 Treasury", "win-treasury"],
     ["🔑 Canonical Addresses", "win-addresses"], ["⚖ Constitution", "win-constitution"],
     ["🕯 CELLAR OF THE 1071", "win-game"], ["💎 1071", "win-shard"],
@@ -705,7 +709,8 @@
     "win-shard": "1071 — the shard",
     "win-explorer": "1071 Disk — browse C:\\1071",
     "win-trash": "Recycle Bin — it's over",
-    "win-game": "CELLAR OF THE 1071 — mind the snail"
+    "win-game": "CELLAR OF THE 1071 — mind the snail",
+    "win-dex": "MNST DEX — State Exchange (pre-genesis read-only until AMM seed)"
   };
   document.querySelectorAll(".desktop-icon[data-open]").forEach(function (icon) {
     var id = icon.getAttribute("data-open");
