@@ -491,7 +491,8 @@
   }
   step("countdown", function () {
     function tickCountdown() {
-      applyLaunchState(); // flips banners/status the second genesis passes, no reload
+      window.__MODELNET_TIMER_OWNER = true;
+      try { applyLaunchState(); } catch (e) { /* timer must tick regardless */ }
       var launch = Date.parse(CFG.launchTimestampUtc);
       var freeze = Date.parse(CFG.freezeTimestampUtc);
       var now = Date.now();
