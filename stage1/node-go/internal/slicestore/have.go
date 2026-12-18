@@ -20,8 +20,18 @@ package slicestore
 // verification drops it before any new signature. Seq is
 // monotonic per artifact across restarts via the persisted
 // have-seq file, written only on rebuild (never per request).
+//
+// Concurrent stale callers coalesce through a per-artifact
+// singleflight (v0.6 re-audit F2): one leader verifies and signs,
+// followers wait without holding the store lock and receive a copy
+// of the same envelope. A cancelled follower does not disturb the
+// leader; a leader failure is shared by that wave (the next fresh
+// request retries). The completion stamp and the envelope's
+// seq/expiry are taken after the verify pass, so a slow pass is
+// not immediately stale.
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"path/filepath"
@@ -37,6 +47,19 @@ import (
 // haveVerifyInterval bounds verify-on-announce disk work per
 // artifact (M4 flood fence). A var so tests can force reverify.
 var haveVerifyInterval = time.Minute
+
+// haveVerifyPassHook, when non-nil, is called once at the start of
+// each leader verify pass (re-audit F2 tests count/block passes).
+// Tests mutating it must not run in parallel with other have tests.
+var haveVerifyPassHook func()
+
+// haveCall is one in-flight verify-and-sign pass for an artifact.
+// Guarded by Store.mu; done is closed after env/ok are published.
+type haveCall struct {
+	done chan struct{}
+	env  []byte
+	ok   bool
+}
 
 // SetHaveIdentity wires the identity/addrs/payout used to sign
 // provider statements. addrs is called on each HaveStatement (cheap
@@ -78,13 +101,7 @@ func (s *Store) HaveStatement(ctx context.Context, artifactID []byte) ([]byte, b
 		s.mu.Unlock()
 		return nil, false
 	}
-	var addrs []string
-	if s.haveAddrs != nil {
-		addrs = s.haveAddrs()
-	}
-	if len(addrs) > statement.MaxAddrs {
-		addrs = addrs[:statement.MaxAddrs]
-	}
+	addrs := s.haveAddrsLocked()
 	ranges := heldRangesLocked(a)
 	// A statement may claim a subset of held ranges (honest), never
 	// a superset. Fragmented holdings over the range cap claim the
@@ -101,6 +118,26 @@ func (s *Store) HaveStatement(ctx context.Context, artifactID []byte) ([]byte, b
 		s.mu.Unlock()
 		return env, true
 	}
+	// F2: one leader verifies/signs per artifact. Concurrent stale
+	// callers wait unlocked for its result; a cancelled waiter
+	// leaves the leader undisturbed, and a leader failure is shared
+	// (the next fresh request retries).
+	if flight := a.haveFlight; flight != nil {
+		s.mu.Unlock()
+		select {
+		case <-flight.done:
+			if !flight.ok || len(flight.env) == 0 {
+				return nil, false
+			}
+			return append([]byte(nil), flight.env...), true
+		case <-ctx.Done():
+			return nil, false
+		}
+	}
+	flight := &haveCall{done: make(chan struct{})}
+	a.haveFlight = flight
+	id := s.haveID
+	payout := append([]byte(nil), s.havePayout...)
 	// Snapshot the claimed leaves + generations + memProofs for
 	// unlocked verification.
 	var claimed []claimedLeaf
@@ -123,6 +160,73 @@ func (s *Store) HaveStatement(ctx context.Context, artifactID []byte) ([]byte, b
 	adir := s.artifactDir(a.id)
 	s.mu.Unlock()
 
+	env, ok := s.leadHave(ctx, a, flight, id, addrs, payout,
+		ranges, claimed, memProofs, manifest, adir)
+	if !ok {
+		return nil, false
+	}
+	return append([]byte(nil), env...), true
+}
+
+// haveAddrsLocked snapshots the configured addrs, capped to the
+// statement wire cap. Caller holds s.mu.
+func (s *Store) haveAddrsLocked() []string {
+	if s.haveAddrs == nil {
+		return nil
+	}
+	addrs := s.haveAddrs()
+	if len(addrs) > statement.MaxAddrs {
+		addrs = addrs[:statement.MaxAddrs]
+	}
+	return append([]string(nil), addrs...)
+}
+
+func sameAddrs(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// leadHave runs the single-flight verify-and-sign pass for a and
+// publishes its result on every exit path, clearing a.haveFlight and
+// closing the flight exactly once (F2).
+func (s *Store) leadHave(ctx context.Context, a *artifact, flight *haveCall,
+	id *identity.Identity, addrs []string, payout []byte,
+	ranges []statement.Range, claimed []claimedLeaf,
+	memProofs map[claimedLeaf][][]byte, manifest *Manifest,
+	adir string) (env []byte, ok bool) {
+	defer func() {
+		s.mu.Lock()
+		if ok && len(env) > 0 {
+			flight.env = append([]byte(nil), env...)
+			flight.ok = true
+		} else {
+			ok = false
+			flight.env = nil
+			flight.ok = false
+		}
+		if a.haveFlight == flight {
+			a.haveFlight = nil
+		}
+		close(flight.done)
+		s.mu.Unlock()
+	}()
+
+	if ctx.Err() != nil {
+		return nil, false
+	}
+	if hook := haveVerifyPassHook; hook != nil {
+		hook()
+	}
+	if ctx.Err() != nil {
+		return nil, false
+	}
 	// Verify-on-announce (M4): every claimed leaf re-read +
 	// proof-verified before it may be signed over.
 	corrupt := map[claimedLeaf]bool{}
@@ -135,11 +239,33 @@ func (s *Store) HaveStatement(ctx context.Context, artifactID []byte) ([]byte, b
 			corrupt[cl] = true
 		}
 	}
-
+	if ctx.Err() != nil {
+		return nil, false
+	}
+	// Stamp completion, not request start (F2): a verify pass slower
+	// than haveVerifyInterval must not be immediately stale.
+	completion := time.Now()
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	env, ok = s.completeHaveLocked(ctx, a, id, addrs, payout, ranges,
+		claimed, corrupt, adir, completion)
+	s.mu.Unlock()
+	return env, ok
+}
+
+// completeHaveLocked drops corrupt leaves and builds/reuses the
+// cached envelope using completion time. Caller holds s.mu.
+func (s *Store) completeHaveLocked(ctx context.Context, a *artifact,
+	id *identity.Identity, addrs []string, payout []byte,
+	ranges []statement.Range, claimed []claimedLeaf,
+	corrupt map[claimedLeaf]bool, adir string,
+	completion time.Time) ([]byte, bool) {
+	if ctx.Err() != nil {
+		return nil, false
+	}
 	cur, ok := s.artifacts[a.id]
-	if !ok || cur != a || s.haveID == nil {
+	if !ok || cur != a || s.haveID == nil || s.haveID != id ||
+		!bytes.Equal(s.havePayout, payout) ||
+		!sameAddrs(s.haveAddrsLocked(), addrs) {
 		return nil, false
 	}
 	// Drop corrupt leaves from the held index before signing —
@@ -164,7 +290,7 @@ func (s *Store) HaveStatement(ctx context.Context, artifactID []byte) ([]byte, b
 	if dropped {
 		a.haveCache = nil
 	}
-	a.haveVerifiedAt = now.UnixNano()
+	a.haveVerifiedAt = completion.UnixNano()
 	// Claim exactly the verified subset, intersected with what is
 	// still held: leaves stored during verification are not
 	// claimed until the next announce (subset is honest).
@@ -172,30 +298,30 @@ func (s *Store) HaveStatement(ctx context.Context, artifactID []byte) ([]byte, b
 	if len(ranges) > statement.MaxRanges {
 		ranges = ranges[:statement.MaxRanges]
 	}
-	key = haveCacheKey(addrs, ranges)
+	key := haveCacheKey(addrs, ranges)
 	if a.haveCache != nil && a.haveCacheKey == key &&
-		a.haveExpires-now.Unix() > 3600 {
+		a.haveExpires-completion.Unix() > 3600 {
 		// Re-verified clean and nothing changed: cached envelope
 		// stands, no re-sign, no seq burn.
 		return append([]byte(nil), a.haveCache...), true
 	}
 	seq := a.seq + 1
-	if uint64(now.Unix()) > seq {
-		seq = uint64(now.Unix())
+	if uint64(completion.Unix()) > seq {
+		seq = uint64(completion.Unix())
 	}
-	envelope, err := statement.Build(s.haveID, artifactID, ranges, addrs,
-		s.havePayout, seq, statement.RecordTTLSeconds*time.Second, now)
+	envelope, err := statement.Build(id, a.id[:], ranges, addrs,
+		payout, seq, statement.RecordTTLSeconds*time.Second, completion)
 	if err != nil {
 		return nil, false
 	}
 	a.seq = seq
 	a.haveCache = envelope
 	a.haveCacheKey = key
-	a.haveExpires = now.Unix() + statement.RecordTTLSeconds
+	a.haveExpires = completion.Unix() + statement.RecordTTLSeconds
 	// Persist seq best-effort (quota/fence failure must not break
 	// serving; worst case a restart reuses a seq and gossip replay
 	// limiting ignores one re-announce).
-	seqPath := filepath.Join(s.artifactDir(a.id), "have-seq")
+	seqPath := filepath.Join(adir, "have-seq")
 	var buf [8]byte
 	binary.BigEndian.PutUint64(buf[:], seq)
 	if s.quotaAllows(writeDelta(seqPath, 8)) {

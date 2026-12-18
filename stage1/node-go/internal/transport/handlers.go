@@ -22,6 +22,15 @@ const (
 	DefaultMaxInFlightPerPeer = 8
 )
 
+// maxServeWait caps how long one chunk reservation may wait for
+// token debt (re-audit F3). It equals DefaultStreamWriteTimeout in
+// internal/node/config.go and sits well inside the 60s
+// DefaultRequestTimeout: holding an in-flight slot longer than one
+// response write budget queues bytes nobody is waiting for. Below
+// ~34 KiB/s a max-size 1 MiB chunk computes a longer wait and sheds
+// BUSY honestly instead of queueing unbounded debt.
+const maxServeWait = 30 * time.Second
+
 // Handlers is the request/response logic for the three application
 // protocols. Each Handle* takes raw request payload bytes (already
 // de-framed by the stream adapter) and returns raw response payload
@@ -50,8 +59,10 @@ type Handlers struct {
 	// capped connection sets this explicitly. Negative is treated
 	// as 0. The bucket charges encoded chunk-response bytes;
 	// burst is one second of rate, and a response larger than the
-	// burst goes into token debt (delayed, never deadlocked).
-	// Manifest/have responses are small and uncharged.
+	// burst goes into token debt (delayed, capped at maxServeWait).
+	// Reservations are refunded on cancel/shed and when a
+	// ChunkSizer source overestimates (F3). Manifest/have responses
+	// are small and uncharged.
 	MaxServeBytesPerSec int64
 
 	mu       sync.Mutex
@@ -68,20 +79,20 @@ type Handlers struct {
 // configured rate. Tokens refill at rate/sec up to a one-second
 // burst; reserving past empty drives tokens negative, so the
 // sustained rate holds even for responses larger than the burst.
+// refund returns an aborted reservation without letting tokens
+// exceed the burst (re-audit F3).
 type tokenBucket struct {
 	tokens float64
 	last   time.Time
 	init   bool
 }
 
-func (b *tokenBucket) reserve(now time.Time, rate, n int64) time.Duration {
-	if rate <= 0 {
-		return 0
-	}
+func (b *tokenBucket) refill(now time.Time, rate int64) {
 	if !b.init {
 		b.tokens = float64(rate) // start with a full one-second burst
 		b.last = now
 		b.init = true
+		return
 	}
 	if elapsed := now.Sub(b.last).Seconds(); elapsed > 0 {
 		b.tokens += elapsed * float64(rate)
@@ -90,17 +101,61 @@ func (b *tokenBucket) reserve(now time.Time, rate, n int64) time.Duration {
 		}
 		b.last = now
 	}
+}
+
+func (b *tokenBucket) reserve(now time.Time, rate, n int64) time.Duration {
+	if rate <= 0 {
+		return 0
+	}
+	b.refill(now, rate)
 	b.tokens -= float64(n)
 	if b.tokens >= 0 {
 		return 0
 	}
-	return time.Duration(-b.tokens / float64(rate) * float64(time.Second))
+	// Saturate absurd waits (huge reservations / tiny rates) instead
+	// of overflowing time.Duration; maxServeWait sheds them anyway.
+	const maxWait = float64(1 << 62)
+	wait := -b.tokens / float64(rate) * float64(time.Second)
+	if wait >= maxWait {
+		return time.Duration(1 << 62)
+	}
+	return time.Duration(wait)
+}
+
+// refund applies elapsed refill first, then returns n reserved
+// bytes, capped at the one-second burst (re-audit F3).
+func (b *tokenBucket) refund(now time.Time, rate, n int64) {
+	if rate <= 0 || n <= 0 {
+		return
+	}
+	b.refill(now, rate)
+	b.tokens += float64(n)
+	if b.tokens > float64(rate) {
+		b.tokens = float64(rate)
+	}
+}
+
+// refundChunk returns n bytes reserved by throttleChunk to the
+// serve bucket. No-op when the cap is unlimited or n <= 0 (F3).
+func (h *Handlers) refundChunk(n int) {
+	rate := h.MaxServeBytesPerSec
+	if rate <= 0 || n <= 0 {
+		return
+	}
+	nowFn := h.nowFn
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	h.mu.Lock()
+	h.bucket.refund(nowFn(), rate, int64(n))
+	h.mu.Unlock()
 }
 
 // throttleChunk charges one encoded chunk response against the
 // serve bandwidth cap and waits out the token debt. It reports
-// false if ctx ended while waiting (caller sheds as BUSY rather
-// than sending late bytes nobody is waiting for).
+// false if the wait would exceed maxServeWait or ctx ended while
+// waiting; in either failure the reservation is refunded (F3) so
+// the caller can shed as BUSY without leaving debt behind.
 func (h *Handlers) throttleChunk(ctx context.Context, n int) bool {
 	rate := h.MaxServeBytesPerSec
 	if rate <= 0 {
@@ -111,22 +166,34 @@ func (h *Handlers) throttleChunk(ctx context.Context, n int) bool {
 		nowFn = time.Now
 	}
 	h.mu.Lock()
-	wait := h.bucket.reserve(nowFn(), rate, int64(n))
+	now := nowFn()
+	wait := h.bucket.reserve(now, rate, int64(n))
+	if wait > maxServeWait {
+		h.bucket.refund(now, rate, int64(n))
+		h.mu.Unlock()
+		return false
+	}
 	h.mu.Unlock()
 	if wait <= 0 {
 		return true
 	}
+	var err error
 	if h.sleepFn != nil {
-		return h.sleepFn(ctx, wait) == nil
+		err = h.sleepFn(ctx, wait)
+	} else {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			err = ctx.Err()
+		case <-timer.C:
+		}
 	}
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
+	if err != nil {
+		h.refundChunk(n)
 		return false
-	case <-timer.C:
-		return true
 	}
+	return true
 }
 
 func (h *Handlers) limits() (global, perPeer int64) {
@@ -208,6 +275,37 @@ func (h *Handlers) handleChunk(ctx context.Context, peer string, reqBytes []byte
 		return busyChunk()
 	}
 	defer release()
+
+	// F3: reserve estimated response bytes before reading leaves
+	// when the source can size them, so shed/cancelled work does
+	// not burn disk/CPU first. Sources that cannot size the request
+	// stay on the post-encode throttle path.
+	sized := false
+	var reserved int64
+	if h.MaxServeBytesPerSec > 0 {
+		if sizer, ok := h.Leaves.(ChunkSizer); ok {
+			size, sizeOK := sizer.ChunkResponseSize(req.ArtifactID,
+				req.FileIndex, req.LeafStart, req.LeafCount, req.WantProof)
+			if sizeOK && size >= 0 && size <= int64(^uint(0)>>1) {
+				if !h.throttleChunk(ctx, int(size)) {
+					// throttleChunk refunded its own reservation.
+					return busyChunk()
+				}
+				reserved = size
+				sized = true
+			}
+		}
+	}
+	// Refund the full pre-read reservation on every non-send exit.
+	// (Do not call this after throttleChunk returns false: it has
+	// already refunded its own amount.)
+	refundReserved := func() {
+		if reserved > 0 {
+			h.refundChunk(int(reserved))
+			reserved = 0
+		}
+	}
+
 	resp := ChunkResponse{Status: StatusOK}
 	for i := uint64(0); i < req.LeafCount; i++ {
 		// LeafStart+i cannot wrap: DecodeChunkRequest bounds the sum.
@@ -216,14 +314,17 @@ func (h *Handlers) handleChunk(ctx context.Context, peer string, reqBytes []byte
 			// All-or-nothing: a partial answer would make the fetcher
 			// guess which leaves are real. NOT_HAVE, honestly. An
 			// oversized/empty leaf from the source is not served.
+			refundReserved()
 			return notHaveChunk()
 		}
 		if req.WantProof {
 			if len(proof) > MaxProofHashes {
+				refundReserved()
 				return notHaveChunk()
 			}
 			for _, hash := range proof {
 				if len(hash) != sha256.Size {
+					refundReserved()
 					return notHaveChunk()
 				}
 			}
@@ -235,9 +336,25 @@ func (h *Handlers) handleChunk(ctx context.Context, peer string, reqBytes []byte
 	}
 	b, err := EncodeChunkResponse(resp)
 	if err != nil {
+		refundReserved()
 		return badRequestChunk()
 	}
-	if !h.throttleChunk(ctx, len(b)) {
+	if sized {
+		actual := int64(len(b))
+		switch {
+		case reserved > actual:
+			h.refundChunk(int(reserved - actual))
+		case reserved < actual:
+			if !h.throttleChunk(ctx, int(actual-reserved)) {
+				// throttleChunk refunded the shortfall; also return
+				// the original estimate before shedding.
+				refundReserved()
+				return busyChunk()
+			}
+		}
+		reserved = 0
+	} else if !h.throttleChunk(ctx, len(b)) {
+		// throttleChunk already refunded its own amount on failure.
 		return busyChunk()
 	}
 	return b

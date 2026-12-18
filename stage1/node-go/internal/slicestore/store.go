@@ -79,6 +79,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"sort"
@@ -135,6 +136,7 @@ var (
 // implementation of the transport source/store interfaces.
 var (
 	_ transport.LeafSource     = (*Store)(nil)
+	_ transport.ChunkSizer     = (*Store)(nil)
 	_ transport.ManifestSource = (*Store)(nil)
 	_ transport.HaveSource     = (*Store)(nil)
 	_ transport.VerifiedStore  = (*Store)(nil)
@@ -249,6 +251,9 @@ type artifact struct {
 	// haveVerifiedAt is when claimed leaves were last re-verified
 	// on disk before signing (M4); zero = never.
 	haveVerifiedAt int64 // unix nano
+	// haveFlight coalesces concurrent stale verify-on-announce
+	// passes for this artifact (re-audit F2); guarded by Store.mu.
+	haveFlight *haveCall
 }
 
 type Store struct {
@@ -555,6 +560,28 @@ func dirCreationCharge(dirs ...string) int64 {
 	return charge
 }
 
+// missingDirCharge is the quota delta of creating dir and any
+// not-yet-existing ancestor components below the store root: each
+// missing component will be a new directory inode (re-audit F6).
+func (s *Store) missingDirCharge(dir string) int64 {
+	rel, err := filepath.Rel(s.dir, dir)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return 0
+	}
+	var charge int64
+	cur := s.dir
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		if part == "." || part == "" {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		if !lexists(cur) {
+			charge += inodeChargeBytes
+		}
+	}
+	return charge
+}
+
 // layoutDirs lists every directory an artifact layout materializes.
 func layoutDirs(adir string, files int) []string {
 	dirs := []string{adir, filepath.Join(adir, "files")}
@@ -672,7 +699,9 @@ func (s *Store) atomicWrite(path string, data []byte) error {
 }
 
 // readRegular reads a regular file, refusing symlinks and oversize
-// files, with type/size checked on the open descriptor.
+// files, with type/size checked on the open descriptor. O_NONBLOCK
+// keeps a planted FIFO from blocking open(2) before the type check
+// (re-audit F6); regular-file reads are unaffected by the flag.
 func readRegular(path string, maxBytes int64) ([]byte, error) {
 	st, err := os.Lstat(path)
 	if err != nil {
@@ -684,7 +713,7 @@ func readRegular(path string, maxBytes int64) ([]byte, error) {
 	if st.Size() > maxBytes {
 		return nil, fmt.Errorf("slicestore: file too large: %s (%d > %d)", path, st.Size(), maxBytes)
 	}
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -783,7 +812,10 @@ func (s *Store) openDirFD(path string) (*os.File, error) {
 // readStoreFile reads name (a base name) inside dirPath via the
 // dirfd walk: no symlinked component is followed, the final file
 // is opened O_NOFOLLOW, and type/size are checked on the open
-// descriptor. This is the serve-path read (M2).
+// descriptor. This is the serve-path read (M2). O_NONBLOCK makes a
+// planted FIFO return immediately for the regular-file check
+// instead of hanging serve/have and leaking in-flight slots
+// (re-audit F6); regular files ignore the flag.
 func (s *Store) readStoreFile(dirPath, name string, maxBytes int64) ([]byte, error) {
 	if name == "" || strings.ContainsRune(name, filepath.Separator) {
 		return nil, fmt.Errorf("slicestore: bad store file name %q", name)
@@ -794,7 +826,7 @@ func (s *Store) readStoreFile(dirPath, name string, maxBytes int64) ([]byte, err
 	}
 	defer dirFD.Close()
 	fd, err := unix.Openat(int(dirFD.Fd()), name,
-		unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -874,6 +906,14 @@ func (s *Store) quarantineInto(path, qdir string) bool {
 		return false
 	}
 	isDir := st.Mode&unix.S_IFMT == unix.S_IFDIR
+	// Only quarantine directory creation can grow usage: the
+	// reservation inode created inside qdir is net-zero after
+	// renameat replaces it with the moved item (re-audit F6).
+	// Refuse rather than create dirs over quota; the item stays in
+	// place unserved and evidence is preserved.
+	if !s.quotaAllows(s.missingDirCharge(qdir)) {
+		return false
+	}
 	if err := s.ensureDir(qdir); err != nil {
 		return false
 	}
@@ -1695,20 +1735,35 @@ func (s *Store) commitLeafLocked(a *artifact, fs *fileState, leafIndex uint64, a
 }
 
 // appendHash appends one 36-byte entry to hashes.bin (O_APPEND,
-// O_NOFOLLOW, fsync). See package doc for crash semantics.
+// O_NOFOLLOW, fsync). O_NONBLOCK keeps a planted FIFO from blocking
+// open(2); the descriptor is checked regular before any write and
+// the flag is then cleared so append writes keep ordinary blocking
+// semantics (re-audit F6). See package doc for crash semantics.
 func (s *Store) appendHash(hashesPath string, leafIndex uint64, hash []byte) error {
 	if err := s.checkComponents(filepath.Dir(hashesPath)); err != nil {
 		return err
 	}
 	created := !lexists(hashesPath)
 	fd, err := unix.Open(hashesPath,
-		unix.O_WRONLY|unix.O_APPEND|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_CLOEXEC,
+		unix.O_WRONLY|unix.O_APPEND|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK,
 		fileMode)
 	if err != nil {
 		return err
 	}
 	f := os.NewFile(uintptr(fd), hashesPath)
 	defer f.Close()
+	fst, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !fst.Mode().IsRegular() {
+		return fmt.Errorf("slicestore: hashes path is not a regular file: %s", hashesPath)
+	}
+	// O_NONBLOCK existed only to keep open(2) from blocking on a
+	// FIFO; once regular, clear it for ordinary append writes.
+	if err := unix.SetNonblock(fd, false); err != nil {
+		return err
+	}
 	if err := f.Chmod(fileMode); err != nil {
 		return err
 	}
@@ -1734,6 +1789,47 @@ func (s *Store) appendHash(hashesPath string, leafIndex uint64, hash []byte) err
 }
 
 // --- serving (transport sources) ---
+
+// ChunkResponseSize implements transport.ChunkSizer (re-audit F3):
+// an upper bound on EncodeChunkResponse length for a chunk served
+// from the manifest, so transport can reserve bandwidth before
+// reading leaves. Unknown artifacts, out-of-range leaves, or
+// inconsistent lengths return ok=false (no reservation).
+func (s *Store) ChunkResponseSize(artifactID []byte, fileIndex, leafStart, leafCount uint64, wantProof bool) (int64, bool) {
+	if len(artifactID) != 32 || leafCount == 0 || leafCount > transport.MaxChunkLeaves {
+		return 0, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	a, ok := s.artifacts[[32]byte(artifactID)]
+	if !ok || fileIndex >= uint64(len(a.manifest.Files)) {
+		return 0, false
+	}
+	f := a.manifest.Files[fileIndex]
+	end := leafStart + leafCount
+	if end < leafStart || end > f.LeafCount {
+		return 0, false
+	}
+	var leavesBytes int64
+	for i := uint64(0); i < leafCount; i++ {
+		n, ok := ExpectedLeafLength(f.Size, f.LeafCount, leafStart+i)
+		if !ok {
+			return 0, false
+		}
+		leavesBytes += int64(n)
+	}
+	// CBOR framing upper bound: top-level array(3), OK status,
+	// leaves array, proofs array, 5-byte byte-string head per leaf
+	// (LeafSize < 2^32), one inner array head per proof, and when
+	// requested depth*34 bytes per proof (2-byte hash string head +
+	// 32-byte hash), where depth bounds a file's proof length.
+	overhead := int64(4 + 6*leafCount)
+	if wantProof {
+		depth := int64(bits.Len64(f.LeafCount - 1))
+		overhead += int64(leafCount) * depth * 34
+	}
+	return overhead + leavesBytes, true
+}
 
 // Manifest implements transport.ManifestSource.
 func (s *Store) Manifest(_ context.Context, artifactID []byte) ([]byte, bool) {

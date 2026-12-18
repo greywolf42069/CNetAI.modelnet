@@ -357,6 +357,16 @@ type LeafSource interface {
 	Leaf(ctx context.Context, artifactID []byte, fileIndex, leafIndex uint64) (leaf []byte, proof [][]byte, ok bool)
 }
 
+// ChunkSizer is an optional LeafSource capability (re-audit F3): it
+// returns an upper bound on the EncodeChunkResponse length for the
+// requested chunk, or ok=false when it cannot size it (unknown
+// artifact/range). The handler uses it to reserve bandwidth before
+// reading leaves so shed/cancelled work does not burn disk/CPU;
+// unknown artifacts must not be charged.
+type ChunkSizer interface {
+	ChunkResponseSize(artifactID []byte, fileIndex, leafStart, leafCount uint64, wantProof bool) (int64, bool)
+}
+
 type ManifestSource interface {
 	Manifest(ctx context.Context, artifactID []byte) (manifestBytes []byte, ok bool)
 }
