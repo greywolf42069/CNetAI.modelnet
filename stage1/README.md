@@ -1,7 +1,8 @@
 # ModelNet Stage 1 — protocol
 
-**Status (December 17, 2026): v0.3 protocol prototype** (see
-[`CHANGELOG.md`](CHANGELOG.md)). Construction of the territory has begun;
+**Status (December 17, 2026): v0.6 protocol prototype** (see
+[`CHANGELOG.md`](CHANGELOG.md); publish gates in
+[`GATES.md`](GATES.md)). Construction of the territory has begun;
 it is not a live mesh yet, and it pays no providers.
 
 **Before serving real bytes, read [`PROVIDER_RISK.md`](PROVIDER_RISK.md).**
@@ -33,9 +34,12 @@ dependencies, 199 tests:
   arithmetic (`protocol/census.py`, [`CENSUS.md`](CENSUS.md)), and epoch
   accounting prototype (`protocol/epoch.py`, [`EPOCH.md`](EPOCH.md)) —
   prototypes and arithmetic, no money live.
-- [`node-go/`](node-go/README.md) — go-libp2p node skeleton (loopback
-  verified, NAT unmeasured), 53 Go tests. Not a production node: no
-  NAT traversal between real machines yet.
+- [`node-go/`](node-go/README.md) — go-libp2p node with persistent
+  slice store (ingest/fetch/serve real bytes; loopback verified,
+  NAT unmeasured — measurement attempted, blocked by egress
+  proxies, see [`NAT_MEASUREMENT_0.6.md`](NAT_MEASUREMENT_0.6.md)),
+  87 Go tests. Not a production node: no NAT traversal between
+  real machines yet, and that blocks v0.9.
 - [`first_citizen/`](first_citizen/README.md) — Qwen2.5-1.5B first-citizen
   manifest and origin-kill reconstruction tooling.
 
@@ -60,8 +64,12 @@ including the manifest CLI, are in
 
 - HTTP transport is a v0.1 stub. libp2p (Gossipsub + Kademlia DHT) is the
   Stage 1 target; the verify-before-store semantics carry over.
-- No encryption, peer authentication, NAT traversal, rate limiting,
-  Sybil resistance, or DoS hardening. Local/test use only.
+- No encryption at rest, NAT traversal between real machines
+  (unmeasured, blocks v0.9), Sybil resistance, or production DoS
+  hardening. Chunk serving has BUSY load shedding and an opt-in
+  bandwidth cap (`-max-serve-bytes-per-sec`, 0 = unlimited);
+  the store has a disk quota (`-store-quota-bytes`). Local/test
+  use only.
 - No rewards are paid by this code. Slice rarity-weighted rewards and
   procurement are design; census/repair and epoch settlement are
   accounting prototypes with no money live. Serving earns nothing today

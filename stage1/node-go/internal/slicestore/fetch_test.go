@@ -105,7 +105,7 @@ func TestFetchRejectsLyingPeer(t *testing.T) {
 		"peer", id[:], FetchOptions{}); err == nil {
 		t.Fatal("NOT_HAVE fetch succeeded")
 	}
-	// Size cap refused after manifest, before leaves.
+	// Size cap refused before admission materializes anything.
 	dst4 := openStore(t, t.TempDir(), Options{})
 	if _, err := FetchArtifact(ctx, dst4, &storeFetcher{src: src},
 		"peer", id[:], FetchOptions{MaxBytes: 1000}); err == nil {

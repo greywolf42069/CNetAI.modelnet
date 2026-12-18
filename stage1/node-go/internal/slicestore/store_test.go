@@ -346,8 +346,8 @@ func TestSymlinkFences(t *testing.T) {
 
 func TestQuotaFailClosed(t *testing.T) {
 	dir := t.TempDir()
-	// Manifest alone fits, leaves do not.
-	s := openStore(t, dir, Options{QuotaBytes: 4096})
+	// Manifest + charged layout inodes fit (~29 KiB), leaves do not.
+	s := openStore(t, dir, Options{QuotaBytes: 65536})
 	m := &Manifest{CreatedAt: 1, Files: []FileEntry{{
 		Path: "f0", Size: 600_000, LeafCount: 3,
 		MerkleRoot: RootFromLeafHashes([][]byte{

@@ -14,6 +14,7 @@ package slicestore
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 
 	"modelnet/node-go/internal/transport"
@@ -28,8 +29,9 @@ type Fetcher interface {
 
 type FetchOptions struct {
 	// MaxBytes caps total artifact size fetched (manifest total).
-	// 0 = no cap beyond the store quota. Refused before any leaf
-	// is requested, after the manifest is admitted.
+	// 0 = no cap beyond the store quota. Checked against the
+	// parsed manifest BEFORE admission materializes any layout
+	// on disk (M1), and before any leaf is requested.
 	MaxBytes uint64
 }
 
@@ -56,6 +58,21 @@ func FetchArtifact(ctx context.Context, s *Store, f Fetcher,
 	if status != transport.StatusOK {
 		return nil, fmt.Errorf("slicestore: peer answered manifest status %d", status)
 	}
+	// Parse + hash-check + size-cap BEFORE admission (M1):
+	// AdmitManifest materializes per-file layout inodes on disk,
+	// so an over-cap artifact must be refused before that, not
+	// after. The store repeats every check on admission anyway.
+	if sha256.Sum256(manifestBytes) != [32]byte(artifactID) {
+		return nil, fmt.Errorf("%w: manifest bytes do not hash to artifactId", ErrInvalid)
+	}
+	parsed, err := ParseManifest(manifestBytes)
+	if err != nil {
+		return nil, fmt.Errorf("slicestore: parse manifest: %w", err)
+	}
+	if opts.MaxBytes > 0 && parsed.TotalSize() > opts.MaxBytes {
+		return nil, fmt.Errorf("%w: artifact total %d bytes exceeds fetch cap %d",
+			ErrQuotaExceeded, parsed.TotalSize(), opts.MaxBytes)
+	}
 	if err := transport.AdmitManifest(ctx, s, artifactID, manifestBytes); err != nil {
 		return nil, fmt.Errorf("slicestore: admit manifest: %w", err)
 	}
@@ -63,18 +80,17 @@ func FetchArtifact(ctx context.Context, s *Store, f Fetcher,
 	if !ok {
 		return nil, fmt.Errorf("%w: manifest admitted but not readable", ErrUnknown)
 	}
-	if opts.MaxBytes > 0 && m.TotalSize() > opts.MaxBytes {
-		return nil, fmt.Errorf("%w: artifact total %d bytes exceeds fetch cap %d",
-			ErrQuotaExceeded, m.TotalSize(), opts.MaxBytes)
-	}
 	res := &FetchResult{
 		ArtifactID: [32]byte(artifactID), ManifestBytes: len(manifestBytes),
 		Files: len(m.Files),
 	}
 	for fi, file := range m.Files {
 		for start := uint64(0); start < file.LeafCount; {
-			// Skip runs of already-held leaves without requests.
-			if _, _, held := s.Leaf(ctx, artifactID, uint64(fi), start); held {
+			// Skip already-held leaves by bitmap check only (L4):
+			// resuming must not re-read + re-verify every held
+			// leaf from disk. Corruption of a held leaf is caught
+			// by serve/have verification, not by resume.
+			if s.HeldLeaf(artifactID, uint64(fi), start) {
 				res.LeavesSkipped++
 				start++
 				continue

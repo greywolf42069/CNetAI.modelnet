@@ -89,9 +89,11 @@ func (s *Store) IngestFiles(ctx context.Context, paths []string, createdAt uint6
 		if len(f.hashes) == 0 {
 			continue
 		}
+		// Build the proof tree once (O(n)); per-leaf proofs are
+		// O(log n). GenerateProof per leaf would be O(n^2) (M5).
+		tree := BuildProofTree(f.hashes)
 		err := streamLeaves(ctx, f.path, func(idx uint64, leaf []byte) error {
-			proof := GenerateProof(f.hashes, int(idx))
-			return s.StoreVerifiedLeaf(ctx, id[:], uint64(fi), idx, leaf, proof)
+			return s.StoreVerifiedLeaf(ctx, id[:], uint64(fi), idx, leaf, tree.Proof(int(idx)))
 		})
 		if err != nil {
 			return id, fmt.Errorf("slicestore: ingest %s: %w", f.path, err)

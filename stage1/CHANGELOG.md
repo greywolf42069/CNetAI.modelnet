@@ -1,4 +1,27 @@
 # Protocol changelog
+## v0.6 (2026-12-17) — gate: persistent serving node; NAT unmeasured, blocks 0.9
+Gate criteria published in GATES.md (0.3/0.6/0.9/1.0; no skipping).
+Persistent Go slice store wired into the node (ingest/fetch/serve
+real bytes, restart re-verify fail-closed, quarantine; two-node
+loopback fetch proven). PROVIDER_RISK.md disclosure + stranger
+test. NAT two-machine measurement attempted and BLOCKED by egress
+proxies on both available machines — evidence in
+NAT_MEASUREMENT_0.6.md; relay/DCUtR configured, NAT traversal
+between real machines is unmeasured and blocks 0.9, not claimed.
+Audit fixes (Go serving path): M1 quota charges metadata/layout
+inodes (4 KiB/inode) checked before materializing, admission caps
+files per manifest (default 1024), fetch size cap checked before
+admission; M2 serve/quarantine walk dirfds with O_NOFOLLOW, never
+follow symlinked dirs or move files outside the store root,
+generation check vs concurrent repair; M4 have-statements
+verify claimed leaves on disk before signing and drop corrupt
+leaves from the held index; M5 proof tree built once O(n),
+per-leaf proofs O(log n) (ingest no longer O(n^2)); L4 fetch
+resume is a held-bitmap check, not a full leaf re-read.
+Bandwidth cap shipped: -max-serve-bytes-per-sec token bucket on
+chunk serving (0 = unlimited, documented default), making the
+PROVIDER_RISK.md operator-hygiene prescription true.
+199 python tests + 87 go tests.
 ## v0.3 (2026-12-16) — gate: audit + Virtual Wolf
 Census+repair prototype (Sybil sqrt discount), epoch accounting
 design+prototype (no money live), go-libp2p node skeleton

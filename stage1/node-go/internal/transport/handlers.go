@@ -43,9 +43,90 @@ type Handlers struct {
 	MaxInFlight        int64 // <=0 = DefaultMaxInFlight (mandatory shedding)
 	MaxInFlightPerPeer int64 // <=0 = DefaultMaxInFlightPerPeer
 
+	// MaxServeBytesPerSec caps chunk-serving egress with a token
+	// bucket (binary: -max-serve-bytes-per-sec; PROVIDER_RISK.md
+	// operator hygiene). 0 = unlimited — the documented default:
+	// serving is upload-heavy and continuous, so an operator on a
+	// capped connection sets this explicitly. Negative is treated
+	// as 0. The bucket charges encoded chunk-response bytes;
+	// burst is one second of rate, and a response larger than the
+	// burst goes into token debt (delayed, never deadlocked).
+	// Manifest/have responses are small and uncharged.
+	MaxServeBytesPerSec int64
+
 	mu       sync.Mutex
 	inFlight int64
 	perPeer  map[string]int64
+	bucket   tokenBucket
+	// Test hooks (nil = real clock/sleep).
+	nowFn   func() time.Time
+	sleepFn func(ctx context.Context, d time.Duration) error
+}
+
+// tokenBucket is a debt-allowing token bucket: reserve(n) returns
+// how long the caller must wait before sending n bytes at the
+// configured rate. Tokens refill at rate/sec up to a one-second
+// burst; reserving past empty drives tokens negative, so the
+// sustained rate holds even for responses larger than the burst.
+type tokenBucket struct {
+	tokens float64
+	last   time.Time
+	init   bool
+}
+
+func (b *tokenBucket) reserve(now time.Time, rate, n int64) time.Duration {
+	if rate <= 0 {
+		return 0
+	}
+	if !b.init {
+		b.tokens = float64(rate) // start with a full one-second burst
+		b.last = now
+		b.init = true
+	}
+	if elapsed := now.Sub(b.last).Seconds(); elapsed > 0 {
+		b.tokens += elapsed * float64(rate)
+		if b.tokens > float64(rate) {
+			b.tokens = float64(rate)
+		}
+		b.last = now
+	}
+	b.tokens -= float64(n)
+	if b.tokens >= 0 {
+		return 0
+	}
+	return time.Duration(-b.tokens / float64(rate) * float64(time.Second))
+}
+
+// throttleChunk charges one encoded chunk response against the
+// serve bandwidth cap and waits out the token debt. It reports
+// false if ctx ended while waiting (caller sheds as BUSY rather
+// than sending late bytes nobody is waiting for).
+func (h *Handlers) throttleChunk(ctx context.Context, n int) bool {
+	rate := h.MaxServeBytesPerSec
+	if rate <= 0 {
+		return true
+	}
+	nowFn := h.nowFn
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	h.mu.Lock()
+	wait := h.bucket.reserve(nowFn(), rate, int64(n))
+	h.mu.Unlock()
+	if wait <= 0 {
+		return true
+	}
+	if h.sleepFn != nil {
+		return h.sleepFn(ctx, wait) == nil
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 func (h *Handlers) limits() (global, perPeer int64) {
@@ -155,6 +236,9 @@ func (h *Handlers) handleChunk(ctx context.Context, peer string, reqBytes []byte
 	b, err := EncodeChunkResponse(resp)
 	if err != nil {
 		return badRequestChunk()
+	}
+	if !h.throttleChunk(ctx, len(b)) {
+		return busyChunk()
 	}
 	return b
 }

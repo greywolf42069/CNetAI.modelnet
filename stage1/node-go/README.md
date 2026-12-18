@@ -114,15 +114,21 @@ Real (implemented + tested):
   `hashes.bin` entries append (36 B) instead of Python's whole-list
   rewrite per leaf — arrival order, both decoders accept it.
   Binary: `-store` (default `~/.modelnet/store`),
-  `-store-quota-bytes`, `-ingest <file>` (repeatable, one artifact,
+  `-store-quota-bytes` (layout inodes charged; admission caps
+  files per manifest, default 1024), `-max-serve-bytes-per-sec`
+  (chunk-egress token bucket; 0 = unlimited, the default),
+  `-ingest <file>` (repeatable, one artifact,
   streamed two-pass), `-fetch <artifactIdHex>` from the first
   `-bootstrap` peer (`-fetch-max-bytes` cap, default 1 GiB;
   resume skips held leaves), `-oneshot`. Held statements publish
   (gossip + DHT, small manifests to DHT) at startup and after
   ingest/fetch; publish failure is logged, never fatal (a first
   node with an empty routing table cannot DHT-publish — expected).
-  Have statements sign only actually-held ranges (subset claim if
-  fragmentation exceeds the 1024-range cap), cached per artifact
+  Have statements sign only ranges whose leaves were re-read and
+  proof-verified on disk before signing (verify-on-announce;
+  corrupt leaves are dropped from the held index, never claimed;
+  subset claim if fragmentation exceeds the 1024-range cap),
+  cached per artifact with re-verification at most once a minute
   (no sign/write per `/have` request), seq monotonic across
   restarts via persisted `have-seq`. Two-node loopback test:
   ingest → publish → whole-artifact fetch into the client's

@@ -53,6 +53,15 @@
 //     leaves actually held, never manifest-claimed leafCounts (a
 //     1 MiB manifest can claim 4096 files x 2^22 leaves).
 //
+// Quota accounting (v0.6 audit M1): usage charges every inode
+// under the root at inodeChargeBytes (one filesystem block) plus
+// regular-file bytes — directories, meta.json, empty hashes.bin,
+// leaves, proofs, quarantine, all of it. A 4096-file manifest
+// therefore charges its full layout (~16 KiB/file) against the
+// quota before anything is materialized, and admission also caps
+// files per manifest (Options.MaxFilesPerManifest) so inode
+// exhaustion is bounded even with quota unlimited.
+//
 // Honest limits: single-process use (no inter-process locking; two
 // nodes must not share one store dir), quota accounting is cached
 // after the load scan (external mutation recounted only at
@@ -98,6 +107,22 @@ const (
 	// DefaultMaxArtifacts bounds load-scan / admission work. The
 	// disk quota bounds bytes; this bounds directory count.
 	DefaultMaxArtifacts = 16384
+
+	// inodeChargeBytes is charged against the quota for every
+	// inode under the store root (directory, regular file,
+	// symlink): layout metadata is not free (M1). One 4 KiB
+	// filesystem block is the honest unit — a directory or empty
+	// file costs at least that on ext4/xfs/btrfs.
+	inodeChargeBytes = 4096
+
+	// DefaultMaxFilesPerManifest caps files per admitted manifest
+	// (format cap is MaxFiles=4096). Each file materializes two
+	// directories + meta.json + hashes.bin at admission, so this
+	// bounds inode/layout blowup from a single manifest even when
+	// the byte quota is unlimited (M1). Existing on-disk artifacts
+	// over the cap still load and serve; only new admission is
+	// refused.
+	DefaultMaxFilesPerManifest = 1024
 )
 
 var (
@@ -117,14 +142,20 @@ var (
 )
 
 type Options struct {
-	// QuotaBytes caps total stored file bytes under the store dir
-	// (quarantine included, transient tmp excluded). 0 = unlimited;
-	// negative is an error. Existing data over quota still loads
-	// and serves; only growth is refused.
+	// QuotaBytes caps total charged bytes under the store dir:
+	// regular-file bytes plus inodeChargeBytes per inode
+	// (directories and metadata files included, quarantine
+	// included, transient tmp excluded). 0 = unlimited; negative
+	// is an error. Existing data over quota still loads and
+	// serves; only growth is refused.
 	QuotaBytes int64
 	// MaxArtifacts bounds admitted artifacts; <=0 selects
 	// DefaultMaxArtifacts.
 	MaxArtifacts int
+	// MaxFilesPerManifest caps files in a newly admitted manifest;
+	// 0 selects DefaultMaxFilesPerManifest, values above the
+	// format cap MaxFiles clamp to it, negative is an error.
+	MaxFilesPerManifest int
 }
 
 // LoadReport counts what the restart scan admitted, dropped, and
@@ -193,6 +224,13 @@ type fileState struct {
 	held      sparseBits
 	hashKnown sparseBits
 	heldCount uint64
+	// gen increments on every committed leaf store/repair and on
+	// quarantine in this file. Serve/announce paths snapshot it
+	// before reading disk outside the lock and refuse to
+	// quarantine/drop based on stale reads if it changed (M2:
+	// a concurrent repair must not be quarantined by a serve
+	// that read the pre-repair corrupt bytes).
+	gen uint64
 	// memProofs holds proofs generated at load from a complete
 	// hash list whose persist-back failed (quota/symlink fence);
 	// the leaf stays servable from RAM until restart.
@@ -208,16 +246,20 @@ type artifact struct {
 	haveCache     []byte
 	haveCacheKey  string
 	haveExpires   int64
+	// haveVerifiedAt is when claimed leaves were last re-verified
+	// on disk before signing (M4); zero = never.
+	haveVerifiedAt int64 // unix nano
 }
 
 type Store struct {
-	mu           sync.RWMutex
-	dir          string
-	quota        int64
-	maxArtifacts int
-	artifacts    map[[32]byte]*artifact
-	usage        int64
-	report       LoadReport
+	mu                  sync.RWMutex
+	dir                 string
+	quota               int64
+	maxArtifacts        int
+	maxFilesPerManifest int
+	artifacts           map[[32]byte]*artifact
+	usage               int64
+	report              LoadReport
 
 	haveID     *identity.Identity
 	haveAddrs  func() []string
@@ -236,6 +278,16 @@ func Open(dir string, opts Options) (*Store, error) {
 	maxArtifacts := opts.MaxArtifacts
 	if maxArtifacts <= 0 {
 		maxArtifacts = DefaultMaxArtifacts
+	}
+	if opts.MaxFilesPerManifest < 0 {
+		return nil, fmt.Errorf("%w: max files per manifest must be >= 0", ErrInvalid)
+	}
+	maxFilesPerManifest := opts.MaxFilesPerManifest
+	if maxFilesPerManifest == 0 {
+		maxFilesPerManifest = DefaultMaxFilesPerManifest
+	}
+	if maxFilesPerManifest > MaxFiles {
+		maxFilesPerManifest = MaxFiles
 	}
 	if st, err := os.Lstat(dir); err == nil {
 		// Root itself is the operator's choice (may be a symlinked
@@ -256,7 +308,8 @@ func Open(dir string, opts Options) (*Store, error) {
 	}
 	s := &Store{
 		dir: dir, quota: opts.QuotaBytes, maxArtifacts: maxArtifacts,
-		artifacts: map[[32]byte]*artifact{},
+		maxFilesPerManifest: maxFilesPerManifest,
+		artifacts:           map[[32]byte]*artifact{},
 	}
 	// Count before the scan so load-time rewrites (meta recovery,
 	// proof regeneration) are quota-checked too; recount after.
@@ -370,6 +423,23 @@ func (s *Store) HeldRanges(id []byte) []statement.Range {
 	return heldRangesLocked(a)
 }
 
+// HeldLeaf reports the held-bitmap state for one leaf without
+// touching disk (fetch resume, L4: no full leaf read per held
+// leaf). It is an index claim, not a verification: serve and
+// have-announce paths re-verify bytes before relying on it.
+func (s *Store) HeldLeaf(id []byte, fileIndex, leafIndex uint64) bool {
+	if len(id) != 32 {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	a, ok := s.artifacts[[32]byte(id)]
+	if !ok || fileIndex >= uint64(len(a.files)) {
+		return false
+	}
+	return a.files[fileIndex].held.has(leafIndex)
+}
+
 func heldRangesLocked(a *artifact) []statement.Range {
 	var out []statement.Range
 	for fi, f := range a.files {
@@ -446,21 +516,53 @@ func (s *Store) ensureDir(path string) error {
 			}
 		} else if err := os.Mkdir(cur, dirMode); err != nil {
 			return err
+		} else {
+			s.usage += inodeChargeBytes // layout is quota-charged (M1)
 		}
 		_ = os.Chmod(cur, dirMode)
 	}
 	return nil
 }
 
+// writeDelta is the quota delta of writing newLen bytes to path:
+// byte growth plus the inode charge if the file does not exist
+// yet (M1: metadata files are not free).
 func writeDelta(path string, newLen int64) int64 {
 	st, err := os.Lstat(path)
 	if err != nil {
-		return newLen
+		return newLen + inodeChargeBytes
 	}
 	if st.Mode().IsRegular() {
 		return newLen - st.Size()
 	}
 	return newLen
+}
+
+// dirCreationCharge is the quota delta of the directories in dirs
+// that do not exist yet (each will be an inode when materialized).
+func dirCreationCharge(dirs ...string) int64 {
+	var charge int64
+	seen := map[string]bool{}
+	for _, d := range dirs {
+		if seen[d] {
+			continue
+		}
+		seen[d] = true
+		if !lexists(d) {
+			charge += inodeChargeBytes
+		}
+	}
+	return charge
+}
+
+// layoutDirs lists every directory an artifact layout materializes.
+func layoutDirs(adir string, files int) []string {
+	dirs := []string{adir, filepath.Join(adir, "files")}
+	for fi := 0; fi < files; fi++ {
+		fdir := fileDir(adir, uint64(fi))
+		dirs = append(dirs, fdir, filepath.Join(fdir, "leaves"))
+	}
+	return dirs
 }
 
 func (s *Store) quotaAllows(delta int64) bool {
@@ -620,6 +722,9 @@ func (s *Store) countUsage() int64 {
 			if err != nil {
 				continue
 			}
+			// Every inode charges a block; regular files also
+			// charge their bytes (M1: dirs/metadata count).
+			total += inodeChargeBytes
 			switch {
 			case st.IsDir():
 				stack = append(stack, filepath.Join(cur, e.Name()))
@@ -631,32 +736,112 @@ func (s *Store) countUsage() int64 {
 	return total
 }
 
-// uniqueQuarantineDest reserves a unique destination (name,
-// name.1, ...) by creating it; earlier evidence is never
-// overwritten.
-func uniqueQuarantineDest(qdir, name string, isDir bool) (string, bool) {
+// --- dirfd component walk (M2) ---
+//
+// Serve and quarantine paths must never follow a symlinked
+// directory component below the store root: a swapped-in symlink
+// would otherwise let Leaf() read (and quarantine move!) files
+// outside the store. Path-based lstat checks leave a TOCTOU gap
+// between check and use, so these paths walk component by
+// component with openat(O_NOFOLLOW|O_DIRECTORY) and operate
+// relative to the resulting dirfd. The root itself is the
+// operator's choice and may be a symlinked mount; everything
+// below it is fenced.
+
+// openDirFD opens path (the store root or a directory below it)
+// walking each component below the root with O_NOFOLLOW. It
+// refuses paths outside the root and any symlinked/non-directory
+// component.
+func (s *Store) openDirFD(path string) (*os.File, error) {
+	rel, err := filepath.Rel(s.dir, path)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil, fmt.Errorf("slicestore: path escapes store dir: %s", path)
+	}
+	fd, err := unix.Open(s.dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	cur := os.NewFile(uintptr(fd), s.dir)
+	if rel == "." {
+		return cur, nil
+	}
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		nfd, err := unix.Openat(int(cur.Fd()), part,
+			unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		cur.Close()
+		if err != nil {
+			return nil, fmt.Errorf("slicestore: refusing directory component %q under %s: %w", part, path, err)
+		}
+		cur = os.NewFile(uintptr(nfd), path)
+	}
+	return cur, nil
+}
+
+// readStoreFile reads name (a base name) inside dirPath via the
+// dirfd walk: no symlinked component is followed, the final file
+// is opened O_NOFOLLOW, and type/size are checked on the open
+// descriptor. This is the serve-path read (M2).
+func (s *Store) readStoreFile(dirPath, name string, maxBytes int64) ([]byte, error) {
+	if name == "" || strings.ContainsRune(name, filepath.Separator) {
+		return nil, fmt.Errorf("slicestore: bad store file name %q", name)
+	}
+	dirFD, err := s.openDirFD(dirPath)
+	if err != nil {
+		return nil, err
+	}
+	defer dirFD.Close()
+	fd, err := unix.Openat(int(dirFD.Fd()), name,
+		unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), filepath.Join(dirPath, name))
+	defer f.Close()
+	fst, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fst.Mode().IsRegular() || fst.Size() > maxBytes {
+		return nil, fmt.Errorf("slicestore: not a regular file or too large: %s/%s", dirPath, name)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("slicestore: file too large: %s/%s", dirPath, name)
+	}
+	return data, nil
+}
+
+// reserveQuarantineDest reserves a unique destination (name,
+// name.1, ...) inside qFD by creating it; earlier evidence is
+// never overwritten. Creation is dirfd-relative (M2).
+func reserveQuarantineDest(qFD *os.File, name string, isDir bool) (string, bool) {
 	for n := 0; n < 100000; n++ {
 		destName := name
 		if n > 0 {
 			destName = fmt.Sprintf("%s.%d", name, n)
 		}
-		dest := filepath.Join(qdir, destName)
 		if isDir {
-			err := os.Mkdir(dest, dirMode)
+			err := unix.Mkdirat(int(qFD.Fd()), destName, dirMode)
 			if err == nil {
-				return dest, true
+				return destName, true
 			}
 			if !errors.Is(err, os.ErrExist) {
 				return "", false
 			}
 			continue
 		}
-		fd, err := unix.Open(dest,
+		fd, err := unix.Openat(int(qFD.Fd()), destName,
 			unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC,
 			fileMode)
 		if err == nil {
 			unix.Close(fd)
-			return dest, true
+			return destName, true
 		}
 		if !errors.Is(err, os.ErrExist) {
 			return "", false
@@ -666,32 +851,52 @@ func uniqueQuarantineDest(qdir, name string, isDir bool) (string, bool) {
 }
 
 // quarantineInto moves path into qdir under a unique name. Never
-// follows a symlinked quarantine dir, never overwrites or deletes
-// earlier evidence: if the move cannot happen the item stays where
-// it is (unserved) and false is returned.
+// follows a symlinked component, never moves anything outside
+// the store root, never overwrites or deletes earlier evidence:
+// the source parent and quarantine dir are opened via the dirfd
+// walk and the move is renameat between those dirfds (M2), so a
+// symlinked intermediate directory cannot redirect the move to
+// an external file. If the move cannot happen the item stays
+// where it is (unserved) and false is returned. Moving a symlink
+// itself is fine — renameat moves the link, not its target.
 func (s *Store) quarantineInto(path, qdir string) bool {
-	if !lexists(path) {
+	parent, base := filepath.Dir(path), filepath.Base(path)
+	if base == "." || base == string(filepath.Separator) {
 		return false
 	}
+	parentFD, err := s.openDirFD(parent)
+	if err != nil {
+		return false // outside root or symlinked component: never move
+	}
+	defer parentFD.Close()
+	var st unix.Stat_t
+	if err := unix.Fstatat(int(parentFD.Fd()), base, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return false
+	}
+	isDir := st.Mode&unix.S_IFMT == unix.S_IFDIR
 	if err := s.ensureDir(qdir); err != nil {
 		return false
 	}
-	st, err := os.Lstat(path)
+	qFD, err := s.openDirFD(qdir)
 	if err != nil {
 		return false
 	}
-	isDir := st.IsDir()
-	dest, ok := uniqueQuarantineDest(qdir, filepath.Base(path), isDir)
+	defer qFD.Close()
+	destName, ok := reserveQuarantineDest(qFD, base, isDir)
 	if !ok {
 		return false
 	}
-	if err := unix.Rename(path, dest); err != nil { // see atomicWriteFile
+	if err := unix.Renameat(int(parentFD.Fd()), base, int(qFD.Fd()), destName); err != nil {
 		// Remove only our own empty reservation; evidence stays put.
-		os.Remove(dest)
+		flags := 0
+		if isDir {
+			flags = unix.AT_REMOVEDIR
+		}
+		_ = unix.Unlinkat(int(qFD.Fd()), destName, flags)
 		return false
 	}
-	_ = fsyncDir(qdir)
-	_ = fsyncDir(filepath.Dir(path))
+	_ = qFD.Sync()
+	_ = parentFD.Sync()
 	return true
 }
 
@@ -982,11 +1187,22 @@ func (s *Store) loadFile(a *artifact, adir string, fileIndex uint64, f FileEntry
 		}
 	}
 	if !lexists(fdir) {
-		// Nothing held yet; materialize the layout so later stores work.
-		if err := s.ensureDir(filepath.Join(fdir, "leaves")); err == nil {
-			s.recoverMeta(a, adir, fdir, f)
-			if !lexists(filepath.Join(fdir, "hashes.bin")) {
-				_ = s.atomicWrite(filepath.Join(fdir, "hashes.bin"), nil)
+		// Nothing held yet; materialize the layout so later stores
+		// work — but only within quota (M1: a restart must not
+		// materialize a 4096-file layout the quota would refuse).
+		// Over quota the manifest still admits and serves; layout
+		// creation is deferred to a store that fits.
+		charge := dirCreationCharge(filepath.Join(adir, "files"), fdir,
+			filepath.Join(fdir, "leaves")) +
+			writeDelta(filepath.Join(fdir, "meta.json"),
+				int64(len(metaBytes(f.LeafCount, f.MerkleRoot)))) +
+			writeDelta(filepath.Join(fdir, "hashes.bin"), 0)
+		if s.quotaAllows(charge) {
+			if err := s.ensureDir(filepath.Join(fdir, "leaves")); err == nil {
+				s.recoverMeta(a, adir, fdir, f)
+				if !lexists(filepath.Join(fdir, "hashes.bin")) {
+					_ = s.atomicWrite(filepath.Join(fdir, "hashes.bin"), nil)
+				}
 			}
 		}
 		return
@@ -1048,7 +1264,9 @@ func (s *Store) loadFile(a *artifact, adir string, fileIndex uint64, f FileEntry
 		return
 	}
 	if !lexists(leavesDir) {
-		_ = s.ensureDir(leavesDir)
+		if s.quotaAllows(dirCreationCharge(leavesDir)) {
+			_ = s.ensureDir(leavesDir)
+		}
 		return
 	}
 	entries, err := os.ReadDir(leavesDir)
@@ -1057,6 +1275,7 @@ func (s *Store) loadFile(a *artifact, adir string, fileIndex uint64, f FileEntry
 		return
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	var proofTree *ProofTree // built lazily once if proofs regenerate (M5)
 	for _, e := range entries {
 		if !strings.HasSuffix(e.Name(), ".leaf") {
 			continue
@@ -1130,13 +1349,17 @@ func (s *Store) loadFile(a *artifact, adir string, fileIndex uint64, f FileEntry
 			if complete {
 				// Verified via hash list; (re)generate + persist the
 				// proof so the leaf stays servable if the hash list
-				// is later lost. Best-effort under the fences.
-				ordered := make([][]byte, f.LeafCount)
-				for i := range ordered {
-					ordered[i] = hashes[uint64(i)]
+				// is later lost. Best-effort under the fences. The
+				// tree is built once per file, not per leaf (M5).
+				if proofTree == nil {
+					ordered := make([][]byte, f.LeafCount)
+					for i := range ordered {
+						ordered[i] = hashes[uint64(i)]
+					}
+					proofTree = BuildProofTree(ordered)
 				}
-				generated := GenerateProof(ordered, int(idx))
-				s.persistProofBestEffort(a, adir, fs, idx, pf, generated, proofBad)
+				s.persistProofBestEffort(a, adir, fs, idx, pf,
+					proofTree.Proof(int(idx)), proofBad)
 			}
 		}
 	}
@@ -1215,6 +1438,13 @@ func (s *Store) addManifestLocked(manifestBytes []byte) ([32]byte, error) {
 	if len(s.artifacts) >= s.maxArtifacts {
 		return [32]byte{}, fmt.Errorf("%w: artifact cap %d reached", ErrQuotaExceeded, s.maxArtifacts)
 	}
+	if len(m.Files) > s.maxFilesPerManifest {
+		// Admission cap (M1): each file materializes layout inodes
+		// below; bound that blowup per manifest even when the byte
+		// quota is unlimited.
+		return [32]byte{}, fmt.Errorf("%w: manifest has %d files, admission cap %d",
+			ErrQuotaExceeded, len(m.Files), s.maxFilesPerManifest)
+	}
 	adir := s.artifactDir(id)
 	if lexists(adir) {
 		if isSymlink(adir) {
@@ -1230,8 +1460,12 @@ func (s *Store) addManifestLocked(manifestBytes []byte) ([32]byte, error) {
 			return [32]byte{}, fmt.Errorf("slicestore: artifact dir exists but was not admitted: %s", adir)
 		}
 	}
-	// Quota preflight over everything persisted, before any mutation.
+	// Quota preflight over everything persisted — manifest bytes,
+	// per-file meta/hashes, and every layout directory inode —
+	// before any mutation (M1: metadata/layout is charged, so a
+	// many-file manifest cannot bypass the quota via inodes).
 	delta := writeDelta(filepath.Join(adir, "manifest.cbor"), int64(len(manifestBytes)))
+	delta += dirCreationCharge(layoutDirs(adir, len(m.Files))...)
 	for fi, f := range m.Files {
 		fdir := fileDir(adir, uint64(fi))
 		delta += writeDelta(filepath.Join(fdir, "meta.json"), int64(len(metaBytes(f.LeafCount, f.MerkleRoot))))
@@ -1344,19 +1578,25 @@ func (s *Store) StoreVerifiedLeaf(ctx context.Context, artifactID []byte,
 
 	alreadyHeld := fs.held.has(leafIndex)
 	if alreadyHeld {
-		if existing, err := readRegular(leafPath, merkle.LeafSize); err == nil &&
+		// Dirfd read (M2): a symlinked component must not let the
+		// repair path compare against external bytes.
+		stem := strconv.FormatUint(leafIndex, 10)
+		if existing, err := s.readStoreFile(leavesDir, stem+".leaf", merkle.LeafSize); err == nil &&
 			bytes.Equal(existing, leaf) {
 			// Idempotent re-store: only repair a missing/bad proof
 			// and a missing hash entry (best-effort, quota-fenced).
-			if !fs.hashKnown.has(leafIndex) && s.quotaAllows(hashEntryLen) &&
+			hashDelta := int64(hashEntryLen)
+			if !lexists(filepath.Join(fdir, "hashes.bin")) {
+				hashDelta += inodeChargeBytes
+			}
+			if !fs.hashKnown.has(leafIndex) && s.quotaAllows(hashDelta) &&
 				!isSymlink(filepath.Join(fdir, "hashes.bin")) {
 				if err := s.appendHash(filepath.Join(fdir, "hashes.bin"),
 					leafIndex, merkle.LeafHash(leaf)); err == nil {
 					fs.hashKnown.set(leafIndex)
-					s.usage += hashEntryLen
 				}
 			}
-			if raw, err := readRegular(proofPath, maxProofBytes); err == nil {
+			if raw, err := s.readStoreFile(leavesDir, stem+".proof", maxProofBytes); err == nil {
 				if stored, err := decodeProof(raw); err == nil &&
 					merkle.VerifyProof(f.MerkleRoot, leaf, leafIndex, stored, f.LeafCount) {
 					return nil
@@ -1374,7 +1614,8 @@ func (s *Store) StoreVerifiedLeaf(ctx context.Context, artifactID []byte,
 				fs.memProofs[leafIndex] = proof
 				return nil
 			}
-			if !s.quotaAllows(writeDelta(proofPath, int64(len(proofBytes)))) {
+			if !s.quotaAllows(writeDelta(proofPath, int64(len(proofBytes))) +
+				dirCreationCharge(leavesDir)) {
 				return fmt.Errorf("%w: proof repair would exceed quota", ErrQuotaExceeded)
 			}
 			if err := s.ensureDir(leavesDir); err != nil {
@@ -1407,9 +1648,13 @@ func (s *Store) StoreVerifiedLeaf(ctx context.Context, artifactID []byte,
 		return fmt.Errorf("slicestore: refusing symlinked hashes path: %s", hashesPath)
 	}
 	delta := writeDelta(proofPath, int64(len(proofBytes))) +
-		writeDelta(leafPath, int64(len(leaf)))
+		writeDelta(leafPath, int64(len(leaf))) +
+		dirCreationCharge(filepath.Join(adir, "files"), fdir, leavesDir)
 	if hashIsNew {
 		delta += hashEntryLen
+		if !lexists(hashesPath) {
+			delta += inodeChargeBytes
+		}
 	}
 	if !s.quotaAllows(delta) {
 		return fmt.Errorf("%w: leaf would exceed quota (%d + %d > %d)",
@@ -1433,7 +1678,6 @@ func (s *Store) StoreVerifiedLeaf(ctx context.Context, artifactID []byte,
 		// leaf; hashKnown stays unset so a later re-store retries.
 		if err := s.appendHash(hashesPath, leafIndex, merkle.LeafHash(leaf)); err == nil {
 			fs.hashKnown.set(leafIndex)
-			s.usage += hashEntryLen
 		}
 	}
 	s.commitLeafLocked(a, fs, leafIndex, alreadyHeld)
@@ -1445,6 +1689,7 @@ func (s *Store) commitLeafLocked(a *artifact, fs *fileState, leafIndex uint64, a
 		fs.held.set(leafIndex)
 		fs.heldCount++
 	}
+	fs.gen++ // invalidate serve/announce snapshots taken before this store (M2)
 	delete(fs.memProofs, leafIndex)
 	a.haveCache = nil // held ranges changed; statement is stale
 }
@@ -1455,6 +1700,7 @@ func (s *Store) appendHash(hashesPath string, leafIndex uint64, hash []byte) err
 	if err := s.checkComponents(filepath.Dir(hashesPath)); err != nil {
 		return err
 	}
+	created := !lexists(hashesPath)
 	fd, err := unix.Open(hashesPath,
 		unix.O_WRONLY|unix.O_APPEND|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_CLOEXEC,
 		fileMode)
@@ -1476,7 +1722,15 @@ func (s *Store) appendHash(hashesPath string, leafIndex uint64, hash []byte) err
 		s.usage = s.countUsage()
 		return err
 	}
-	return f.Close()
+	if err := f.Close(); err != nil {
+		s.usage = s.countUsage()
+		return err
+	}
+	s.usage += hashEntryLen
+	if created {
+		s.usage += inodeChargeBytes
+	}
+	return nil
 }
 
 // --- serving (transport sources) ---
@@ -1495,10 +1749,44 @@ func (s *Store) Manifest(_ context.Context, artifactID []byte) ([]byte, bool) {
 	return append([]byte(nil), a.manifestBytes...), true
 }
 
-// Leaf implements transport.LeafSource. Bytes are read from disk and
-// the proof is re-verified against the manifest root on every
-// serve; a leaf corrupted after load answers NOT_HAVE and is
-// quarantined (one-time write, bounded by held leaves).
+// readVerifiedLeaf reads one leaf + proof from disk via the
+// dirfd walk (M2: no symlinked component followed) and
+// re-verifies length and Merkle proof against the manifest root.
+// ok=false covers missing, symlinked, corrupt, and unverifiable
+// alike; callers decide quarantine/drop policy.
+func (s *Store) readVerifiedLeaf(adir string, f FileEntry, memProof [][]byte,
+	fileIndex, leafIndex uint64) ([]byte, [][]byte, bool) {
+	leavesDir := filepath.Join(fileDir(adir, fileIndex), "leaves")
+	stem := strconv.FormatUint(leafIndex, 10)
+	leaf, err := s.readStoreFile(leavesDir, stem+".leaf", merkle.LeafSize)
+	wantLen, lenOK := ExpectedLeafLength(f.Size, f.LeafCount, leafIndex)
+	if err != nil || !lenOK || uint64(len(leaf)) != wantLen {
+		return nil, nil, false
+	}
+	proof := memProof
+	if proof == nil {
+		raw, err := s.readStoreFile(leavesDir, stem+".proof", maxProofBytes)
+		if err == nil {
+			proof, err = decodeProof(raw)
+		}
+		if err != nil {
+			return nil, nil, false
+		}
+	}
+	if !merkle.VerifyProof(f.MerkleRoot, leaf, leafIndex, proof, f.LeafCount) {
+		return nil, nil, false
+	}
+	return leaf, proof, true
+}
+
+// Leaf implements transport.LeafSource. Bytes are read from disk
+// (dirfd walk, no symlinked component followed — M2) and the
+// proof is re-verified against the manifest root on every serve;
+// a leaf corrupted after load answers NOT_HAVE and is quarantined
+// (one-time write, bounded by held leaves), unless a concurrent
+// store/repair changed the file generation since the snapshot —
+// then the stale read quarantines nothing and the next serve
+// re-checks the new bytes.
 func (s *Store) Leaf(ctx context.Context, artifactID []byte,
 	fileIndex, leafIndex uint64) ([]byte, [][]byte, bool) {
 	if len(artifactID) != 32 || ctx.Err() != nil {
@@ -1516,6 +1804,7 @@ func (s *Store) Leaf(ctx context.Context, artifactID []byte,
 		s.mu.RUnlock()
 		return nil, nil, false
 	}
+	gen := fs.gen
 	var memProof [][]byte
 	if p := fs.memProofs[leafIndex]; p != nil {
 		memProof = make([][]byte, len(p))
@@ -1526,27 +1815,9 @@ func (s *Store) Leaf(ctx context.Context, artifactID []byte,
 	adir := s.artifactDir(a.id)
 	s.mu.RUnlock()
 
-	leavesDir := filepath.Join(fileDir(adir, fileIndex), "leaves")
-	stem := strconv.FormatUint(leafIndex, 10)
-	leaf, err := readRegular(filepath.Join(leavesDir, stem+".leaf"), merkle.LeafSize)
-	wantLen, lenOK := ExpectedLeafLength(f.Size, f.LeafCount, leafIndex)
-	if err != nil || !lenOK || uint64(len(leaf)) != wantLen {
-		s.quarantineCorruptLeaf(a, fileIndex, leafIndex)
-		return nil, nil, false
-	}
-	proof := memProof
-	if proof == nil {
-		raw, err := readRegular(filepath.Join(leavesDir, stem+".proof"), maxProofBytes)
-		if err == nil {
-			proof, err = decodeProof(raw)
-		}
-		if err != nil {
-			s.quarantineCorruptLeaf(a, fileIndex, leafIndex)
-			return nil, nil, false
-		}
-	}
-	if !merkle.VerifyProof(f.MerkleRoot, leaf, leafIndex, proof, f.LeafCount) {
-		s.quarantineCorruptLeaf(a, fileIndex, leafIndex)
+	leaf, proof, ok := s.readVerifiedLeaf(adir, f, memProof, fileIndex, leafIndex)
+	if !ok {
+		s.quarantineCorruptLeaf(a, fileIndex, leafIndex, gen)
 		return nil, nil, false
 	}
 	return leaf, proof, true
@@ -1554,7 +1825,14 @@ func (s *Store) Leaf(ctx context.Context, artifactID []byte,
 
 // quarantineCorruptLeaf removes a leaf that failed serve-time
 // re-verification from the held index and quarantines its files.
-func (s *Store) quarantineCorruptLeaf(a *artifact, fileIndex, leafIndex uint64) {
+// The generation check (M2) makes it a no-op if any store/repair
+// committed in this file since the caller's snapshot: the bytes
+// that failed may already have been replaced with verified ones,
+// and quarantining those would punish the repair. Quarantine
+// itself is dirfd-relative and never moves external files; if
+// the move is refused (symlinked component) the held claim is
+// still dropped — we cannot verify what we cannot safely read.
+func (s *Store) quarantineCorruptLeaf(a *artifact, fileIndex, leafIndex, gen uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cur, ok := s.artifacts[a.id]
@@ -1562,11 +1840,15 @@ func (s *Store) quarantineCorruptLeaf(a *artifact, fileIndex, leafIndex uint64) 
 		return
 	}
 	fs := a.files[fileIndex]
+	if fs.gen != gen {
+		return // concurrent repair/store: stale snapshot, recheck next serve
+	}
 	if !fs.held.has(leafIndex) {
 		return // another serve already handled it
 	}
 	fs.held.clear(leafIndex)
 	fs.heldCount--
+	fs.gen++
 	delete(fs.memProofs, leafIndex)
 	a.haveCache = nil
 	s.report.LeavesQuarantined++

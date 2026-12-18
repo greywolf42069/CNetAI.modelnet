@@ -2,7 +2,7 @@
 
 **Status (December 17, 2026):** ModelNet Stage 0 genesis is December 25,
 2026 (contracts only: seat auction, sponsorship escrow, leaderboard).
-The Stage 1 protocol is v0.3 prototype code. **No rewards are live. Serving
+The Stage 1 protocol is v0.6 prototype code. **No rewards are live. Serving
 a slice today earns nothing.** This page exists so that when real-byte
 serving opens up, nobody walks into it uninformed.
 
@@ -129,8 +129,11 @@ If you serve, at minimum:
   a hard size cap, so a bug or a flood can't eat your system disk. Know
   how to delete everything it holds, and test that you can.
 - **Bandwidth caps.** Serving is upload-heavy and continuous. Cap it in
-  the node config and, if you can, at your router. Watch your ISP's data
-  caps and fair-use terms; overage and throttling bills are yours.
+  the node config — `-max-serve-bytes-per-sec <bytes>` puts a token
+  bucket on chunk serving (0 = unlimited, which is the default, so
+  set it explicitly on a capped connection) — and, if you can, at
+  your router. Watch your ISP's data caps and fair-use terms;
+  overage and throttling bills are yours.
 - **IP exposure.** In libp2p-style peer networks, peers you serve and the
   DHT see your IP address and peer ID; provider records are public and
   signed. Assume your serving activity can be logged by anyone watching
@@ -148,8 +151,9 @@ If you serve, at minimum:
   understand that a stolen key can impersonate your node.
 - **Machine separation.** Prefer hardware that isn't also your daily
   driver holding your personal files. A public file-serving node is an
-  attack surface; current prototype code has no rate limiting or DoS
-  hardening and is for local/test use.
+  attack surface; current prototype code has BUSY load shedding and
+  the opt-in bandwidth cap above, but no production DoS hardening,
+  and is for local/test use.
 
 ## Exit is always possible
 
@@ -167,7 +171,7 @@ If you serve, at minimum:
 ## Money: no income promise
 
 - **Rewards are not live.** Stage 0 is contracts only and pays no
-  providers. The v0.3 protocol pays nobody; epoch/reward code is
+  providers. The v0.6 protocol pays nobody; epoch/reward code is
   accounting prototypes and design documents.
 - Serving costs real money now — bandwidth, disk wear, electricity — and
   returns nothing now. Any future reward design (rarity/usefulness

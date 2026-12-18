@@ -76,7 +76,9 @@ func main() {
 		filepath.Join(home, ".modelnet", "store"),
 		"persistent slice store directory (0700; manifests/leaves re-verify on load, corrupt data quarantined)")
 	storeQuota := flag.Int64("store-quota-bytes", 0,
-		"disk quota for the slice store in bytes (0 = unlimited); growth over quota is refused fail-closed")
+		"disk quota for the slice store in bytes, layout inodes charged (0 = unlimited); growth over quota is refused fail-closed")
+	maxServeBytesPerSec := flag.Int64("max-serve-bytes-per-sec", 0,
+		"cap chunk-serving egress in bytes/sec via token bucket (0 = unlimited, the default; set it on capped connections — see PROVIDER_RISK.md)")
 	var ingestFiles stringList
 	flag.Var(&ingestFiles, "ingest",
 		"file to publish into the store (repeatable; all files form one artifact, path = base name)")
@@ -87,6 +89,12 @@ func main() {
 	oneshot := flag.Bool("oneshot", false,
 		"exit after -ingest/-fetch (and startup publish) instead of serving")
 	flag.Parse()
+	if *maxServeBytesPerSec < 0 {
+		log.Fatalf("-max-serve-bytes-per-sec must be >= 0 (0 = unlimited)")
+	}
+	if *storeQuota < 0 {
+		log.Fatalf("-store-quota-bytes must be >= 0 (0 = unlimited)")
+	}
 
 	if *fetchID != "" && *bootstrap == "" {
 		log.Fatalf("-fetch needs a -bootstrap peer to fetch from")
@@ -152,6 +160,7 @@ func main() {
 	// 8 per peer across all protocols); zero values select them.
 	handlers := &transport.Handlers{
 		Leaves: store, Manifests: store, Have: store,
+		MaxServeBytesPerSec: *maxServeBytesPerSec,
 	}
 
 	n, err := node.New(ctx, id, cfg, handlers)
@@ -189,6 +198,12 @@ func main() {
 	if *oneshot {
 		fmt.Println("oneshot: done")
 		return
+	}
+	if *maxServeBytesPerSec > 0 {
+		fmt.Printf("serve bandwidth cap: %d bytes/sec (chunk egress token bucket)\n",
+			*maxServeBytesPerSec)
+	} else {
+		fmt.Printf("serve bandwidth cap: unlimited (-max-serve-bytes-per-sec 0)\n")
 	}
 	fmt.Printf("serving: persistent store (%d artifacts)\n", len(store.ArtifactIDs()))
 	<-ctx.Done()
