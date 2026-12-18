@@ -11,7 +11,7 @@
  * That unregisters itself, wipes caches, and reloads clients clean.
  */
 "use strict";
-var VERSION = "modelnet-v23"; // 2026-12-17 UX: network-first shell assets, no generation mixing
+var VERSION = "modelnet-v24"; // 2026-12-17 UX: network-first shell assets, no generation mixing
 var SHELL_CACHE = VERSION + "-shell";
 var STATIC_CACHE = VERSION + "-static";
 /* Config/board cache deliberately survives shell version bumps: the
