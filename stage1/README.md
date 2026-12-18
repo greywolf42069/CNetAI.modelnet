@@ -1,12 +1,17 @@
 # ModelNet Stage 1 — protocol
 
-**Status (December 16, 2026): v0.1 prototype shipped.** Construction of
-the territory has begun; it is not a live mesh yet.
+**Status (December 17, 2026): v0.3 protocol prototype** (see
+[`CHANGELOG.md`](CHANGELOG.md)). Construction of the territory has begun;
+it is not a live mesh yet, and it pays no providers.
+
+**Before serving real bytes, read [`PROVIDER_RISK.md`](PROVIDER_RISK.md).**
+The registry is permissionless and cannot be censored; what you serve is
+your choice and your risk.
 
 ## What exists
 
 [`protocol/`](protocol/README.md) — Python 3 standard library only, zero
-dependencies, 58 tests:
+dependencies, 183 tests:
 
 - Deterministic CBOR manifests; `artifactId = SHA-256(canonical bytes)`.
 - RFC 6962 Merkle trees over 256 KiB leaves, inclusion proofs.
@@ -22,12 +27,34 @@ dependencies, 58 tests:
   PeerIds, signed provider/slice statements, Kademlia provider-record
   keying (artifact + 1 GiB range shards) with a capped expiring record
   store, and `/modelnet/chunk/1.0.0` wire codecs — the formats a
-  go/rust-libp2p node must implement byte-identically. Not yet a running
-  libp2p node: no Noise/DHT RPC/NAT traversal between real machines.
+  go/rust-libp2p node must implement byte-identically.
+- Persistent on-disk slice store (`protocol/diskstore.py`,
+  restart-surviving, fail-closed re-verification), census/repair
+  arithmetic (`protocol/census.py`, [`CENSUS.md`](CENSUS.md)), and epoch
+  accounting prototype (`protocol/epoch.py`, [`EPOCH.md`](EPOCH.md)) —
+  prototypes and arithmetic, no money live.
+- [`node-go/`](node-go/README.md) — go-libp2p node skeleton (loopback
+  verified, NAT unmeasured), 53 Go tests. Not a production node: no
+  NAT traversal between real machines yet.
+- [`first_citizen/`](first_citizen/README.md) — Qwen2.5-1.5B first-citizen
+  manifest and origin-kill reconstruction tooling.
 
-Demo: `python3 demo.py` — origin serves a 3 MiB artifact (12 leaves),
-two nodes each fetch half as slices, the origin is killed, and a fresh
-node reconstructs the artifact byte-identical from the slice holders.
+## Run it
+
+From this directory (`stage1/`), Python 3 standard library only
+(developed and tested on Python 3.12; no dependencies to install):
+
+```bash
+cd stage1
+python3 demo.py                              # kill-the-origin demo
+python3 -m unittest discover -s protocol/tests -v   # 183 tests, ~20 s
+```
+
+Demo: origin serves a 3 MiB artifact (12 leaves), two nodes each fetch
+half as slices, the origin is killed, and a fresh node reconstructs the
+artifact byte-identical from the slice holders. Full run instructions,
+including the manifest CLI, are in
+[`protocol/README.md`](protocol/README.md).
 
 ## Honest limits
 
@@ -35,9 +62,10 @@ node reconstructs the artifact byte-identical from the slice holders.
   Stage 1 target; the verify-before-store semantics carry over.
 - No encryption, peer authentication, NAT traversal, rate limiting,
   Sybil resistance, or DoS hardening. Local/test use only.
-- No rewards are paid by this code. Slice rarity-weighted rewards,
-  procurement clock, census/repair, and epoch settlement are design,
-  not implementation.
+- No rewards are paid by this code. Slice rarity-weighted rewards and
+  procurement are design; census/repair and epoch settlement are
+  accounting prototypes with no money live. Serving earns nothing today
+  — see [`PROVIDER_RISK.md`](PROVIDER_RISK.md).
 - The 3 MiB demo artifact stands in for the 7 GB slice entry tier; same
   code path, scaled down.
 

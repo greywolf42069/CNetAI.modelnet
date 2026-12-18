@@ -1,6 +1,8 @@
-# ModelNet protocol MVP v0.1
+# ModelNet protocol v0.3
 
-Python 3 standard library only. Zero dependencies.
+Python 3 standard library only. Zero dependencies (developed and tested on Python 3.12).
+
+**Before serving real bytes, read [`../PROVIDER_RISK.md`](../PROVIDER_RISK.md).** No rewards are live; serving earns nothing today.
 
 ## What this is
 
@@ -40,17 +42,18 @@ A minimal, verify-before-store content-addressed artifact exchange prototype:
 - **Not the final transport.** libp2p is the Stage1 target. The HTTP layer here
   is a v0.1 transport stub preserving the same verify-before-store semantics.
   No encryption, no peer authentication, no NAT traversal — local/test use only.
-- **Not the contracts.** Stage0 contracts live in a separate repo tree; this
-  package only reads the SponsorshipVault. No writes, no keys, no secrets.
+- **Not the contracts.** Stage 0 contracts live elsewhere in this repo
+  (`huff/`, `ref/`); this package only reads the SponsorshipVault.
+  No writes, no keys, no secrets.
 - **Not a full mesh.** Gossip is a TTL-limited fire-and-forget stub over an
   explicit peer list.
 - **Not hardened.** No rate limiting, no Sybil resistance, no DoS protection.
 
 ## Spec basis
 
-Implemented to stage1/SPEC.md §2/§3.6/§5.3/§5.7 (spec held in the
-private repo; this package is the public-safe implementation).
+Implemented to [`../SPEC.md`](../SPEC.md) §2/§3.6/§5.3/§5.7.
 Sponsored event signature verified against the reference contract.
+Version history: [`../CHANGELOG.md`](../CHANGELOG.md).
 
 ## Run
 
@@ -58,7 +61,8 @@ Sponsored event signature verified against the reference contract.
 cd stage1
 python3 demo.py            # full kill-the-origin reconstruction demo
 ./demo.sh                  # same, shell wrapper
-python3 -m unittest discover -s protocol/tests -v
+python3 -m unittest discover -s protocol/tests -v   # 183 tests, ~20 s
+head -c 1000000 /dev/urandom > somefile.bin         # any file works
 python3 -m protocol.manifest create out.mf somefile.bin
 python3 -m protocol.manifest verify out.mf
 python3 -m protocol.manifest info out.mf
@@ -84,9 +88,11 @@ protocol/
   manifest.py   schema v1, caps/path validation, CLI
   slices.py     slice store, possession challenges
   diskstore.py  persistent on-disk slice store (restart-surviving, fail-closed)
+  census.py     census/repair arithmetic prototype (../CENSUS.md)
   observer.py   live census observer + possession challenger (0.6 lane C):
                 socket-measured IPs, signed-statement ingestion, fresh
                 seed-bound /challenge transcripts feeding census custody
+  epoch.py      epoch accounting prototype, no money live (../EPOCH.md)
   transport.py  Lane 3 record formats: Ed25519 identity/PeerId, signed
                 provider statements, DHT record keying/store, wire codecs
   peer.py       HTTP node + client + gossip stub (v0.1 transport)
