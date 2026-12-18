@@ -70,21 +70,47 @@ challenge ≈40ms at the default 8-leaf sample, ≈190ms at the
 ~1.6 Mbit/s for the default sample on a slow link) — so one stored
 copy cannot serially serve seven identities across successive
 windows (H2). Every observer fetch carries a total wall-clock
-deadline per endpoint; slow-drip responses are killed at the
-deadline, not extended by per-read timeouts (M3; DNS resolution
-inside connect is the one phase stdlib cannot deadline — a
-hostname endpoint with a hanging resolver can exceed it, an
-IP-literal endpoint cannot). `/challenge`
-itself is DoS-bounded (H3): duplicate indices and count > range
-size refused, per-IP rate limit, per-IP + global concurrency caps,
-response size bound, and a replay registry with per-IP caps,
-expired eviction, and fair eviction at the global cap so one
-attacker cannot lock honest challengers out. Seed discipline: the
-challenger's epoch seed is fresh CSPRNG material per round, secret
-until issuance, single-use per assignment, never publishable
-before transcript expiry, and explicit zero/weak or reused seed
-material is refused (L2) — a public/predictable seed would let a
-peer pre-store exactly the sampled leaves. Replay is refused at the peer (a
+deadline per endpoint covering DNS, connect, TLS handshake,
+request send, status line, headers, chunk framing, and body:
+the raw deadline reader re-arms every recv to the remaining
+budget, DNS resolves on a deadline-joined thread, and a watchdog
+shutdown()s the socket at the deadline, so header/body slow-drip
+is killed at the deadline, never extended by per-read timeouts
+(M3/F1; response head capped at 64 KiB). `census_round` phases
+additionally wait only their deadline budget plus 5s grace —
+futures still running are abandoned and named as failures, never
+pinning the round. `/challenge`
+itself is DoS-bounded (H3/F5/F6): duplicate indices and count >
+range size refused, per-IP request rate limit (120/min/IP),
+per-IP + global concurrency caps (8/16), response size bound,
+and charged response BYTES on a sliding minute — **8 MiB/min
+per source IP and 64 MiB/min global by default**, reserved as an
+upper-bound estimate before proof generation, settled to the
+exact encoded length, refunded on failure, refused 429 with the
+replay key unburned (the request rate alone allowed
+120 × 16 MiB ≈ 1.9 GiB/min/IP). 8 MiB/min admits three full
+default-sample challenges (8 leaves = 2 MiB) per minute per
+challenger IP; a single challenge over ~31 full leaves, or an
+observer challenging many ranges of one peer in a round, needs
+the operator to raise `challenge_bytes_per_ip_per_minute`
+explicitly — that is the stated tradeoff, not a silent dial.
+The replay registry has per-IP caps, expired eviction, and fair
+eviction at the global cap so one attacker cannot lock honest
+challengers out; registry accounting (peer and challenger) is
+heap/counter based, amortized O(log n) per operation with no
+full-registry scan per challenge. Seed discipline: the
+challenger's epoch seed is fresh CSPRNG material per round —
+`census_round` claims one seed generation (rotating first if the
+current seed already served a round or any assignment), pins it
+for the round, and retires it at round end, so a second round
+always runs under a fresh seed — secret until issuance,
+single-use per assignment, never publishable before transcript
+expiry, and a successful reveal forces retirement: no assignment
+is ever issued under a revealed seed, and in-flight assignments
+block reveal until their potential transcript expiry (F4).
+Explicit zero/weak or reused seed material is refused (L2) — a
+public/predictable seed would let a peer pre-store exactly the
+sampled leaves. Replay is refused at the peer (a
 (seed, nonce) pair is answered once), at the challenger (accepted
 transcripts are registered; re-presentation fails), and by transcript
 expiry/seed binding in the census. A duplicate PeerId measured at

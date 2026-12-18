@@ -10,12 +10,14 @@ diversity hint; seed unpredictability/single-use discipline.
 import hashlib
 import json
 import os
+import socket
 import sys
 import time
 import unittest
 import urllib.error
 import urllib.request
 from dataclasses import replace
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 
@@ -287,24 +289,42 @@ class TestReplayAndBinding(ObserverTestBase):
             file_leaf_counts=list(inputs.file_leaf_counts)))
 
     def test_same_assignment_not_rechallenged_under_one_seed(self):
+        # F4 seed lifecycle: one assignment per seed generation;
+        # census_round rotates (the seed already served a direct
+        # assignment) and retires its seed at round end, so a
+        # second round always runs under a fresh seed instead of
+        # refusing or reusing the first round's.
         holder = self.honest_node()
-        challenger, inputs, now = self._round(holder)
+        challenger = Challenger()
+        observer = Observer(challenger=challenger,
+                            local_test_mode=True)
+        kw = dict(peer_id=holder.peer_id, artifact_id=AID,
+                  file_index=0, range_lo=0, range_hi=N_LEAVES,
+                  file_root=ROOT, file_leaf_count=N_LEAVES,
+                  file_size=N_LEAVES * LEAF)
+        first = challenger.challenge_peer(
+            holder.url(), now=int(time.time()), **kw)
         with self.assertRaises(ObserverError):
             challenger.challenge_peer(
-                holder.url(), peer_id=holder.peer_id, artifact_id=AID,
-                file_index=0, range_lo=0, range_hi=N_LEAVES,
-                file_root=ROOT, file_leaf_count=N_LEAVES,
-                file_size=N_LEAVES * LEAF, now=int(time.time()))
-        # Rotating the seed makes a fresh, unpredictable sample.
-        old_fp = challenger.epoch_seed_fingerprint
-        challenger.rotate_epoch_seed()
-        self.assertNotEqual(challenger.epoch_seed_fingerprint, old_fp)
-        outcome = challenger.challenge_peer(
-            holder.url(), peer_id=holder.peer_id, artifact_id=AID,
-            file_index=0, range_lo=0, range_hi=N_LEAVES,
-            file_root=ROOT, file_leaf_count=N_LEAVES,
-            file_size=N_LEAVES * LEAF, now=int(time.time()))
-        self.assertNotEqual(outcome.transcript.challenge_seed,
+                holder.url(), now=int(time.time()), **kw)
+        inputs = observer.census_round(
+            [holder.url()], MBYTES, now=int(time.time()))
+        self.assertEqual(inputs.failures, ())
+        self.assertEqual(len(inputs.transcripts), 1)
+        self.assertNotEqual(inputs.transcripts[0].challenge_seed,
+                            first.transcript.challenge_seed)
+        # Round seed retired at round end: the challenger's current
+        # seed is already a fresh generation.
+        self.assertNotEqual(challenger.epoch_seed_fingerprint,
+                            inputs.epoch_seed_fingerprint)
+        # Second round: fresh seed again, same assignment admitted.
+        inputs2 = observer.census_round(
+            [holder.url()], MBYTES, now=int(time.time()))
+        self.assertEqual(inputs2.failures, ())
+        self.assertEqual(len(inputs2.transcripts), 1)
+        self.assertNotEqual(inputs2.epoch_seed_fingerprint,
+                            inputs.epoch_seed_fingerprint)
+        self.assertNotEqual(inputs2.transcripts[0].challenge_seed,
                             inputs.transcripts[0].challenge_seed)
 
     def test_captured_challenge_request_replay_refused_by_peer(self):
@@ -695,20 +715,391 @@ class TestSeedGateL2(ObserverTestBase):
         inputs = observer.census_round(
             [holder.url()], MBYTES, now=int(time.time()))
         t = inputs.transcripts[0]
-        # Current seed: never revealable. Inputs seed: gated.
+        # census_round retired the seed at round end (F4); reveal
+        # is still gated until transcript expiry at both layers.
         with self.assertRaises(ObserverError):
-            challenger.reveal_epoch_seed(now=t.expires_at + 1)
+            challenger.reveal_epoch_seed(now=t.verified_at)
         with self.assertRaises(ObserverError):
             inputs.reveal_epoch_seed(now=t.verified_at)
         self.assertEqual(
             inputs.reveal_epoch_seed(now=t.expires_at), self.STRONG)
-        # After rotation, retired seed revealable only post-expiry.
-        challenger.rotate_epoch_seed()
-        with self.assertRaises(ObserverError):
-            challenger.reveal_epoch_seed(now=t.verified_at)
         self.assertEqual(
             challenger.reveal_epoch_seed(now=t.expires_at),
             self.STRONG)
+        # No assignment under a revealed seed: rotating back is
+        # refused, and the next challenge runs under a fresh seed.
+        with self.assertRaises(ObserverError):
+            challenger.rotate_epoch_seed(self.STRONG)
+        outcome = challenger.challenge_peer(
+            holder.url(), peer_id=holder.peer_id, artifact_id=AID,
+            file_index=0, range_lo=0, range_hi=N_LEAVES,
+            file_root=ROOT, file_leaf_count=N_LEAVES,
+            file_size=N_LEAVES * LEAF, now=int(time.time()))
+        self.assertNotEqual(outcome.transcript.challenge_seed,
+                            t.challenge_seed)
+
+
+class _RawServer:
+    """Raw-response HTTP server for deadline/parser regressions:
+    the handler writes exactly the bytes the test dictates."""
+
+    def __init__(self, responder):
+        outer = self
+        outer.responder = responder
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                self.close_connection = True
+                try:
+                    outer.responder(self)
+                except OSError:
+                    pass
+
+            do_POST = do_GET
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd.daemon_threads = True
+        self.port = self.httpd.server_address[1]
+        self._thread = threading.Thread(
+            target=self.httpd.serve_forever, daemon=True)
+        self._thread.start()
+
+    def url(self):
+        return f"http://127.0.0.1:{self.port}"
+
+    def stop(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class TestHeaderDripF1(ObserverTestBase):
+    """Re-audit F1: header slow-drip must not pin the observer.
+    The old http.client path set one per-recv timeout before
+    getresponse(), so dripping header bytes inside that timeout
+    extended the exchange indefinitely; the raw deadline reader
+    re-arms every recv to the remaining total budget and a
+    watchdog shutdown()s the socket at the deadline."""
+
+    def _header_drip_server(self):
+        def drip(handler):
+            handler.wfile.write(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n"
+                b"X-Drip: ")
+            handler.wfile.flush()
+            for _ in range(200):
+                handler.wfile.write(b"x")   # head never completes
+                handler.wfile.flush()
+                time.sleep(0.15)
+        server = _RawServer(drip)
+        self.fabricators.append(server)
+        return server
+
+    def test_header_slow_drip_killed_at_total_deadline(self):
+        server = self._header_drip_server()
+        observer = Observer(timeout=0.6, fetch_have=False)
+        started = time.monotonic()
+        with self.assertRaises(ObserverError):
+            observer.observe_peer(server.url(), AID)
+        self.assertLess(time.monotonic() - started, 2.0)
+
+    def test_census_round_header_drip_bounded_and_named(self):
+        server = self._header_drip_server()
+        observer = Observer(timeout=0.6, fetch_have=False,
+                            local_test_mode=True)
+        started = time.monotonic()
+        inputs = observer.census_round(
+            [server.url()], MBYTES, now=int(time.time()))
+        self.assertLess(time.monotonic() - started, 3.0)
+        self.assertEqual(inputs.transcripts, ())
+        self.assertTrue(inputs.failures)
+
+    def test_round_future_timeout_abandons_pinned_observation(self):
+        # Even a thread pinned OUTSIDE _fetch (here: a sleeping
+        # observe_peer) cannot pin the round past its phase budget
+        # + grace; it is abandoned and named as a failure.
+        observer = Observer(timeout=0.2, fetch_have=False,
+                            local_test_mode=True)
+
+        def pinned(endpoint, artifact_id, now=None):
+            time.sleep(3.0)
+            raise ObserverError("too late")
+        observer.observe_peer = pinned
+        with mock.patch.object(obs_mod, "ROUND_FUTURE_GRACE_SECONDS",
+                               0.1):
+            started = time.monotonic()
+            inputs = observer.census_round(
+                ["http://127.0.0.1:9"], MBYTES,
+                now=int(time.time()))
+            elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 2.0)
+        self.assertTrue(any("abandoned" in reason
+                            for _ep, reason in inputs.failures))
+
+    def test_tls_handshake_drip_killed_at_deadline(self):
+        # Raw TCP peer dripping garbage bytes: the TLS handshake
+        # must die at the total deadline (watchdog shutdown), not
+        # stretch per handshake recv.
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+
+        def drip():
+            try:
+                conn, _addr = listener.accept()
+                with conn:
+                    for _ in range(100):
+                        conn.sendall(b"\x16")
+                        time.sleep(0.15)
+            except OSError:
+                pass
+            finally:
+                listener.close()
+        threading.Thread(target=drip, daemon=True).start()
+        started = time.monotonic()
+        with self.assertRaises(ObserverError):
+            obs_mod._fetch(f"https://127.0.0.1:{port}", "GET",
+                           "/have", None, 1024, 0.6)
+        self.assertLess(time.monotonic() - started, 2.0)
+
+    def test_hostname_endpoint_resolves_inside_deadline(self):
+        def ok(handler):
+            handler.wfile.write(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            handler.wfile.flush()
+        server = _RawServer(ok)
+        self.fabricators.append(server)
+        status, body, ip, _port = obs_mod._fetch(
+            f"http://localhost:{server.port}", "GET", "/have",
+            None, 1024, 2.0)
+        self.assertEqual((status, body), (200, b"ok"))
+        self.assertIn(ip, ("127.0.0.1", "::1"))
+
+    def test_chunked_response_and_header_cap(self):
+        def chunked(handler):
+            handler.wfile.write(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+                b"\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+            handler.wfile.flush()
+        server = _RawServer(chunked)
+        self.fabricators.append(server)
+        status, body, ip, _port = obs_mod._fetch(
+            server.url(), "GET", "/have", None, 1024, 2.0)
+        self.assertEqual((status, body, ip), (200, b"hello world",
+                                               "127.0.0.1"))
+
+        def huge_head(handler):
+            handler.wfile.write(
+                b"HTTP/1.1 200 OK\r\nX-Big: " + b"x" * 200_000
+                + b"\r\nContent-Length: 0\r\n\r\n")
+            handler.wfile.flush()
+        server2 = _RawServer(huge_head)
+        self.fabricators.append(server2)
+        with self.assertRaises(ObserverError):
+            obs_mod._fetch(server2.url(), "GET", "/have", None,
+                           1024, 2.0)
+
+
+class TestSeedLifecycleF4(ObserverTestBase):
+    """Re-audit F4: reveal forces retirement; no assignments under
+    a revealed seed; in-flight assignments block reveal."""
+
+    STRONG = hashlib.sha256(b"observer-test-seed-f4").digest()
+
+    def test_reveal_forces_retirement_of_current_seed(self):
+        holder = self.honest_node()
+        challenger = Challenger(epoch_seed=self.STRONG)
+        kw = dict(peer_id=holder.peer_id, artifact_id=AID,
+                  file_index=0, range_lo=0, range_hi=N_LEAVES,
+                  file_root=ROOT, file_leaf_count=N_LEAVES,
+                  file_size=N_LEAVES * LEAF)
+        outcome = challenger.challenge_peer(
+            holder.url(), now=int(time.time()), **kw)
+        t = outcome.transcript
+        # Inputs over the still-current seed (direct-challenge
+        # batch, no round retirement yet).
+        inputs = obs_mod.CensusInputs(
+            artifact_id=AID, file_leaf_counts=(N_LEAVES,),
+            file_roots=(ROOT,), transcripts=(t,),
+            measured_at=t.verified_at,
+            _epoch_seed=self.STRONG, _challenger=challenger)
+        fp_before = challenger.epoch_seed_fingerprint
+        self.assertEqual(fp_before, inputs.epoch_seed_fingerprint)
+        with self.assertRaises(ObserverError):
+            inputs.reveal_epoch_seed(now=t.verified_at)
+        # Early attempt retired nothing.
+        self.assertEqual(challenger.epoch_seed_fingerprint,
+                         fp_before)
+        self.assertEqual(
+            inputs.reveal_epoch_seed(now=t.expires_at), self.STRONG)
+        # Successful reveal forced rotation: current seed is fresh.
+        self.assertNotEqual(challenger.epoch_seed_fingerprint,
+                            fp_before)
+        outcome2 = challenger.challenge_peer(
+            holder.url(), now=int(time.time()), **kw)
+        self.assertNotEqual(outcome2.transcript.challenge_seed,
+                            t.challenge_seed)
+
+    def test_inflight_assignment_blocks_reveal(self):
+        challenger = Challenger(epoch_seed=self.STRONG)
+        gen = challenger._begin_round()
+        now = int(time.time())
+        gen.inflight[object()] = now + 10   # window ends in 10s
+        challenger._end_round(gen)
+        # Transcript already registered would expire earlier; the
+        # in-flight assignment could still mint one expiring at
+        # window_end + TTL, so reveal waits for that.
+        with self.assertRaises(ObserverError):
+            challenger.reveal_epoch_seed(now=now + 11)
+        self.assertEqual(
+            challenger.reveal_epoch_seed(
+                now=now + 10 + challenger.transcript_ttl),
+            self.STRONG)
+
+
+class TestChallengeByteRateF5(ObserverTestBase):
+    """Re-audit F5: /challenge charges response bytes per IP and
+    globally (defaults 8 MiB/min/IP, 64 MiB/min global), refused
+    429 before proof generation, replay key unburned."""
+
+    def _node(self, **kw):
+        kw.setdefault("challenge_rate_per_ip_per_minute", 1000)
+        holder = Node(**kw)
+        self.nodes.append(holder)
+        holder.add_artifact(MBYTES, {0: LEAVES})
+        return holder
+
+    def test_byte_rate_defaults_stated(self):
+        self.assertEqual(
+            peer_mod.DEFAULT_CHALLENGE_BYTES_PER_IP_PER_MINUTE,
+            8 * 1024 * 1024)
+        self.assertEqual(
+            peer_mod.DEFAULT_CHALLENGE_BYTES_GLOBAL_PER_MINUTE,
+            64 * 1024 * 1024)
+
+    def test_per_ip_byte_cap_other_ip_unaffected(self):
+        # One 4-leaf answer is ~1 MiB on the wire; a 1.1 MB budget
+        # admits exactly one per IP per minute.
+        holder = self._node(
+            challenge_bytes_per_ip_per_minute=1_100_000)
+        status, body = holder.answer_challenge(
+            challenge_req(holder, 1, 2), client_ip="45.10.1.1")
+        self.assertEqual(status, 200)
+        # Charge settled to the exact encoded body length.
+        self.assertEqual(
+            holder._challenge_bytes_ip_total["45.10.1.1"], len(body))
+        status, _ = holder.answer_challenge(
+            challenge_req(holder, 3, 4), client_ip="45.10.1.1")
+        self.assertEqual(status, 429)
+        status, _ = holder.answer_challenge(
+            challenge_req(holder, 5, 6), client_ip="45.10.2.2")
+        self.assertEqual(status, 200)
+
+    def test_global_byte_cap_bounds_all_ips(self):
+        holder = self._node(
+            challenge_bytes_per_ip_per_minute=64 * 1024 * 1024,
+            challenge_bytes_global_per_minute=1_100_000)
+        status, _ = holder.answer_challenge(
+            challenge_req(holder, 11, 12), client_ip="45.11.1.1")
+        self.assertEqual(status, 200)
+        # A fresh IP with a full per-IP budget is still bounded by
+        # the global egress cap.
+        status, _ = holder.answer_challenge(
+            challenge_req(holder, 13, 14), client_ip="45.11.2.2")
+        self.assertEqual(status, 429)
+
+    def test_byte_refusal_does_not_burn_replay_key(self):
+        holder = self._node(
+            challenge_bytes_per_ip_per_minute=1_100_000)
+        status, _ = holder.answer_challenge(
+            challenge_req(holder, 21, 22), client_ip="45.12.1.1")
+        self.assertEqual(status, 200)
+        req = challenge_req(holder, 23, 24)
+        status, _ = holder.answer_challenge(
+            req, client_ip="45.12.1.1")
+        self.assertEqual(status, 429)      # byte budget exhausted
+        # Same (seed, nonce) from an IP with budget: answered, so
+        # the byte refusal never burned the replay key.
+        status, _ = holder.answer_challenge(
+            req, client_ip="45.12.2.2")
+        self.assertEqual(status, 200)
+        # Verbatim replay of an answered challenge: 409, and the
+        # replay charges no bytes.
+        before = holder._challenge_bytes_global_total
+        status, _ = holder.answer_challenge(
+            req, client_ip="45.12.2.2")
+        self.assertEqual(status, 409)
+        self.assertEqual(holder._challenge_bytes_global_total,
+                         before)
+
+
+class TestRegistryBoundsF6(ObserverTestBase):
+    """Re-audit F6: transcript/peer registries are heap/counter
+    based — no O(n) scan per registration, no O(n^2) fill."""
+
+    def _fake_transcript(self, i, expires_at):
+        return cen.PossessionTranscript(
+            peer=b"peer-%d" % i, artifact_id=AID, file_index=0,
+            range_lo=0, range_hi=N_LEAVES,
+            challenge_seed=hashlib.sha256(b"s%d" % i).digest(),
+            challenge_count=3, verified_at=expires_at - 60,
+            expires_at=expires_at,
+            responses_digest=hashlib.sha256(b"d%d" % i).digest(),
+            holder_nonce=b"n" * 32)
+
+    def test_observer_register_heap_eviction_and_expiry(self):
+        challenger = Challenger()
+        now = int(time.time())
+        with mock.patch.object(obs_mod, "MAX_TRANSCRIPT_REGISTRY",
+                               2000):
+            started = time.monotonic()
+            for i in range(20000):
+                self.assertTrue(challenger._register(
+                    self._fake_transcript(i, now + 3600), now))
+            elapsed = time.monotonic() - started
+            self.assertLessEqual(len(challenger._accepted), 2000)
+            # Heap eviction: 20k registrations against a 2k cap is
+            # far inside this bound; the old rebuild+min() scan
+            # per call was O(n^2) in the cap.
+            self.assertLess(elapsed, 5.0)
+            # Replay of a retained transcript still refused.
+            self.assertFalse(challenger._register(
+                self._fake_transcript(19999, now + 3600), now))
+        # Expired entries evict and the key may register afresh.
+        challenger2 = Challenger()
+        t = self._fake_transcript(1, now + 10)
+        self.assertTrue(challenger2._register(t, now))
+        self.assertFalse(challenger2._register(t, now))
+        self.assertTrue(challenger2._register(t, now + 20))
+
+    def test_peer_registry_no_scan_fill(self):
+        holder = Node(max_seen_challenges=1000,
+                      max_seen_challenges_per_ip=100000,
+                      challenge_rate_per_ip_per_minute=100000)
+        self.nodes.append(holder)
+        now = int(time.time())
+        started = time.monotonic()
+        for i in range(20000):
+            key = hashlib.sha256(b"k%d" % i).digest()
+            ip = f"45.20.{i % 10}.1"
+            self.assertIsNone(
+                holder._seen_challenge_check(key, ip, now))
+            self.assertTrue(holder._seen_challenge_record(
+                key, ip, now + 600))
+        elapsed = time.monotonic() - started
+        self.assertLessEqual(len(holder._seen_challenges), 1000)
+        self.assertEqual(
+            sum(len(b) for b in holder._seen_by_ip.values()),
+            len(holder._seen_challenges))
+        self.assertLess(elapsed, 5.0)
+        # Expired entries prune via the expiry heap.
+        holder._seen_challenge_check(
+            hashlib.sha256(b"fresh").digest(), "45.20.99.1",
+            now + 601)
+        self.assertEqual(len(holder._seen_challenges), 0)
 
 
 if __name__ == "__main__":

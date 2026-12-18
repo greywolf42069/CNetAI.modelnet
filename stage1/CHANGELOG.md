@@ -35,7 +35,20 @@ bound, fair per-IP replay registry); M3 observer total deadline
 per endpoint (slow-drip killed) + bounded parallelism; L1
 multi-range transcript union coverage; L2 zero/weak/reused
 explicit seed refused.
-217 python tests + 87 go tests.
+Re-audit fixes (Python): F1 header slow-drip (raw deadline
+reader re-arming every recv, watchdog socket shutdown at the
+deadline, DNS on a deadline-joined thread — total wall-clock
+bound across connect/TLS/send/headers/body, census_round future
+timeouts with named abandonment, header-drip regression test);
+F4 seed lifecycle (census_round claims/pins/retires one seed
+generation per round, reveal forces retirement, no assignments
+under a revealed seed, in-flight assignments block reveal);
+F5 /challenge byte-rate (charged response bytes 8 MiB/min/IP +
+64 MiB/min global defaults, reserved pre-proof, settled exact,
+429 with replay key unburned); F6 registry scans (challenger
+_register and peer replay registry heap/counter based,
+amortized O(log n), no O(n^2) fill).
+231 python tests + 87 go tests.
 ## v0.3 (2026-12-16) — gate: audit + Virtual Wolf
 Census+repair prototype (Sybil sqrt discount), epoch accounting
 design+prototype (no money live), go-libp2p node skeleton

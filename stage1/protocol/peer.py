@@ -36,13 +36,21 @@ node's signed statement and forwards challenges verbatim — that is
 bounded by the observer measuring the relay endpoint's IP for
 diversity, not by this endpoint (CENSUS.md).
 
-Challenge DoS bounds (v0.6 audit H3): duplicate indices and
-count > range size are refused; per-IP request rate limit (429) and
-per-IP + global concurrency caps (503) bound proof-generation work;
-the encoded response is size-bounded before it is sent; the replay
-registry is per-IP capped with expired entries evicted and, at the
-global cap, oldest entries of the largest holder evicted first — one
-attacker IP cannot 503-lock honest challengers out of the registry.
+Challenge DoS bounds (v0.6 audit H3, re-audit F5/F6): duplicate
+indices and count > range size are refused; per-IP request rate
+limit (429) and per-IP + global concurrency caps (503) bound
+proof-generation work; response BYTES are charged per IP and
+globally on a sliding minute (defaults 8 MiB/min/IP and
+64 MiB/min global — a request-count limit alone allowed
+120 req/min x 16 MiB; over-budget challenges are refused 429
+before proof generation, and the charge settles to the exact
+encoded body length); the encoded response is size-bounded before
+it is sent; the replay registry is per-IP capped with expired
+entries evicted and, at the global cap, oldest entries of the
+largest holder evicted first — one attacker IP cannot 503-lock
+honest challengers out of the registry. Registry accounting is
+heap/counter based (amortized O(log n) per operation, no
+full-registry scan per challenge).
 
 Hardening (v0.3 audit LOWs): every read is bounded — /announce bodies by
 MAX_ANNOUNCE_BYTES (Content-Length parsed strictly, oversize refused
@@ -54,10 +62,12 @@ carries a timeout. A held leaf whose proof cannot be produced is a clean
 """
 
 import hashlib
+import heapq
 import json
 import math
 import threading
 import time
+from collections import deque
 import urllib.request
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -113,6 +123,23 @@ MAX_SEEN_CHALLENGES_PER_IP = 1024
 DEFAULT_CHALLENGE_RATE_PER_IP_PER_MINUTE = 120
 DEFAULT_CHALLENGE_MAX_CONCURRENT = 16
 DEFAULT_CHALLENGE_MAX_CONCURRENT_PER_IP = 8
+# /challenge byte-rate bounds (re-audit F5): charged response bytes
+# on a sliding 60s window, per source IP and globally. The request
+# rate alone (120/min/IP) times the 16 MiB wire maximum was a
+# ~1.9 GiB/min/IP egress dial. Defaults: 8 MiB/min/IP admits three
+# full default-sample challenges (8 leaves = 2 MiB each) per minute
+# per challenger IP — one census round against this peer — while
+# capping a flooder at ~1 Mbit/s; 64 MiB/min global (~8.5 Mbit/s)
+# caps total challenge egress however many IPs ask. An operator
+# serving many ranges to one observer (observer caps 64 ranges per
+# peer per round) raises the per-IP number explicitly; the tradeoff
+# is stated in CENSUS.md. Charges reserve an upper-bound estimate
+# before proof generation (parallel challenges cannot all pass on
+# one budget) and settle to the exact encoded body length; refused
+# or failed challenges are refunded and never burn the replay key.
+DEFAULT_CHALLENGE_BYTES_PER_IP_PER_MINUTE = 8 * 1024 * 1024
+DEFAULT_CHALLENGE_BYTES_GLOBAL_PER_MINUTE = 64 * 1024 * 1024
+CHALLENGE_BYTE_WINDOW_SECONDS = 60.0
 
 
 def _validate_timeout(timeout) -> float:
@@ -296,7 +323,11 @@ class Node:
                  DEFAULT_CHALLENGE_MAX_CONCURRENT_PER_IP,
                  max_seen_challenges=MAX_SEEN_CHALLENGES,
                  max_seen_challenges_per_ip=
-                 MAX_SEEN_CHALLENGES_PER_IP):
+                 MAX_SEEN_CHALLENGES_PER_IP,
+                 challenge_bytes_per_ip_per_minute=
+                 DEFAULT_CHALLENGE_BYTES_PER_IP_PER_MINUTE,
+                 challenge_bytes_global_per_minute=
+                 DEFAULT_CHALLENGE_BYTES_GLOBAL_PER_MINUTE):
         # artifacts: artifactIdHex -> {"manifest": dict, "bytes": bytes,
         #                              "store": SliceStore}
         self.artifacts = {}
@@ -315,10 +346,16 @@ class Node:
         self.payout = bytes(payout)
         self.advertised_addrs = list(advertised_addrs)
         self._statement_seq = {}    # artifactIdHex -> next seq
+        # Replay registry (F6): dict + expiry heap + per-IP ordered
+        # key sets + lazy largest-holder heap. Every operation is
+        # amortized O(log n); no full-registry scan per challenge.
         # sha256(seed||nonce) -> (expires_at, client_ip, insert_seq)
         self._seen_challenges = {}
         self._seen_seq = 0
-        # /challenge DoS bounds (H3).
+        self._seen_expiry_heap = []     # (expires_at, seq, key)
+        self._seen_by_ip = {}           # ip -> {key: seq} ordered
+        self._seen_holder_heap = []     # (-count, ip), lazy
+        # /challenge DoS bounds (H3/F5).
         self.challenge_rate_per_ip_per_minute = _validate_positive_int(
             "challenge_rate_per_ip_per_minute",
             challenge_rate_per_ip_per_minute)
@@ -332,9 +369,31 @@ class Node:
         self.max_seen_challenges_per_ip = _validate_positive_int(
             "max_seen_challenges_per_ip", max_seen_challenges_per_ip,
             1 << 24)
-        self._challenge_rate = {}   # ip -> [monotonic timestamps]
+        self.challenge_bytes_per_ip_per_minute = \
+            _validate_positive_int(
+                "challenge_bytes_per_ip_per_minute",
+                challenge_bytes_per_ip_per_minute, 1 << 40)
+        self.challenge_bytes_global_per_minute = \
+            _validate_positive_int(
+                "challenge_bytes_global_per_minute",
+                challenge_bytes_global_per_minute, 1 << 40)
+        self._challenge_rate = {}   # ip -> deque[monotonic stamps]
+        self._challenge_rate_last_sweep = 0.0
         self._challenge_inflight = 0
         self._challenge_inflight_by_ip = {}
+        # Byte ledger (F5): sliding-window charged response bytes.
+        # Entries are shared mutable [stamp, nbytes, refunded,
+        # ip_counted, global_counted] lists referenced from both
+        # the per-IP and global deques, so a refund/settle adjusts
+        # each total exactly once and only while that total still
+        # counts the entry (a late refund after window prune must
+        # not subtract from other entries). Deques prune from the
+        # left; each entry is pruned once per deque.
+        self._challenge_bytes_by_ip = {}    # ip -> deque[entry]
+        self._challenge_bytes_ip_total = {}  # ip -> charged bytes
+        self._challenge_bytes_global = deque()
+        self._challenge_bytes_global_total = 0
+        self._challenge_bytes_last_sweep = 0.0
         self.request_timeout = _validate_timeout(request_timeout)
         self.announce_timeout = _validate_timeout(announce_timeout)
         self.httpd = _QuietThreadingHTTPServer(
@@ -423,21 +482,27 @@ class Node:
         ip = str(client_ip) if client_ip else "unknown"
         now_mono = time.monotonic()
         with self._lock:
-            stamps = [t for t in self._challenge_rate.get(ip, [])
-                      if now_mono - t < 60.0]
+            stamps = self._challenge_rate.get(ip)
+            if stamps is None:
+                stamps = self._challenge_rate[ip] = deque()
+            while stamps and now_mono - stamps[0] >= 60.0:
+                stamps.popleft()
             if len(stamps) >= self.challenge_rate_per_ip_per_minute:
-                self._challenge_rate[ip] = stamps
                 return 429
             stamps.append(now_mono)
-            self._challenge_rate[ip] = stamps
-            # Opportunistically drop empty buckets so the rate map
-            # itself cannot grow without bound under IP churn.
-            if len(self._challenge_rate) > 65536:
-                self._challenge_rate = {
-                    k: [t for t in v if now_mono - t < 60.0]
-                    for k, v in self._challenge_rate.items()}
-                self._challenge_rate = {
-                    k: v for k, v in self._challenge_rate.items() if v}
+            # Drop expired buckets so the rate map cannot grow
+            # without bound under IP churn — but at most one sweep
+            # per 5s, so the sweep itself is never a per-request
+            # O(map) scan an attacker can trigger at will (F6).
+            if len(self._challenge_rate) > 65536 and \
+                    now_mono - self._challenge_rate_last_sweep >= 5.0:
+                self._challenge_rate_last_sweep = now_mono
+                for other in list(self._challenge_rate):
+                    bucket = self._challenge_rate[other]
+                    while bucket and now_mono - bucket[0] >= 60.0:
+                        bucket.popleft()
+                    if not bucket:
+                        del self._challenge_rate[other]
             if self._challenge_inflight >= \
                     self.challenge_max_concurrent:
                 return 503
@@ -460,52 +525,214 @@ class Node:
             else:
                 self._challenge_inflight_by_ip.pop(ip, None)
 
+    # -- /challenge byte-rate ledger (F5) -------------------------------
+
+    def _prune_byte_ledger_locked(self, ip, now_mono):
+        """Expire sliding-window entries for one IP + the global
+        deque. Each entry leaves each deque once (amortized)."""
+        cutoff = now_mono - CHALLENGE_BYTE_WINDOW_SECONDS
+        bucket = self._challenge_bytes_by_ip.get(ip)
+        if bucket is not None:
+            while bucket and bucket[0][0] <= cutoff:
+                entry = bucket.popleft()
+                if entry[3] and not entry[2]:
+                    left = self._challenge_bytes_ip_total.get(ip, 0) \
+                        - entry[1]
+                    if left > 0:
+                        self._challenge_bytes_ip_total[ip] = left
+                    else:
+                        self._challenge_bytes_ip_total.pop(ip, None)
+                entry[3] = False
+            if not bucket:
+                del self._challenge_bytes_by_ip[ip]
+                self._challenge_bytes_ip_total.pop(ip, None)
+        global_bucket = self._challenge_bytes_global
+        while global_bucket and global_bucket[0][0] <= cutoff:
+            entry = global_bucket.popleft()
+            if entry[4] and not entry[2]:
+                self._challenge_bytes_global_total = max(
+                    0, self._challenge_bytes_global_total - entry[1])
+            entry[4] = False
+        # Bound the per-IP map under IP churn: sweep expired
+        # buckets at most once per 5s (never a per-request scan).
+        if len(self._challenge_bytes_by_ip) > 16384 and \
+                now_mono - self._challenge_bytes_last_sweep >= 5.0:
+            self._challenge_bytes_last_sweep = now_mono
+            for other in list(self._challenge_bytes_by_ip):
+                if other != ip:
+                    self._prune_byte_ledger_locked(other, now_mono)
+
+    def _challenge_charge_bytes(self, client_ip, nbytes):
+        """Reserve `nbytes` of challenge egress against the per-IP
+        and global sliding-minute budgets (F5). Returns the ledger
+        entry to settle/refund, or None if either budget would be
+        exceeded (caller refuses 429 before proof generation).
+        Reserving the upper-bound estimate up front means parallel
+        challenges cannot all pass on one budget."""
+        ip = str(client_ip) if client_ip else "unknown"
+        now_mono = time.monotonic()
+        with self._lock:
+            self._prune_byte_ledger_locked(ip, now_mono)
+            if self._challenge_bytes_ip_total.get(ip, 0) + nbytes \
+                    > self.challenge_bytes_per_ip_per_minute:
+                return None
+            if self._challenge_bytes_global_total + nbytes \
+                    > self.challenge_bytes_global_per_minute:
+                return None
+            entry = [now_mono, nbytes, False, True, True]
+            self._challenge_bytes_by_ip.setdefault(
+                ip, deque()).append(entry)
+            self._challenge_bytes_ip_total[ip] = \
+                self._challenge_bytes_ip_total.get(ip, 0) + nbytes
+            self._challenge_bytes_global.append(entry)
+            self._challenge_bytes_global_total += nbytes
+            return entry
+
+    def _challenge_refund_bytes(self, client_ip, entry):
+        """Refund a reservation whose challenge produced no body."""
+        if entry is None:
+            return
+        ip = str(client_ip) if client_ip else "unknown"
+        with self._lock:
+            if entry[2]:
+                return
+            entry[2] = True
+            if entry[3]:
+                entry[3] = False
+                left = self._challenge_bytes_ip_total.get(ip, 0) \
+                    - entry[1]
+                if left > 0:
+                    self._challenge_bytes_ip_total[ip] = left
+                else:
+                    self._challenge_bytes_ip_total.pop(ip, None)
+            if entry[4]:
+                entry[4] = False
+                self._challenge_bytes_global_total = max(
+                    0, self._challenge_bytes_global_total - entry[1])
+
+    def _challenge_settle_bytes(self, client_ip, entry, actual):
+        """Settle a reservation to the exact encoded body length:
+        the estimate is an upper bound, so this only ever refunds
+        the difference (charged bytes == bytes actually sent)."""
+        if entry is None:
+            return
+        ip = str(client_ip) if client_ip else "unknown"
+        with self._lock:
+            if entry[2]:
+                return
+            diff = entry[1] - actual
+            entry[1] = actual
+            if diff and entry[3]:
+                left = self._challenge_bytes_ip_total.get(ip, 0) \
+                    - diff
+                if left > 0:
+                    self._challenge_bytes_ip_total[ip] = left
+                else:
+                    self._challenge_bytes_ip_total.pop(ip, None)
+            if diff and entry[4]:
+                self._challenge_bytes_global_total = max(
+                    0, self._challenge_bytes_global_total - diff)
+
+    # -- replay registry (H3/F6) ------------------------------------------
+
+    def _seen_remove_locked(self, key):
+        entry = self._seen_challenges.pop(key, None)
+        if entry is None:
+            return False
+        _expires, ip, _seq = entry
+        bucket = self._seen_by_ip.get(ip)
+        if bucket is not None:
+            bucket.pop(key, None)
+            if bucket:
+                heapq.heappush(self._seen_holder_heap,
+                               (-len(bucket), ip))
+            else:
+                del self._seen_by_ip[ip]
+        return True
+
+    def _seen_prune_expired_locked(self, now):
+        heap = self._seen_expiry_heap
+        while heap and heap[0][0] < now:
+            expires, seq, key = heapq.heappop(heap)
+            current = self._seen_challenges.get(key)
+            if current is not None and current[0] == expires \
+                    and current[2] == seq:
+                self._seen_remove_locked(key)
+
+    def _seen_evict_fair_locked(self):
+        """Evict oldest entries of the largest holder until there is
+        room for one more. Largest-holder lookup is a lazy heap
+        (stale counts skipped, rebuilt amortized when it bloats);
+        oldest-of-holder is the head of its ordered key set. No
+        full-registry scan (F6)."""
+        while len(self._seen_challenges) >= self.max_seen_challenges:
+            if len(self._seen_holder_heap) > \
+                    4 * len(self._seen_by_ip) + 1024:
+                self._seen_holder_heap = [
+                    (-len(bucket), ip)
+                    for ip, bucket in self._seen_by_ip.items()]
+                heapq.heapify(self._seen_holder_heap)
+            biggest = None
+            while self._seen_holder_heap:
+                neg_count, ip = heapq.heappop(
+                    self._seen_holder_heap)
+                bucket = self._seen_by_ip.get(ip)
+                if bucket and len(bucket) == -neg_count:
+                    biggest = ip
+                    break
+            if biggest is None:
+                break
+            oldest = next(iter(self._seen_by_ip[biggest]))
+            self._seen_remove_locked(oldest)
+
     def _seen_challenge_check(self, replay_key, client_ip, now):
         """Replay-registry admission (H3). Evicts expired entries;
         refuses a replay (409) and a per-IP registry flood (429,
         that IP only); at the global cap evicts the oldest entries
         of the IP holding the most, so one attacker cannot
         503-lock honest challengers. Returns status or None.
-        Caller holds no lock; entry is recorded on success only."""
+        Caller holds no lock; entry is recorded on success only.
+        All accounting is heap/counter based — amortized O(log n),
+        no per-challenge registry scan (F6)."""
         ip = str(client_ip) if client_ip else "unknown"
         with self._lock:
-            self._seen_challenges = {
-                k: v for k, v in self._seen_challenges.items()
-                if v[0] >= now}
+            self._seen_prune_expired_locked(now)
             if replay_key in self._seen_challenges:
                 return 409
-            per_ip = sum(1 for v in self._seen_challenges.values()
-                         if v[1] == ip)
-            if per_ip >= self.max_seen_challenges_per_ip:
+            if len(self._seen_by_ip.get(ip, ())) >= \
+                    self.max_seen_challenges_per_ip:
                 return 429
-            # Make room fairly: while at/over the global cap, evict
-            # the oldest entry belonging to the largest holder.
-            while len(self._seen_challenges) >= \
-                    self.max_seen_challenges:
-                counts = {}
-                for _exp, holder, _seq in \
-                        self._seen_challenges.values():
-                    counts[holder] = counts.get(holder, 0) + 1
-                if not counts:
-                    break
-                biggest = max(counts, key=lambda h: counts[h])
-                oldest = min(
-                    (k for k, v in self._seen_challenges.items()
-                     if v[1] == biggest),
-                    key=lambda k: self._seen_challenges[k][2])
-                del self._seen_challenges[oldest]
+            self._seen_evict_fair_locked()
         return None
 
     def _seen_challenge_record(self, replay_key, client_ip, expires):
         """Burn (seed, nonce) after a successful answer. False if a
-        concurrent identical challenge already burned it."""
+        concurrent identical challenge already burned it. Fair
+        eviction runs here too, so concurrent fills cannot push the
+        registry past its cap between check and record."""
         ip = str(client_ip) if client_ip else "unknown"
         with self._lock:
             if replay_key in self._seen_challenges:
                 return False
+            self._seen_evict_fair_locked()
             self._seen_seq += 1
-            self._seen_challenges[replay_key] = (
-                expires, ip, self._seen_seq)
+            seq = self._seen_seq
+            self._seen_challenges[replay_key] = (expires, ip, seq)
+            heapq.heappush(self._seen_expiry_heap,
+                           (expires, seq, replay_key))
+            bucket = self._seen_by_ip.setdefault(ip, {})
+            bucket[replay_key] = seq
+            heapq.heappush(self._seen_holder_heap,
+                           (-len(bucket), ip))
+            if len(self._seen_holder_heap) > \
+                    4 * len(self._seen_by_ip) + 1024:
+                # Amortized compaction: lazy stale counts must not
+                # grow the heap without bound on a long-lived node
+                # that never reaches the registry cap (F6).
+                self._seen_holder_heap = [
+                    (-len(b), holder)
+                    for holder, b in self._seen_by_ip.items()]
+                heapq.heapify(self._seen_holder_heap)
             return True
 
     def answer_challenge(self, req, now=None, client_ip=None):
@@ -516,8 +743,9 @@ class Node:
         size 400, challenge addressed to another PeerId 403, unknown
         artifact / unheld leaf 404, replayed (seed, nonce) or
         unprovable leaf 409, expired/over-long window 400, per-IP
-        rate or registry cap 429, concurrency saturation 503,
-        oversize response 413. A (seed, nonce) pair is burned only
+        request rate, byte-rate (per-IP/global sliding minute, F5),
+        or registry cap 429, concurrency saturation 503, oversize
+        response 413. A (seed, nonce) pair is burned only
         by a successful answer, so a refused attempt cannot be used
         to burn a victim's challenge; a captured successful request
         replayed verbatim is refused. client_ip is the socket peer
@@ -615,21 +843,32 @@ class Node:
             return refusal, (b"challenge replay refused"
                              if refusal == 409 else
                              b"challenge registry per-ip cap exceeded")
+        if not all(store.has_leaf(fi, idx) for idx in indices):
+            return 404, b"leaf not held"
+        # Byte-rate charge (F5) + response size bound (H3), both
+        # BEFORE proof generation: reserve an upper-bound estimate
+        # (leaf bytes + maximal proof/framing allowance) against
+        # the per-IP and global sliding-minute budgets. Over budget
+        # is 429 with the replay key unburned; the charge settles
+        # to the exact encoded length on success and is refunded on
+        # any failure below.
+        estimated = sum(
+            len(store.leaves[fi][idx])
+            + MAX_PROOF_SIBLINGS * 33 + 16
+            for idx in indices) + 4096
+        if estimated > MAX_CHALLENGE_RESPONSE_BYTES + len(indices) * 16:
+            return 413, b"challenge response too large"
+        charge = self._challenge_charge_bytes(client_ip, estimated)
+        if charge is None:
+            return 429, b"challenge byte rate limit exceeded"
         responses = []
         for idx in indices:
-            if not store.has_leaf(fi, idx):
-                return 404, b"leaf not held"
             try:
                 proof = store.make_proof(fi, idx)
             except (ValueError, KeyError, IndexError, TypeError):
+                self._challenge_refund_bytes(client_ip, charge)
                 return 409, b"proof unavailable"
             responses.append((idx, store.leaves[fi][idx], proof))
-        # Response size bound BEFORE signing/encoding (H3): the
-        # encoded body must fit MAX_CHALLENGE_RESPONSE_BYTES.
-        estimated = sum(len(leaf) + len(proof) * 33 + 16
-                        for _idx, leaf, proof in responses) + 4096
-        if estimated > MAX_CHALLENGE_RESPONSE_BYTES:
-            return 413, b"challenge response too large"
         digest = challenge_responses_digest(
             self.identity.peer_id, bytes.fromhex(aid_hex), fi, lo, hi,
             seed, responses)
@@ -639,12 +878,15 @@ class Node:
         signature = self.identity.sign(payload)
         if not self._seen_challenge_record(replay_key, client_ip,
                                            expires):
+            self._challenge_refund_bytes(client_ip, charge)
             return 409, b"challenge replay refused"
         try:
             body = encode_challenge_response(
                 self.identity.peer_id, signature, responses)
         except ValueError:
+            self._challenge_refund_bytes(client_ip, charge)
             return 413, b"challenge response too large"
+        self._challenge_settle_bytes(client_ip, charge, len(body))
         return 200, body
 
     # -- server ---------------------------------------------------------------
