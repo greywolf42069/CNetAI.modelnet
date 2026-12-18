@@ -61,7 +61,7 @@ Version history: [`../CHANGELOG.md`](../CHANGELOG.md).
 cd stage1
 python3 demo.py            # full kill-the-origin reconstruction demo
 ./demo.sh                  # same, shell wrapper
-python3 -m unittest discover -s protocol/tests -v   # 183 tests, ~20 s
+python3 -m unittest discover -s protocol/tests -v   # 199 tests, ~1 min
 head -c 1000000 /dev/urandom > somefile.bin         # any file works
 python3 -m protocol.manifest create out.mf somefile.bin
 python3 -m protocol.manifest verify out.mf

@@ -11,7 +11,7 @@ your choice and your risk.
 ## What exists
 
 [`protocol/`](protocol/README.md) — Python 3 standard library only, zero
-dependencies, 183 tests:
+dependencies, 199 tests:
 
 - Deterministic CBOR manifests; `artifactId = SHA-256(canonical bytes)`.
 - RFC 6962 Merkle trees over 256 KiB leaves, inclusion proofs.
@@ -47,7 +47,7 @@ From this directory (`stage1/`), Python 3 standard library only
 ```bash
 cd stage1
 python3 demo.py                              # kill-the-origin demo
-python3 -m unittest discover -s protocol/tests -v   # 183 tests, ~20 s
+python3 -m unittest discover -s protocol/tests -v   # 199 tests, ~1 min
 ```
 
 Demo: origin serves a 3 MiB artifact (12 leaves), two nodes each fetch
