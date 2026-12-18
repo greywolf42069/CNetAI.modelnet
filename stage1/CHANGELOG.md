@@ -48,7 +48,17 @@ F5 /challenge byte-rate (charged response bytes 8 MiB/min/IP +
 429 with replay key unburned); F6 registry scans (challenger
 _register and peer replay registry heap/counter based,
 amortized O(log n), no O(n^2) fill).
-231 python tests + 87 go tests.
+Final re-audit fixes (Python): F1 parser escapes (exactly three
+ASCII status digits, Content-Length/chunk-size digits bounded
+before int(), IDNA host encoding, encode/getpeername/wrap_socket
+failures named as ObserverError, census_round catches per-peer
+exceptions of any type into failures — one bad peer never aborts
+a round); F4 generation pruning (reveal-not-before tombstone per
+pruned seed, CensusInputs fallback measured_at + max holder
+window + max transcript TTL when the generation record is gone,
+revealed-hash checks block assignments/evidence under a pruned
+revealed seed).
+242 python tests + 87 go tests.
 ## v0.3 (2026-12-16) — gate: audit + Virtual Wolf
 Census+repair prototype (Sybil sqrt discount), epoch accounting
 design+prototype (no money live), go-libp2p node skeleton

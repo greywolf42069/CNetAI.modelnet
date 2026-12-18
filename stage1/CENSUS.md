@@ -79,7 +79,13 @@ is killed at the deadline, never extended by per-read timeouts
 (M3/F1; response head capped at 64 KiB). `census_round` phases
 additionally wait only their deadline budget plus 5s grace —
 futures still running are abandoned and named as failures, never
-pinning the round. `/challenge`
+pinning the round. The response parser is fail-closed and named:
+exactly three ASCII status digits, Content-Length/chunk-size
+digit counts bounded before conversion, IDNA/punycode host
+encoding for DNS/SNI/Host, and encode/getpeername/wrap_socket
+failures wrapped as observer errors; per-peer exceptions of any
+type are caught into round failures, so one bad peer never aborts
+a round (final F1). `/challenge`
 itself is DoS-bounded (H3/F5/F6): duplicate indices and count >
 range size refused, per-IP request rate limit (120/min/IP),
 per-IP + global concurrency caps (8/16), response size bound,
@@ -108,6 +114,10 @@ single-use per assignment, never publishable before transcript
 expiry, and a successful reveal forces retirement: no assignment
 is ever issued under a revealed seed, and in-flight assignments
 block reveal until their potential transcript expiry (F4).
+Pruning retired generations leaves a reveal-not-before tombstone
+per seed hash, and inputs whose generation record is gone fall
+back to measured_at + max holder window + max transcript TTL, so
+pruning never makes a seed revealable early (final F4).
 Explicit zero/weak or reused seed material is refused (L2) — a
 public/predictable seed would let a peer pre-store exactly the
 sampled leaves. Replay is refused at the peer (a

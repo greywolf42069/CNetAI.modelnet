@@ -1102,5 +1102,362 @@ class TestRegistryBoundsF6(ObserverTestBase):
         self.assertEqual(len(holder._seen_challenges), 0)
 
 
+class TestParserEscapesFinalF1(ObserverTestBase):
+    """Final v0.6 audit F1: parser escapes must refuse named as
+    ObserverError — exactly three ASCII status digits,
+    Content-Length digits bounded before int(), IDNA host
+    encoding, encode/getpeername/wrap_socket wrapped — and
+    census_round catches per-peer exceptions of any type into
+    failures, so one bad peer never aborts the round."""
+
+    def _raw(self, payload):
+        def respond(handler):
+            handler.wfile.write(payload)
+            handler.wfile.flush()
+        server = _RawServer(respond)
+        self.fabricators.append(server)
+        return server
+
+    @staticmethod
+    def _shim(real, **overrides):
+        """Module shim for obs_mod.socket/ssl: overrides apply
+        only through the observer module, never globally — a
+        global socket.socket patch leaks into server threads."""
+        class Shim:
+            def __getattr__(self, name):
+                return getattr(real, name)
+        shim = Shim()
+        for name, value in overrides.items():
+            setattr(shim, name, value)
+        return shim
+
+    def test_status_line_exactly_three_ascii_digits(self):
+        for line in ("HTTP/1.1 0200 OK", "HTTP/1.1 99 OK",
+                     "HTTP/1.1 600 OK", "HTTP/1.1 ٢٠٠ OK",
+                     "HTTP/1.1 " + "9" * 5000 + " OK"):
+            with self.assertRaises(ObserverError, msg=line[:24]):
+                obs_mod._parse_response_head([line], "probe")
+        status, _headers = obs_mod._parse_response_head(
+            ["HTTP/1.1 200 OK"], "probe")
+        self.assertEqual(status, 200)
+        # Live: a thousands-of-digits status refuses named, never
+        # escapes as int()'s conversion-limit ValueError.
+        server = self._raw(
+            b"HTTP/1.1 " + b"9" * 5000
+            + b" OK\r\nContent-Length: 0\r\n\r\n")
+        with self.assertRaises(ObserverError):
+            obs_mod._fetch(server.url(), "GET", "/have", None,
+                           1024, 2.0)
+
+    def test_content_length_digits_bounded_before_int(self):
+        for declared in (b"9" * 5000, b"9" * 20,
+                         b"0" * 100 + b"2",
+                         "٥".encode("utf-8"), b"+2", b"2.0"):
+            server = self._raw(
+                b"HTTP/1.1 200 OK\r\nContent-Length: " + declared
+                + b"\r\n\r\nok")
+            with self.assertRaises(ObserverError, msg=declared[:16]):
+                obs_mod._fetch(server.url(), "GET", "/have", None,
+                               1024, 2.0)
+        server = self._raw(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        status, body, _ip, _port = obs_mod._fetch(
+            server.url(), "GET", "/have", None, 1024, 2.0)
+        self.assertEqual((status, body), (200, b"ok"))
+
+    def test_chunk_size_digits_bounded_before_int(self):
+        server = self._raw(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+            + b"f" * 100 + b"\r\nhello\r\n0\r\n\r\n")
+        with self.assertRaises(ObserverError):
+            obs_mod._fetch(server.url(), "GET", "/have", None,
+                           1024, 2.0)
+
+    def test_idna_host_encoded_bad_host_named(self):
+        self.assertEqual(
+            obs_mod._parse_endpoint("http://münchen.de:9")[1],
+            "xn--mnchen-3ya.de")
+        self.assertEqual(
+            obs_mod._parse_endpoint("http://☃.net:9")[1],
+            "xn--n3h.net")
+        self.assertEqual(
+            obs_mod._parse_endpoint("http://[::1]:9")[1], "::1")
+        for endpoint in ("http://a..b:9",
+                         "http://" + "a" * 64 + ".com:9"):
+            with self.assertRaises(ObserverError, msg=endpoint):
+                obs_mod._parse_endpoint(endpoint)
+        # Live: DNS and the Host header both carry punycode.
+        seen = {}
+
+        def ok(handler):
+            seen["host_header"] = handler.headers.get("Host")
+            handler.wfile.write(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            handler.wfile.flush()
+        server = _RawServer(ok)
+        self.fabricators.append(server)
+
+        def fake_getaddrinfo(host, port, family, socktype):
+            seen["dns_host"] = host
+            return [(socket.AF_INET, socket.SOCK_STREAM, 0, "",
+                     ("127.0.0.1", port))]
+        with mock.patch.object(
+                obs_mod, "socket",
+                self._shim(socket, getaddrinfo=fake_getaddrinfo)):
+            status, body, _ip, _port = obs_mod._fetch(
+                f"http://münchen.de:{server.port}", "GET", "/have",
+                None, 1024, 2.0)
+        self.assertEqual((status, body), (200, b"ok"))
+        self.assertEqual(seen["dns_host"], "xn--mnchen-3ya.de")
+        self.assertEqual(seen["host_header"],
+                         f"xn--mnchen-3ya.de:{server.port}")
+
+    def test_encode_getpeername_wrap_socket_failures_named(self):
+        # Unencodable request line (unicode path prefix): named
+        # ObserverError, never a bare UnicodeEncodeError.
+        server = self._raw(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        with self.assertRaises(ObserverError):
+            obs_mod._fetch(f"http://127.0.0.1:{server.port}/☃",
+                           "GET", "/have", None, 1024, 2.0)
+
+        class FakeSock:
+            def settimeout(self, _t):
+                pass
+
+            def connect(self, _addr):
+                pass
+
+            def getpeername(self):
+                raise OSError("peer gone")
+
+            def shutdown(self, _how):
+                pass
+
+            def close(self):
+                pass
+        with mock.patch.object(
+                obs_mod, "socket",
+                self._shim(socket, socket=lambda *a, **kw:
+                           FakeSock())):
+            with self.assertRaises(ObserverError) as ctx:
+                obs_mod._fetch("http://127.0.0.1:9", "GET", "/have",
+                               None, 1024, 2.0)
+        self.assertIn("peer gone", str(ctx.exception))
+
+        class PeerSock(FakeSock):
+            def getpeername(self):
+                return ("127.0.0.1", 4001)
+
+        class BadContext:
+            def __init__(self, error):
+                self._error = error
+
+            def wrap_socket(self, *a, **kw):
+                raise self._error
+        for error in (ValueError("bad SNI"),
+                      obs_mod.ssl.SSLError("wrap failed")):
+            with mock.patch.object(
+                    obs_mod, "socket",
+                    self._shim(socket, socket=lambda *a, **kw:
+                               PeerSock())), \
+                    mock.patch.object(
+                        obs_mod, "ssl",
+                        self._shim(
+                            obs_mod.ssl,
+                            create_default_context=(
+                                lambda e=error: BadContext(e)))):
+                with self.assertRaises(ObserverError):
+                    obs_mod._fetch("https://127.0.0.1:9", "GET",
+                                   "/have", None, 1024, 2.0)
+
+    def test_census_round_one_bad_peer_never_aborts(self):
+        holder = self.honest_node()
+        # Live parser-escape peer beside the honest holder.
+        bad = self._raw(
+            b"HTTP/1.1 200 OK\r\nContent-Length: " + b"9" * 5000
+            + b"\r\n\r\nok")
+        observer = Observer(local_test_mode=True, fetch_have=False)
+        inputs = observer.census_round(
+            [bad.url(), holder.url()], MBYTES,
+            now=int(time.time()))
+        self.assertEqual(len(inputs.transcripts), 1)
+        self.assertTrue(any(
+            ep == bad.url() and "malformed Content-Length" in why
+            for ep, why in inputs.failures))
+        self.assertTrue(inputs.in_custody(
+            target=1, now=inputs.measured_at))
+
+        # Non-ObserverError escapes in each phase are named
+        # failures too: observation, grouping, challenge.
+        observer = Observer(local_test_mode=True)
+        orig_observe = observer.observe_peer
+
+        def flaky_observe(endpoint, artifact_id, now=None):
+            if endpoint == "http://127.0.0.1:9":
+                raise RuntimeError("boom-observation")
+            if endpoint == "http://127.0.0.1:10":
+                return obs_mod.PeerObservation(
+                    endpoint=endpoint, peer_id=b"\x01" * 38,
+                    statement={"seq": 1, "expires": 2**31,
+                               "ranges": [(0, 0)]},  # malformed
+                    envelope=b"", observed_ip="127.0.0.1",
+                    observed_port=10, hint=cen.ObserverHint(),
+                    observed_at=int(time.time()))
+            return orig_observe(endpoint, artifact_id, now=now)
+        observer.observe_peer = flaky_observe
+        inputs = observer.census_round(
+            ["http://127.0.0.1:9", "http://127.0.0.1:10",
+             holder.url()], MBYTES, now=int(time.time()))
+        self.assertEqual(len(inputs.transcripts), 1)
+        reasons = dict(inputs.failures)
+        self.assertIn("RuntimeError: boom-observation",
+                      reasons["http://127.0.0.1:9"])
+        self.assertIn("ValueError", reasons["http://127.0.0.1:10"])
+
+        other = self.honest_node()
+        challenger = Challenger()
+        orig_challenge = challenger.challenge_peer
+
+        def flaky_challenge(endpoint, **kw):
+            if endpoint == other.url():
+                raise KeyError("boom-challenge")
+            return orig_challenge(endpoint, **kw)
+        challenger.challenge_peer = flaky_challenge
+        observer = Observer(challenger=challenger,
+                            local_test_mode=True)
+        inputs = observer.census_round(
+            [holder.url(), other.url()], MBYTES,
+            now=int(time.time()))
+        self.assertEqual(len(inputs.transcripts), 1)
+        self.assertTrue(any(
+            ep == other.url() and "KeyError" in why
+            for ep, why in inputs.failures))
+
+
+class TestGenerationPruningFinalF4(ObserverTestBase):
+    """Final v0.6 audit F4: pruning a seed generation leaves a
+    reveal-not-before tombstone, and CensusInputs without the
+    generation record falls back to measured_at + max holder
+    window + max transcript TTL — pruning never makes a seed
+    revealable early."""
+
+    STRONG = hashlib.sha256(b"observer-test-seed-f4-final").digest()
+    FALLBACK = (cen.MAX_HOLDER_WINDOW_SECONDS
+                + cen.MAX_TRANSCRIPT_TTL)
+
+    def _pruned_round(self, active_until_offset=900):
+        challenger = Challenger(epoch_seed=self.STRONG)
+        gen = challenger._begin_round()
+        now = int(time.time())
+        gen.active_until = now + active_until_offset
+        challenger._end_round(gen)
+        inputs = obs_mod.CensusInputs(
+            artifact_id=AID, file_leaf_counts=(N_LEAVES,),
+            file_roots=(ROOT,), transcripts=(), measured_at=now,
+            _epoch_seed=self.STRONG, _challenger=challenger)
+        for _ in range(80):
+            challenger.rotate_epoch_seed()
+        self.assertFalse(any(
+            g.seed == self.STRONG
+            for g in challenger._generations.values()))
+        return challenger, gen, inputs, now
+
+    def test_pruned_seed_gated_by_tombstone_and_fallback(self):
+        challenger, _gen, inputs, now = self._pruned_round()
+        digest = hashlib.sha256(self.STRONG).digest()
+        self.assertEqual(
+            challenger._pruned_reveal_not_before[digest], now + 900)
+        # Old fallback (measured + window) revealed at +61 while
+        # transcripts could live to +900: now refused until the
+        # measured + window + MAX_TTL fallback instant.
+        for at in (now + 61, now + 900, now + self.FALLBACK - 1):
+            with self.assertRaises(ObserverError, msg=str(at - now)):
+                inputs.reveal_epoch_seed(now=at)
+        self.assertEqual(
+            inputs.reveal_epoch_seed(now=now + self.FALLBACK),
+            self.STRONG)
+
+    def test_tombstone_exact_gate_without_fallback(self):
+        challenger, _gen, _inputs, now = self._pruned_round()
+        with self.assertRaises(ObserverError):
+            challenger._reveal_seed(self.STRONG, now + 61)
+        with self.assertRaises(ObserverError):
+            challenger._reveal_seed(self.STRONG, now + 899)
+        self.assertEqual(
+            challenger._reveal_seed(self.STRONG, now + 900),
+            self.STRONG)
+        # Already public: re-reveal is not re-gated.
+        self.assertEqual(
+            challenger._reveal_seed(self.STRONG, now), self.STRONG)
+
+    def test_fallback_without_challenger_and_exact_gate_retained(self):
+        holder = self.honest_node()
+        observer = Observer(local_test_mode=True)
+        inputs = observer.census_round(
+            [holder.url()], MBYTES, now=int(time.time()))
+        t = inputs.transcripts[0]
+        # Generation retained: exact gate — reveal at transcript
+        # expiry, not delayed to the fallback instant.
+        self.assertLess(t.expires_at,
+                        inputs.measured_at + self.FALLBACK)
+        self.assertEqual(
+            inputs.reveal_epoch_seed(now=t.expires_at),
+            inputs._epoch_seed)
+        # No challenger record: conservative fallback governs.
+        bare = replace(inputs, _challenger=None)
+        with self.assertRaises(ObserverError):
+            bare.reveal_epoch_seed(now=t.expires_at)
+        with self.assertRaises(ObserverError):
+            bare.reveal_epoch_seed(
+                now=inputs.measured_at + self.FALLBACK - 1)
+        self.assertEqual(
+            bare.reveal_epoch_seed(
+                now=inputs.measured_at + self.FALLBACK),
+            inputs._epoch_seed)
+
+    def test_no_assignment_or_evidence_under_pruned_revealed(self):
+        challenger, gen, inputs, now = self._pruned_round(
+            active_until_offset=0)
+        revealed = inputs.reveal_epoch_seed(
+            now=now + self.FALLBACK)
+        self.assertEqual(revealed, self.STRONG)
+        # The pruned generation object itself was never marked;
+        # the revealed-hash check is what blocks it.
+        self.assertFalse(gen.revealed)
+        with self.assertRaises(ObserverError):
+            challenger.challenge_peer(
+                "http://127.0.0.1:9", peer_id=b"\x02" * 38,
+                artifact_id=AID, file_index=0, range_lo=0,
+                range_hi=N_LEAVES, file_root=ROOT,
+                file_leaf_count=N_LEAVES, now=now, _round_gen=gen)
+        fake = cen.PossessionTranscript(
+            peer=b"\x02" * 38, artifact_id=AID, file_index=0,
+            range_lo=0, range_hi=N_LEAVES,
+            challenge_seed=hashlib.sha256(b"s").digest(),
+            challenge_count=3, verified_at=now,
+            expires_at=now + 60,
+            responses_digest=hashlib.sha256(b"d").digest(),
+            holder_nonce=b"n" * 32)
+        self.assertFalse(challenger._register(fake, now, gen=gen))
+
+    def test_tombstones_expire_generations_stay_bounded(self):
+        clock = [int(time.time())]
+        challenger = Challenger(epoch_seed=self.STRONG,
+                                clock=lambda: clock[0])
+        gen = challenger._begin_round()
+        gen.active_until = clock[0] + 900
+        challenger._end_round(gen)
+        for _ in range(80):
+            challenger.rotate_epoch_seed()
+        digest = hashlib.sha256(self.STRONG).digest()
+        self.assertIn(digest, challenger._pruned_reveal_not_before)
+        self.assertLessEqual(len(challenger._generations), 65)
+        clock[0] += 901
+        challenger.rotate_epoch_seed()
+        self.assertNotIn(digest,
+                         challenger._pruned_reveal_not_before)
+
+
 if __name__ == "__main__":
     unittest.main()

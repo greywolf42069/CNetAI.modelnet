@@ -50,6 +50,11 @@ only after every transcript minted under it has expired, and a
 successful reveal atomically retires/marks the seed revealed —
 no assignment is ever issued under a revealed seed (in-flight
 assignments block reveal until their potential transcript expiry).
+Pruning a retired generation leaves a reveal-not-before tombstone
+keyed by the seed hash, so bounding retained generations never
+shortens the secrecy gate; if even the tombstone is gone,
+CensusInputs falls back to measured_at + max holder window +
+max transcript TTL before revealing.
 Transcripts expire by TTL (<=15 min) and a new round's seed
 invalidates old transcripts' seed binding for accept_transcript.
 
@@ -164,10 +169,29 @@ MAX_RESPONSE_HEADER_BYTES = 64 * 1024
 # pinning the round — the fetch watchdog should have killed them
 # long before; this bounds even a thread pinned outside _fetch.
 ROUND_FUTURE_GRACE_SECONDS = 5.0
+# Declared Content-Length digit bound (final v0.6 audit F1): the
+# digit count is checked BEFORE int(), so a head full of digits
+# (5000-digit values trip Python's int-conversion limit and used
+# to escape as a bare ValueError) is refused as malformed. 19
+# digits covers every cap this client enforces with orders of
+# magnitude to spare; longer is malformed, never converted.
+MAX_CONTENT_LENGTH_DIGITS = 19
+# Same bound for chunk-size hex digits (16 hex digits = 64 bits).
+MAX_CHUNK_SIZE_DIGITS = 16
 
 
 class ObserverError(ValueError):
     pass
+
+
+def _peer_failure_reason(error):
+    """Failure naming for census_round (final v0.6 audit F1): an
+    ObserverError already names itself; any other per-peer
+    exception is recorded with its type, never propagated — one
+    bad peer never aborts the round."""
+    if isinstance(error, ObserverError):
+        return str(error)
+    return f"unexpected {type(error).__name__}: {error}"
 
 
 def _check_timeout(timeout):
@@ -200,8 +224,28 @@ def _parse_endpoint(endpoint):
         raise ObserverError(f"bad endpoint port: {endpoint!r}")
     if port is None:
         port = 443 if parts.scheme == "https" else 80
+    host = parts.hostname
+    try:
+        ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        # Hostname: IDNA-encode to punycode ASCII (final v0.6
+        # audit F1) so DNS, TLS SNI, and the Host header all carry
+        # the same ASCII name. A raw unicode host used to reach
+        # the iso-8859-1 request encode and escape as a bare
+        # UnicodeEncodeError (or go out as wrong latin-1 bytes).
+        # Invalid labels (empty/overlong) refuse here, named.
+        try:
+            host = host.encode("idna").decode("ascii")
+        except (UnicodeError, ValueError):
+            raise ObserverError(
+                f"bad endpoint host: {endpoint!r}")
+        if not host or any(c not in
+                           "abcdefghijklmnopqrstuvwxyz"
+                           "0123456789._-" for c in host):
+            raise ObserverError(
+                f"bad endpoint host: {endpoint!r}")
     prefix = parts.path.rstrip("/")
-    return parts.scheme, parts.hostname, port, prefix
+    return parts.scheme, host, port, prefix
 
 
 def _deadline_remaining(end_at, label):
@@ -234,7 +278,7 @@ def _resolve_endpoint(host, port, end_at, label):
         try:
             outcome["addrs"] = socket.getaddrinfo(
                 host, port, 0, socket.SOCK_STREAM)
-        except OSError as e:
+        except (OSError, UnicodeError) as e:
             outcome["error"] = e
 
     thread = threading.Thread(target=resolve, daemon=True,
@@ -273,9 +317,9 @@ class _DeadlineReader:
         """One recv into the buffer. False at clean EOF."""
         if self._eof:
             return False
-        self._sock.settimeout(
-            _deadline_remaining(self._end_at, self._label))
         try:
+            self._sock.settimeout(
+                _deadline_remaining(self._end_at, self._label))
             chunk = self._sock.recv(65536)
         except (socket.timeout, TimeoutError):
             raise ObserverError(
@@ -366,9 +410,16 @@ def _parse_response_head(lines, label):
     if not lines:
         raise ObserverError(f"{label} failed: empty response head")
     parts = lines[0].split(None, 2)
+    # Exactly three ASCII status digits (final v0.6 audit F1):
+    # "0200" is not a status code, unicode digits are not digits
+    # here (isdigit()/int() accept e.g. Arabic-Indic), and a
+    # thousands-of-digits status must refuse named, never reach
+    # int() and escape as its conversion-limit ValueError.
+    status_text = parts[1] if len(parts) >= 2 else ""
     if len(parts) < 2 or not parts[0].startswith("HTTP/") \
-            or not parts[1].isdigit() \
-            or not 100 <= int(parts[1]) <= 599:
+            or len(status_text) != 3 \
+            or not all("0" <= c <= "9" for c in status_text) \
+            or not 100 <= int(status_text) <= 599:
         raise ObserverError(
             f"{label} failed: malformed status line {lines[0]!r}")
     headers = {}
@@ -382,7 +433,7 @@ def _parse_response_head(lines, label):
             raise ObserverError(
                 f"{label} failed: malformed header name {name!r}")
         headers.setdefault(name, []).append(value.strip())
-    return int(parts[1]), headers
+    return int(status_text), headers
 
 
 def _fetch(endpoint, method, path, body, cap, timeout, deadline=None):
@@ -438,7 +489,11 @@ def _fetch(endpoint, method, path, body, cap, timeout, deadline=None):
         sock = None
         last_error = None
         for family, socktype, proto, _canon, sockaddr in addrs:
-            candidate = socket.socket(family, socktype, proto)
+            try:
+                candidate = socket.socket(family, socktype, proto)
+            except OSError as e:
+                last_error = e
+                continue
             holder["sock"] = candidate
             try:
                 candidate.settimeout(
@@ -458,16 +513,37 @@ def _fetch(endpoint, method, path, body, cap, timeout, deadline=None):
                 raise ObserverError(
                     f"{label} exceeded total deadline")
             raise ObserverError(f"{label} failed: {last_error}")
-        peername = sock.getpeername()
-        observed_ip, observed_port = str(peername[0]), int(peername[1])
+        # getpeername/wrap_socket/encode failures are peer-shaped
+        # failures, named as ObserverError (final v0.6 audit F1):
+        # a watchdog-closed socket, a bad SNI name, or an
+        # unencodable request line must never escape as a bare
+        # OSError/ValueError/UnicodeEncodeError and abort a round.
+        try:
+            peername = sock.getpeername()
+            observed_ip = str(peername[0])
+            observed_port = int(peername[1])
+        except (OSError, IndexError, TypeError, ValueError) as e:
+            if time.monotonic() >= end_at:
+                raise ObserverError(
+                    f"{label} exceeded total deadline")
+            raise ObserverError(f"{label} failed: {e}")
         if scheme == "https":
-            context = ssl.create_default_context()
-            tls_sock = context.wrap_socket(
-                sock, server_hostname=host,
-                do_handshake_on_connect=False)
-            holder["sock"] = tls_sock
-            tls_sock.settimeout(_deadline_remaining(end_at, label))
             try:
+                context = ssl.create_default_context()
+                tls_sock = context.wrap_socket(
+                    sock, server_hostname=host,
+                    do_handshake_on_connect=False)
+            except (OSError, ValueError) as e:
+                # SSLError is an OSError; a bad server_hostname
+                # raises ValueError/UnicodeError (a ValueError).
+                if time.monotonic() >= end_at:
+                    raise ObserverError(
+                        f"{label} exceeded total deadline")
+                raise ObserverError(f"{label} failed: {e}")
+            holder["sock"] = tls_sock
+            try:
+                tls_sock.settimeout(
+                    _deadline_remaining(end_at, label))
                 tls_sock.do_handshake()
             except ObserverError:
                 raise
@@ -490,12 +566,17 @@ def _fetch(endpoint, method, path, body, cap, timeout, deadline=None):
         if body is not None:
             request_lines.append("Content-Type: application/json")
             request_lines.append(f"Content-Length: {len(body)}")
-        request = ("\r\n".join(request_lines) + "\r\n\r\n").encode(
-            "iso-8859-1") + (body or b"")
+        try:
+            request = ("\r\n".join(request_lines)
+                       + "\r\n\r\n").encode("iso-8859-1") \
+                + (body or b"")
+        except UnicodeEncodeError as e:
+            raise ObserverError(
+                f"{label} failed: request not encodable: {e}")
         view = memoryview(request)
         while view:
-            sock.settimeout(_deadline_remaining(end_at, label))
             try:
+                sock.settimeout(_deadline_remaining(end_at, label))
                 sent = sock.send(view)
             except (socket.timeout, TimeoutError):
                 raise ObserverError(
@@ -540,14 +621,16 @@ def _fetch(endpoint, method, path, body, cap, timeout, deadline=None):
                     size_line = reader.read_line(8192).decode(
                         "iso-8859-1")
                     size_text = size_line.split(";", 1)[0].strip()
-                    try:
-                        size = int(size_text, 16)
-                    except ValueError:
+                    # Digit count bounded before int() (F1), same
+                    # as Content-Length: an 8KiB line of hex digits
+                    # is malformed, never a giant int.
+                    if not size_text \
+                            or len(size_text) > MAX_CHUNK_SIZE_DIGITS \
+                            or not all(c in "0123456789abcdefABCDEF"
+                                       for c in size_text):
                         raise ObserverError(
                             f"{label} failed: malformed chunk size")
-                    if size < 0:
-                        raise ObserverError(
-                            f"{label} failed: malformed chunk size")
+                    size = int(size_text, 16)
                     if size == 0:
                         trailer_bytes = 0
                         while True:
@@ -576,8 +659,14 @@ def _fetch(endpoint, method, path, body, cap, timeout, deadline=None):
                 for value in headers["content-length"]:
                     declared_values.extend(
                         v.strip() for v in value.split(","))
+                # ASCII digits only, count bounded BEFORE int()
+                # (final v0.6 audit F1): a 5000-digit value used
+                # to escape as int()'s conversion-limit
+                # ValueError; unicode digits are not digits here.
                 if not declared_values or not all(
-                        v.isdigit() for v in declared_values) \
+                        v.isascii() and v.isdigit()
+                        and len(v) <= MAX_CONTENT_LENGTH_DIGITS
+                        for v in declared_values) \
                         or len(set(declared_values)) != 1:
                     raise ObserverError(
                         f"{label} failed: malformed Content-Length")
@@ -787,6 +876,12 @@ class Challenger:
         # challenger has used — revealed or not — is refused (L2).
         self._used_seed_hashes = set()
         self._revealed_seed_hashes = set()
+        # Reveal-not-before tombstones for pruned generations
+        # (final v0.6 audit F4): seed hash -> earliest reveal
+        # instant. Pruning bounds retained generations; it must
+        # never shorten a seed's secrecy gate, so the gate
+        # survives the generation record that carried it.
+        self._pruned_reveal_not_before = {}
         self.rotate_epoch_seed(epoch_seed)
 
     @property
@@ -801,8 +896,16 @@ class Challenger:
         recently retired (revealable), and any with in-flight
         assignments. Older retired seeds are dropped — their hashes
         stay in _used_seed_hashes, so they can never be re-adopted,
-        and CensusInputs reveal falls back to its transcript gate
-        plus the revealed-hash check."""
+        and a reveal-not-before tombstone (F4) keeps their secrecy
+        gate at exactly the instant the generation itself would
+        have enforced: pruning never makes a seed revealable
+        early. Tombstones expire once their instant has passed
+        (reveal is then legitimate anyway)."""
+        now = int(self._clock())
+        for digest, at in list(
+                self._pruned_reveal_not_before.items()):
+            if at <= now:
+                del self._pruned_reveal_not_before[digest]
         if len(self._generations) <= 64:
             return
         retired = [g for g in self._generations.values()
@@ -811,6 +914,12 @@ class Challenger:
         keep_latest = retired[-1].gen_id if retired else None
         for gen in retired:
             if gen.gen_id != keep_latest:
+                digest = hashlib.sha256(gen.seed).digest()
+                at = gen.reveal_not_before(self.transcript_ttl)
+                if at > now:
+                    self._pruned_reveal_not_before[digest] = max(
+                        at, self._pruned_reveal_not_before.get(
+                            digest, 0))
                 del self._generations[gen.gen_id]
 
     def _install_seed_locked(self, seed):
@@ -877,24 +986,39 @@ class Challenger:
         mint has expired; on success atomically retire it (rotating
         if still current) and mark it revealed, so no assignment is
         ever issued under a revealed seed (F4). An early attempt
-        discloses nothing and retires nothing."""
+        discloses nothing and retires nothing.
+
+        Gate source, in order: a retained generation's exact
+        reveal_not_before; else the pruned generation's tombstone
+        (final v0.6 audit F4) maxed with the caller's conservative
+        fallback (CensusInputs: measured_at + max holder window +
+        max transcript TTL). The fallback applies ONLY when the
+        generation record is gone — with the record present the
+        exact instant governs, so an honest reveal at transcript
+        expiry is not delayed by a worst-case bound. An already
+        revealed seed is public; re-reveal is not re-gated."""
         with self._lock:
             gen = None
             for candidate in self._generations.values():
                 if candidate.seed == seed:
                     gen = candidate
                     break
-            reveal_at = fallback_reveal_at
-            if gen is not None:
+            digest = hashlib.sha256(seed).digest()
+            if digest in self._revealed_seed_hashes:
+                reveal_at = 0
+            elif gen is not None:
+                reveal_at = gen.reveal_not_before(
+                    self.transcript_ttl)
+            else:
                 reveal_at = max(
-                    reveal_at,
-                    gen.reveal_not_before(self.transcript_ttl))
+                    fallback_reveal_at,
+                    self._pruned_reveal_not_before.get(digest, 0))
             if now < reveal_at:
                 raise ObserverError(
                     f"epoch seed stays secret until {reveal_at} "
                     f"(transcripts minted under it still live)")
-            self._revealed_seed_hashes.add(
-                hashlib.sha256(seed).digest())
+            self._revealed_seed_hashes.add(digest)
+            self._pruned_reveal_not_before.pop(digest, None)
             if gen is not None:
                 gen.revealed = True
                 gen.retired = True
@@ -942,8 +1066,14 @@ class Challenger:
         key = self._transcript_key(transcript)
         with self._lock:
             owner = gen if gen is not None else self._current_gen
-            if owner.revealed:
-                return False    # no evidence under a revealed seed
+            if owner.revealed or hashlib.sha256(
+                    owner.seed).digest() \
+                    in self._revealed_seed_hashes:
+                # No evidence under a revealed seed — the hash
+                # check covers a generation pruned before reveal,
+                # whose object an in-flight challenge may still
+                # hold unmarked (F4).
+                return False
             heap = self._accepted_heap
             while heap and heap[0][0] <= now:
                 expires, _seq, old_key = heapq.heappop(heap)
@@ -1033,7 +1163,10 @@ class Challenger:
         with self._lock:
             gen = _round_gen if _round_gen is not None \
                 else self._current_gen
-            if gen.revealed:
+            if gen.revealed or hashlib.sha256(gen.seed).digest() \
+                    in self._revealed_seed_hashes:
+                # Hash check covers a pinned generation pruned
+                # before its seed was revealed (F4).
                 raise ObserverError(
                     "epoch seed already revealed; refusing to issue "
                     "an assignment under a revealed seed")
@@ -1190,12 +1323,22 @@ class CensusInputs:
         the seed is marked revealed and rotated away if still
         current, so no later assignment runs under it. Raises
         ObserverError while any transcript still lives (an early
-        attempt discloses and retires nothing)."""
+        attempt discloses and retires nothing).
+
+        Fallback gate (final v0.6 audit F4): if the challenger no
+        longer holds the generation record (pruned; its tombstone
+        still applies) or there is no challenger, the seed stays
+        secret until measured_at + max holder window + max
+        transcript TTL — the latest instant a transcript from an
+        assignment issued around measurement could still live.
+        With the generation record present its exact
+        reveal_not_before governs instead."""
         now = int(time.time()) if now is None else int(now)
         reveal_at = max(
             [t.expires_at for t in self.transcripts]
             + [self.measured_at
-               + _census.MAX_HOLDER_WINDOW_SECONDS])
+               + _census.MAX_HOLDER_WINDOW_SECONDS
+               + _census.MAX_TRANSCRIPT_TTL])
         if self._challenger is not None and self._epoch_seed:
             return self._challenger._reveal_seed(
                 self._epoch_seed, now, fallback_reveal_at=reveal_at)
@@ -1344,7 +1487,11 @@ class Observer:
         """Observe every endpoint, challenge every claimed range, and
         return census-ready inputs. Per-endpoint/range failures are
         collected in CensusInputs.failures; one bad peer never aborts
-        the round and never mints evidence.
+        the round and never mints evidence — per-peer exceptions of
+        ANY type (not just ObserverError: a parser escape, a
+        malformed statement shape, a socket race) are caught into
+        failures in the observation, grouping, and challenge
+        phases alike (final v0.6 audit F1).
 
         Observations run with bounded parallelism (max_parallel,
         M3). Challenges are then issued SIMULTANEOUSLY — bounded
@@ -1410,8 +1557,9 @@ class Observer:
                             continue
                         try:
                             observations.append(future.result())
-                        except ObserverError as e:
-                            failures.append((endpoint, str(e)))
+                        except Exception as e:
+                            failures.append((
+                                endpoint, _peer_failure_reason(e)))
                 finally:
                     pool.shutdown(wait=False, cancel_futures=True)
 
@@ -1422,36 +1570,57 @@ class Observer:
             statements, hints, transcripts = [], {}, []
             challenge_tasks = []    # (obs, peer_id, fi, lo, hi)
             for peer_id, group in by_peer.items():
-                # Freshest statement wins (census dedupes the same way).
-                obs = max(group, key=lambda o: (o.statement.get("seq", 0),
-                                                o.statement.get("expires", 0)))
-                statements.append(obs.statement)
-                key_sets = {frozenset(o.diversity_keys) for o in group}
-                if len(group) > 1 and len(key_sets) > 1:
-                    hints[peer_id] = _census.ObserverHint()
+                # Per-peer grouping is failure-isolated too (F1): a
+                # malformed statement shape from one peer is named
+                # and skipped, never aborting the round. Outputs
+                # commit only once the whole peer processed clean.
+                try:
+                    # Freshest statement wins (census dedupes the
+                    # same way).
+                    obs = max(group, key=lambda o: (
+                        o.statement.get("seq", 0),
+                        o.statement.get("expires", 0)))
+                    statement = obs.statement
+                    peer_failures = []
+                    key_sets = {frozenset(o.diversity_keys)
+                                for o in group}
+                    if len(group) > 1 and len(key_sets) > 1:
+                        hint = _census.ObserverHint()
+                        peer_failures.append((
+                            obs.endpoint,
+                            "duplicate PeerId at multiple endpoints "
+                            "with conflicting observed diversity; "
+                            "hint withheld"))
+                    else:
+                        hint = obs.hint
+                    peer_tasks = []
+                    if challenge:
+                        ranges = []
+                        for fi, lo, hi in \
+                                obs.statement.get("ranges") or ():
+                            if not 0 <= fi < len(counts):
+                                continue
+                            lo, hi = max(0, lo), min(counts[fi], hi)
+                            if lo < hi:
+                                ranges.append((fi, lo, hi))
+                        if len(ranges) > MAX_RANGES_PER_PEER:
+                            peer_failures.append((
+                                obs.endpoint,
+                                f"claims {len(ranges)} ranges > "
+                                f"{MAX_RANGES_PER_PEER}; "
+                                f"not challenged"))
+                        else:
+                            peer_tasks = [
+                                (obs, peer_id, fi, lo, hi)
+                                for fi, lo, hi in ranges]
+                except Exception as e:
                     failures.append((
-                        obs.endpoint,
-                        "duplicate PeerId at multiple endpoints with "
-                        "conflicting observed diversity; hint withheld"))
-                else:
-                    hints[peer_id] = obs.hint
-                if not challenge:
+                        group[0].endpoint, _peer_failure_reason(e)))
                     continue
-                ranges = []
-                for fi, lo, hi in obs.statement.get("ranges") or ():
-                    if not 0 <= fi < len(counts):
-                        continue
-                    lo, hi = max(0, lo), min(counts[fi], hi)
-                    if lo < hi:
-                        ranges.append((fi, lo, hi))
-                if len(ranges) > MAX_RANGES_PER_PEER:
-                    failures.append((
-                        obs.endpoint,
-                        f"claims {len(ranges)} ranges > "
-                        f"{MAX_RANGES_PER_PEER}; not challenged"))
-                    continue
-                for fi, lo, hi in ranges:
-                    challenge_tasks.append((obs, peer_id, fi, lo, hi))
+                statements.append(statement)
+                hints[peer_id] = hint
+                failures.extend(peer_failures)
+                challenge_tasks.extend(peer_tasks)
 
             if challenge_tasks:
                 # ONE shared issue window for the whole round (H2).
@@ -1495,22 +1664,26 @@ class Observer:
                             continue
                         try:
                             outcome = future.result()
-                        except ObserverError as e:
-                            failures.append((obs.endpoint, str(e)))
-                            continue
-                        if outcome.observed_ip != obs.observed_ip:
-                            # Possession proven from a different address
-                            # than the statement was measured on:
-                            # crediting the statement IP's diversity to
-                            # another endpoint's bytes is exactly the
-                            # relay shape. Discard.
+                            if outcome.observed_ip != obs.observed_ip:
+                                # Possession proven from a different
+                                # address than the statement was
+                                # measured on: crediting the
+                                # statement IP's diversity to another
+                                # endpoint's bytes is exactly the
+                                # relay shape. Discard.
+                                failures.append((
+                                    obs.endpoint,
+                                    f"challenge served from "
+                                    f"{outcome.observed_ip}, statement "
+                                    f"from {obs.observed_ip}; "
+                                    f"transcript discarded"))
+                                continue
+                            transcripts.append(outcome.transcript)
+                        except Exception as e:
                             failures.append((
                                 obs.endpoint,
-                                f"challenge served from "
-                                f"{outcome.observed_ip}, statement from "
-                                f"{obs.observed_ip}; transcript discarded"))
+                                _peer_failure_reason(e)))
                             continue
-                        transcripts.append(outcome.transcript)
                 finally:
                     pool.shutdown(wait=False, cancel_futures=True)
 
