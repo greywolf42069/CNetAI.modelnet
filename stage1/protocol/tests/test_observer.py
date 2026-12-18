@@ -98,12 +98,13 @@ class FabricatorServer:
                 nonce = bytes.fromhex(req["nonceHex"])
                 digest = peer_mod.challenge_responses_digest(
                     outer.identity.peer_id, AID, req["fileIndex"],
-                    req["rangeLo"], req["rangeHi"], seed, nonce,
+                    req["rangeLo"], req["rangeHi"], seed,
                     responses)
                 payload = peer_mod.challenge_signing_payload(
                     outer.identity.peer_id, AID, req["fileIndex"],
                     req["rangeLo"], req["rangeHi"], seed, nonce,
-                    req["issuedAt"], req["expiresAt"], digest)
+                    req["issuedAt"], req["expiresAt"], digest,
+                    len(responses))
                 body = peer_mod.encode_challenge_response(
                     outer.identity.peer_id,
                     outer.identity.sign(payload), responses)
@@ -160,8 +161,17 @@ class TestLiveCustodyDemo(ObserverTestBase):
         self.assertEqual(len(inputs.transcripts), 1)
         t = inputs.transcripts[0]
         self.assertEqual(t.peer, holder.peer_id)
+        # Holder binding carried into the transcript (H1), and the
+        # seed is not public before transcript expiry.
+        self.assertEqual(len(t.holder_signature), 64)
+        self.assertTrue(t.holder_issued_at <= t.verified_at
+                        <= t.holder_expires_at)
+        self.assertFalse(hasattr(inputs, "epoch_seed"))
+        with self.assertRaises(ObserverError):
+            inputs.reveal_epoch_seed(now=now)
+        revealed = inputs.reveal_epoch_seed(now=t.expires_at)
         self.assertTrue(cen.transcript_valid(
-            t, AID, inputs.epoch_seed, now,
+            t, AID, revealed, now,
             file_roots=list(inputs.file_roots),
             file_leaf_counts=list(inputs.file_leaf_counts)))
         # One honest holder = custody at target 1, not at the
@@ -286,9 +296,9 @@ class TestReplayAndBinding(ObserverTestBase):
                 file_root=ROOT, file_leaf_count=N_LEAVES,
                 file_size=N_LEAVES * LEAF, now=int(time.time()))
         # Rotating the seed makes a fresh, unpredictable sample.
-        old_seed = challenger.epoch_seed
+        old_fp = challenger.epoch_seed_fingerprint
         challenger.rotate_epoch_seed()
-        self.assertNotEqual(challenger.epoch_seed, old_seed)
+        self.assertNotEqual(challenger.epoch_seed_fingerprint, old_fp)
         outcome = challenger.challenge_peer(
             holder.url(), peer_id=holder.peer_id, artifact_id=AID,
             file_index=0, range_lo=0, range_hi=N_LEAVES,
@@ -348,8 +358,10 @@ class TestReplayAndBinding(ObserverTestBase):
                        replace(t, range_hi=N_LEAVES - 1),
                        replace(t, verified_at=now - 7200,
                                expires_at=now - 3600)):
+            revealed = inputs.reveal_epoch_seed(
+                now=t.expires_at)
             self.assertFalse(cen.transcript_valid(
-                forged, AID, inputs.epoch_seed, now,
+                forged, AID, revealed, now,
                 file_roots=list(inputs.file_roots),
                 file_leaf_counts=list(inputs.file_leaf_counts)))
 
@@ -373,8 +385,12 @@ class TestReplayAndBinding(ObserverTestBase):
 class TestSeedDiscipline(unittest.TestCase):
     def test_default_epoch_seeds_are_fresh_and_unpredictable(self):
         a, b = Challenger(), Challenger()
-        self.assertEqual(len(a.epoch_seed), 32)
-        self.assertNotEqual(a.epoch_seed, b.epoch_seed)
+        # No public seed attribute (H1); fingerprints differ.
+        self.assertFalse(hasattr(a, "epoch_seed"))
+        self.assertNotEqual(a.epoch_seed_fingerprint,
+                            b.epoch_seed_fingerprint)
+        with self.assertRaises(ObserverError):
+            a.reveal_epoch_seed()   # current seed never revealable
 
     def test_challenge_count_floor_and_caps_enforced(self):
         with self.assertRaises(ObserverError):
@@ -393,6 +409,306 @@ class TestSeedDiscipline(unittest.TestCase):
                          "127.0.0.1:4001", ""):
             with self.assertRaises(ObserverError, msg=endpoint):
                 observer.observe_peer(endpoint, AID)
+
+
+def challenge_req(node, seed_byte, nonce_byte, count=4, lo=0, hi=N_LEAVES,
+                  issued=None, window=10):
+    now = int(time.time()) if issued is None else issued
+    seed = bytes([seed_byte]) * 32
+    return {
+        "v": 1, "artifactIdHex": AID_HEX,
+        "peerIdHex": node.peer_id.hex(),
+        "fileIndex": 0, "rangeLo": lo, "rangeHi": hi,
+        "seedHex": seed.hex(),
+        "indices": cen.sampled_leaf_indices(seed, count, lo, hi),
+        "nonceHex": (bytes([nonce_byte]) * 32).hex(),
+        "issuedAt": now, "expiresAt": now + window,
+    }
+
+
+class TestFetchOnDemandBoundsH2(ObserverTestBase):
+    """v0.6 audit H2: window <=10s default, TTL <=15min, and
+    census_round challenges issued simultaneously under one
+    shared seed window."""
+
+    def test_defaults_tightened(self):
+        self.assertLessEqual(obs_mod.DEFAULT_CHALLENGE_WINDOW_SECONDS, 10)
+        self.assertLessEqual(obs_mod.DEFAULT_TRANSCRIPT_TTL, 900)
+        self.assertLessEqual(cen.MAX_TRANSCRIPT_TTL, 900)
+        self.assertLessEqual(peer_mod.MAX_CHALLENGE_WINDOW_SECONDS, 60)
+        challenger = Challenger()
+        self.assertLessEqual(challenger.window_seconds, 10)
+        self.assertLessEqual(challenger.transcript_ttl, 900)
+        with self.assertRaises(ObserverError):
+            Challenger(transcript_ttl=901)
+        with self.assertRaises(ObserverError):
+            Challenger(window_seconds=61)
+
+    def test_seven_identities_challenged_simultaneously(self):
+        # 7 honest endpoints, each delaying its challenge answer
+        # 0.3s: serial issuance would take >=2.1s of delay alone
+        # and (pre-fix) each identity got its own successive
+        # window. Now: one shared window, parallel answers.
+        nodes = []
+        for _ in range(7):
+            n = self.honest_node()
+            orig = n.answer_challenge
+
+            def slow(req, client_ip=None, _orig=orig):
+                time.sleep(0.3)
+                return _orig(req, client_ip=client_ip)
+            n.answer_challenge = slow
+            nodes.append(n)
+        observer = Observer(local_test_mode=True)
+        started = time.monotonic()
+        inputs = observer.census_round(
+            [n.url() for n in nodes], MBYTES, now=int(time.time()))
+        elapsed = time.monotonic() - started
+        self.assertEqual(inputs.failures, ())
+        self.assertEqual(len(inputs.transcripts), 7)
+        windows = {(t.holder_issued_at, t.holder_expires_at)
+                   for t in inputs.transcripts}
+        self.assertEqual(len(windows), 1)      # ONE shared window
+        (issued, expires), = windows
+        self.assertLessEqual(expires - issued, 10)
+        self.assertLess(elapsed, 1.8)          # parallel, not serial
+        self.assertTrue(inputs.in_custody(
+            target=7, now=inputs.measured_at))
+
+    def test_accept_transcript_rejects_overlong_ttl(self):
+        holder = self.honest_node()
+        challenger = Challenger()
+        observer = Observer(challenger=challenger,
+                            local_test_mode=True)
+        inputs = observer.census_round(
+            [holder.url()], MBYTES, now=int(time.time()))
+        t = inputs.transcripts[0]
+        long_ttl = replace(t, expires_at=t.verified_at + 24 * 3600)
+        self.assertFalse(challenger.accept_transcript(
+            long_ttl, now=inputs.measured_at,
+            file_roots=list(inputs.file_roots),
+            file_leaf_counts=list(inputs.file_leaf_counts)))
+
+
+class TestChallengeDosH3(ObserverTestBase):
+    """v0.6 audit H3: /challenge duplicate/count bounds, per-IP
+    rate limit, global+per-IP concurrency, response size bound,
+    and a replay registry one attacker cannot fill to lock out
+    honest challengers."""
+
+    def test_duplicate_indices_and_count_over_range_refused(self):
+        holder = self.honest_node()
+        req = challenge_req(holder, 1, 2)
+        req["indices"] = [req["indices"][0]] * len(req["indices"])
+        status, _ = holder.answer_challenge(req, client_ip="45.1.1.1")
+        self.assertEqual(status, 400)
+        # Count capped by range size: 5 indices over a 4-leaf range.
+        req = challenge_req(holder, 3, 4, count=4, lo=0, hi=4)
+        req["indices"] = req["indices"] + [0]
+        status, _ = holder.answer_challenge(req, client_ip="45.1.1.1")
+        self.assertEqual(status, 400)
+        # Control: a well-formed challenge still answers.
+        status, _ = holder.answer_challenge(
+            challenge_req(holder, 5, 6), client_ip="45.1.1.1")
+        self.assertEqual(status, 200)
+
+    def test_per_ip_rate_limit_other_ip_unaffected(self):
+        holder = Node(challenge_rate_per_ip_per_minute=3)
+        self.nodes.append(holder)
+        holder.add_artifact(MBYTES, {0: LEAVES})
+        for i in range(3):
+            status, _ = holder.answer_challenge(
+                challenge_req(holder, 10 + i, 20 + i),
+                client_ip="45.2.2.2")
+            self.assertEqual(status, 200)
+        status, _ = holder.answer_challenge(
+            challenge_req(holder, 13, 23), client_ip="45.2.2.2")
+        self.assertEqual(status, 429)
+        # A different source IP is not rate-limited by the flooder.
+        status, _ = holder.answer_challenge(
+            challenge_req(holder, 14, 24), client_ip="45.3.3.3")
+        self.assertEqual(status, 200)
+
+    def test_global_and_per_ip_concurrency_caps(self):
+        holder = Node(challenge_max_concurrent=1,
+                      challenge_max_concurrent_per_ip=1)
+        self.nodes.append(holder)
+        holder.add_artifact(MBYTES, {0: LEAVES})
+        # Occupy the single global slot; another IP is refused 503
+        # rather than queued into unbounded proof work.
+        self.assertIsNone(holder._challenge_admit("45.4.4.4"))
+        try:
+            status, _ = holder.answer_challenge(
+                challenge_req(holder, 30, 31), client_ip="45.5.5.5")
+            self.assertEqual(status, 503)
+        finally:
+            holder._challenge_release("45.4.4.4")
+        status, _ = holder.answer_challenge(
+            challenge_req(holder, 30, 31), client_ip="45.5.5.5")
+        self.assertEqual(status, 200)
+
+    def test_registry_fill_does_not_lock_out_honest(self):
+        # Global registry cap 4, attacker fills it from one IP;
+        # an honest challenger from another IP still gets answered
+        # (oldest attacker entries evicted), never 503-locked.
+        holder = Node(max_seen_challenges=4,
+                      max_seen_challenges_per_ip=100,
+                      challenge_rate_per_ip_per_minute=1000)
+        self.nodes.append(holder)
+        holder.add_artifact(MBYTES, {0: LEAVES})
+        for i in range(4):
+            status, _ = holder.answer_challenge(
+                challenge_req(holder, 40 + i, 50 + i),
+                client_ip="45.6.6.6")
+            self.assertEqual(status, 200)
+        status, _ = holder.answer_challenge(
+            challenge_req(holder, 60, 61), client_ip="45.7.7.7")
+        self.assertEqual(status, 200)
+        self.assertLessEqual(len(holder._seen_challenges), 4)
+
+    def test_registry_per_ip_cap_and_expired_eviction(self):
+        holder = Node(max_seen_challenges_per_ip=2,
+                      challenge_rate_per_ip_per_minute=1000)
+        self.nodes.append(holder)
+        holder.add_artifact(MBYTES, {0: LEAVES})
+        now = int(time.time())
+        for i in range(2):
+            status, _ = holder.answer_challenge(
+                challenge_req(holder, 70 + i, 80 + i, issued=now),
+                now=now, client_ip="45.8.8.8")
+            self.assertEqual(status, 200)
+        # Third from the same IP: per-IP registry cap (429, that
+        # IP only); honest IP unaffected.
+        status, _ = holder.answer_challenge(
+            challenge_req(holder, 72, 82, issued=now),
+            now=now, client_ip="45.8.8.8")
+        self.assertEqual(status, 429)
+        status, _ = holder.answer_challenge(
+            challenge_req(holder, 73, 83, issued=now),
+            now=now, client_ip="45.9.9.9")
+        self.assertEqual(status, 200)
+        # After the windows expire, entries are evicted and the
+        # capped IP can challenge again.
+        later = now + 60
+        status, _ = holder.answer_challenge(
+            challenge_req(holder, 74, 84, issued=later),
+            now=later, client_ip="45.8.8.8")
+        self.assertEqual(status, 200)
+
+    def test_response_size_bound(self):
+        # 64 full leaves + maximal proofs exceeds the response cap.
+        responses = [(i, b"x" * LEAF, [b"\x00" * 32] * 64)
+                     for i in range(peer_mod.MAX_CHALLENGE_WIRE_COUNT)]
+        with self.assertRaises(ValueError):
+            peer_mod.encode_challenge_response(
+                b"peer", b"\x00" * 64, responses)
+        # Duplicate indices refused at encode and decode.
+        dup = [(0, b"x", []), (0, b"x", [])]
+        with self.assertRaises(ValueError):
+            peer_mod.encode_challenge_response(
+                b"peer", b"\x00" * 64, dup)
+
+
+class TestObserverDeadlineM3(ObserverTestBase):
+    """v0.6 audit M3: total wall-clock deadline per endpoint —
+    slow-drip killed — and bounded census_round parallelism."""
+
+    def test_slow_drip_statement_killed_at_total_deadline(self):
+        outer = self
+
+        class DripHandler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                # Headers promise a body, then 1 byte every 0.15s:
+                # inside any 0.6s per-read timeout, forever.
+                self.send_response(200)
+                self.send_header("Content-Length", "100000")
+                self.end_headers()
+                try:
+                    for _ in range(200):
+                        self.wfile.write(b"x")
+                        self.wfile.flush()
+                        time.sleep(0.15)
+                except OSError:
+                    pass
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), DripHandler)
+        httpd.daemon_threads = True
+        thread = threading.Thread(target=httpd.serve_forever,
+                                  daemon=True)
+        thread.start()
+        try:
+            observer = Observer(timeout=0.6, fetch_have=False)
+            started = time.monotonic()
+            with self.assertRaises(ObserverError):
+                observer.observe_peer(
+                    f"http://127.0.0.1:{httpd.server_address[1]}", AID)
+            elapsed = time.monotonic() - started
+            # Killed at the ~0.6s total deadline, not after the
+            # 30s drip and not per-read-timeout-extended.
+            self.assertLess(elapsed, 2.0)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_max_parallel_bounded_and_validated(self):
+        with self.assertRaises(ObserverError):
+            Observer(max_parallel=0)
+        with self.assertRaises(ObserverError):
+            Observer(max_parallel=obs_mod.MAX_MAX_PARALLEL + 1)
+        self.assertEqual(Observer().max_parallel,
+                         obs_mod.DEFAULT_MAX_PARALLEL)
+
+
+class TestSeedGateL2(ObserverTestBase):
+    """v0.6 audit L2 + H1 seed gating: zero/weak explicit seeds
+    refused, rotating to the same or a previously used seed
+    refused, seed revealable only after transcript expiry."""
+
+    STRONG = hashlib.sha256(b"observer-test-seed-1").digest()
+    STRONG2 = hashlib.sha256(b"observer-test-seed-2").digest()
+
+    def test_zero_and_weak_explicit_seeds_refused(self):
+        for weak in (b"\x00" * 32, b"\x11" * 32, b"\x07" * 64,
+                     bytes(range(16)) * 2, bytes(range(32)), b"short",
+                     b"passwordpasswordpasswordpassword"):
+            with self.assertRaises(ObserverError, msg=weak[:8]):
+                Challenger(epoch_seed=weak)
+        Challenger(epoch_seed=self.STRONG)     # control passes
+
+    def test_rotate_same_or_previously_used_seed_refused(self):
+        challenger = Challenger(epoch_seed=self.STRONG)
+        with self.assertRaises(ObserverError):
+            challenger.rotate_epoch_seed(self.STRONG)
+        challenger.rotate_epoch_seed(self.STRONG2)
+        with self.assertRaises(ObserverError):
+            challenger.rotate_epoch_seed(self.STRONG)   # reuse
+        with self.assertRaises(ObserverError):
+            challenger.rotate_epoch_seed(b"\x00" * 32)  # weak
+
+    def test_seed_reveal_gated_until_transcript_expiry(self):
+        holder = self.honest_node()
+        challenger = Challenger(epoch_seed=self.STRONG)
+        observer = Observer(challenger=challenger,
+                            local_test_mode=True)
+        inputs = observer.census_round(
+            [holder.url()], MBYTES, now=int(time.time()))
+        t = inputs.transcripts[0]
+        # Current seed: never revealable. Inputs seed: gated.
+        with self.assertRaises(ObserverError):
+            challenger.reveal_epoch_seed(now=t.expires_at + 1)
+        with self.assertRaises(ObserverError):
+            inputs.reveal_epoch_seed(now=t.verified_at)
+        self.assertEqual(
+            inputs.reveal_epoch_seed(now=t.expires_at), self.STRONG)
+        # After rotation, retired seed revealable only post-expiry.
+        challenger.rotate_epoch_seed()
+        with self.assertRaises(ObserverError):
+            challenger.reveal_epoch_seed(now=t.verified_at)
+        self.assertEqual(
+            challenger.reveal_epoch_seed(now=t.expires_at),
+            self.STRONG)
 
 
 if __name__ == "__main__":

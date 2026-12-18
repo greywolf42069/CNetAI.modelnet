@@ -20,17 +20,29 @@ Endpoints:
 Client verifies every chunk against the manifest merkle root before storing.
 
 Challenge discipline (observer.py is the challenger): the sampled indices
-must equal epoch.challenge_indices(seed, count, [(lo, hi)]) — the same
-sample census transcripts re-derive — the challenge must be addressed to
-this node's own PeerId (an honest node never signs a challenge addressed
-to another identity), the issue window is short, and a (seed, nonce) pair
-is answered at most once: replaying a captured challenge request is
-refused 409. The response signature binds (peer, artifact, file, range,
-seed, nonce, window, responses digest) under the node identity key, so a
-response cannot be re-credited to another peer/artifact/range/time. It
-does NOT stop a relay that copies this node's signed statement and
-forwards challenges verbatim — that is bounded by the observer measuring
-the relay endpoint's IP for diversity, not by this endpoint (CENSUS.md).
+must equal census.sampled_leaf_indices(seed, count, lo, hi) — distinct
+indices, count capped by range size, the same sample census transcripts
+re-derive — the challenge must be addressed to this node's own PeerId
+(an honest node never signs a challenge addressed to another identity),
+the issue window is short (<=60s cap, challenger default 10s), and a
+(seed, nonce) pair is answered at most once: replaying a captured
+challenge request is refused 409. The response signature is the census
+holder payload binding (peer, artifact, file, range, seed, nonce,
+window, responses digest) under the node identity key, carried into
+the transcript and re-verified by the census under the PeerId
+(v0.6 audit H1), so a response cannot be re-credited to another
+peer/artifact/range/time. It does NOT stop a relay that copies this
+node's signed statement and forwards challenges verbatim — that is
+bounded by the observer measuring the relay endpoint's IP for
+diversity, not by this endpoint (CENSUS.md).
+
+Challenge DoS bounds (v0.6 audit H3): duplicate indices and
+count > range size are refused; per-IP request rate limit (429) and
+per-IP + global concurrency caps (503) bound proof-generation work;
+the encoded response is size-bounded before it is sent; the replay
+registry is per-IP capped with expired entries evicted and, at the
+global cap, oldest entries of the largest holder evicted first — one
+attacker IP cannot 503-lock honest challengers out of the registry.
 
 Hardening (v0.3 audit LOWs): every read is bounded — /announce bodies by
 MAX_ANNOUNCE_BYTES (Content-Length parsed strictly, oversize refused
@@ -50,7 +62,7 @@ import urllib.request
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import cbor_det, epoch, merkle, transport
+from . import cbor_det, census, merkle, transport
 from .manifest import (decode_and_validate, artifact_id, ManifestError,
                        expected_leaf_length, MAX_MANIFEST_BYTES)
 from .merkle import LEAF_SIZE
@@ -76,15 +88,31 @@ MAX_CHALLENGE_RESPONSE_BYTES = (
     MAX_CHALLENGE_WIRE_COUNT * (LEAF_SIZE + MAX_PROOF_SIBLINGS * 33) + 4096)
 # A challenge is a freshness proof: the issue window is short, and the
 # peer refuses windows that are expired, far-future, or over-long.
-MAX_CHALLENGE_WINDOW_SECONDS = 300
+# Cap aligned with census.MAX_HOLDER_WINDOW_SECONDS (H1/H2): the
+# challenger default window is 10s; 60s is the hard ceiling.
+MAX_CHALLENGE_WINDOW_SECONDS = census.MAX_HOLDER_WINDOW_SECONDS
 CHALLENGE_CLOCK_SKEW_SECONDS = 60
-# Replay registry bound: (seed, nonce) pairs answered, kept until the
-# challenge window expires. Full-after-prune refuses new challenges
-# (fail closed) rather than growing without bound.
+# Replay registry bounds (H3): (seed, nonce) pairs answered, kept
+# until the challenge window expires. Global cap + per-IP cap;
+# expired entries are evicted on every check, and at the global cap
+# the oldest entries of whichever IP holds the most are evicted to
+# admit a new challenger — one attacker filling the registry must
+# not 503-lock honest challengers.
 MAX_SEEN_CHALLENGES = 8192
-
-_CHALLENGE_RESPONSES_DOMAIN = b"modelnet/1/challenge-responses\x00"
-_CHALLENGE_SIGNING_DOMAIN = b"modelnet/1/challenge-response-sig\x00"
+MAX_SEEN_CHALLENGES_PER_IP = 1024
+# /challenge work bounds (H3): each answered challenge generates
+# Merkle proofs and ships up to MAX_CHALLENGE_RESPONSE_BYTES.
+# Per-IP sliding-window request rate + per-IP/global concurrency
+# caps keep one source from monopolizing proof generation or
+# egress. Defaults admit an honest census round (observer caps
+# ranges per peer at 64, issued in parallel from one IP) while
+# bounding a flood: 120 requests/min/IP, 16 concurrent globally,
+# 8 per IP (an honest observer challenges up to 8 ranges of one
+# peer in parallel under its shared round window; observer.py
+# caps per-endpoint in-flight challenges to match).
+DEFAULT_CHALLENGE_RATE_PER_IP_PER_MINUTE = 120
+DEFAULT_CHALLENGE_MAX_CONCURRENT = 16
+DEFAULT_CHALLENGE_MAX_CONCURRENT_PER_IP = 8
 
 
 def _validate_timeout(timeout) -> float:
@@ -154,47 +182,34 @@ def decode_chunk_response(data: bytes):
     return obj[0], obj[1]
 
 
-def _lp(data):
-    data = bytes(data)
-    return len(data).to_bytes(8, "big") + data
-
-
 def challenge_responses_digest(peer_id, artifact_id, file_index,
-                               range_lo, range_hi, seed, nonce,
+                               range_lo, range_hi, seed,
                                responses) -> bytes:
-    """Commitment over the exact challenge responses, bound to the
-    assignment (peer, artifact, file, range, seed, nonce). The
-    challenger recomputes this; the peer signs over it."""
-    h = hashlib.sha256()
-    h.update(_CHALLENGE_RESPONSES_DOMAIN)
-    for field in (peer_id, artifact_id, seed, nonce):
-        h.update(_lp(field))
-    for v in (file_index, range_lo, range_hi, len(responses)):
-        h.update(int(v).to_bytes(8, "big"))
-    for idx, leaf, proof in responses:
-        h.update(int(idx).to_bytes(8, "big"))
-        h.update(_lp(leaf))
-        h.update(len(proof).to_bytes(8, "big"))
-        for node in proof:
-            h.update(_lp(node))
-    return h.digest()
+    """Commitment over the exact challenge responses — DEFINED by
+    census.responses_digest_for (H1) so the digest the holder
+    signs on the wire is byte-identical to the digest the census
+    recomputes from the transcript. The nonce is bound by the
+    signing payload, not the digest."""
+    return census.responses_digest_for(
+        peer_id, artifact_id, file_index, range_lo, range_hi, seed,
+        len(responses), responses)
 
 
 def challenge_signing_payload(peer_id, artifact_id, file_index,
                               range_lo, range_hi, seed, nonce,
                               issued_at, expires_at,
-                              responses_digest) -> bytes:
-    """Canonical bytes the holder signs: binds the responses digest to
-    this peer identity, artifact, file, range, seed, challenger nonce,
-    and issue window. A captured response cannot be re-credited to a
+                              responses_digest, challenge_count) -> bytes:
+    """Canonical bytes the holder signs — DEFINED by
+    census.possession_holder_payload (H1): binds the responses
+    digest to this peer identity, artifact, file, range, seed,
+    challenger nonce, and issue window. The signature is carried
+    into the census transcript and re-verified there under the
+    PeerId; a captured response cannot be re-credited to a
     different peer/artifact/range or a later challenge."""
-    h = hashlib.sha256()
-    h.update(_CHALLENGE_SIGNING_DOMAIN)
-    for field in (peer_id, artifact_id, seed, nonce, responses_digest):
-        h.update(_lp(field))
-    for v in (file_index, range_lo, range_hi, issued_at, expires_at):
-        h.update(int(v).to_bytes(8, "big"))
-    return h.digest()
+    return census.possession_holder_payload(
+        peer_id, artifact_id, file_index, range_lo, range_hi, seed,
+        challenge_count, nonce, issued_at, expires_at,
+        responses_digest)
 
 
 def encode_challenge_response(peer_id: bytes, signature: bytes,
@@ -203,15 +218,20 @@ def encode_challenge_response(peer_id: bytes, signature: bytes,
                  for idx, leaf, proof in responses]
     if not 1 <= len(responses) <= MAX_CHALLENGE_WIRE_COUNT:
         raise ValueError("challenge response count out of bounds")
+    if len({idx for idx, _leaf, _proof in responses}) != len(responses):
+        raise ValueError("duplicate challenge response indices")
     for idx, leaf, proof in responses:
         if idx < 0 or len(leaf) > LEAF_SIZE \
                 or len(proof) > MAX_PROOF_SIBLINGS \
                 or not all(isinstance(h, bytes) and len(h) == 32
                            for h in proof):
             raise ValueError("malformed challenge response entry")
-    return cbor_det.encode(
+    body = cbor_det.encode(
         [1, bytes(peer_id), bytes(signature),
          [[idx, leaf, proof] for idx, leaf, proof in responses]])
+    if len(body) > MAX_CHALLENGE_RESPONSE_BYTES:
+        raise ValueError("challenge response too large")
+    return body
 
 
 def decode_challenge_response(data: bytes):
@@ -239,6 +259,8 @@ def decode_challenge_response(data: bytes):
                            for h in entry[2])):
             raise ValueError("malformed challenge response entry")
         out.append((entry[0], entry[1], tuple(entry[2])))
+    if len({idx for idx, _l, _p in out}) != len(out):
+        raise ValueError("duplicate challenge response indices")
     return obj[1], obj[2], out
 
 
@@ -254,11 +276,27 @@ class _QuietThreadingHTTPServer(ThreadingHTTPServer):
             super().handle_error(request, client_address)
 
 
+def _validate_positive_int(name, value, hi=1 << 20):
+    if not isinstance(value, int) or isinstance(value, bool) \
+            or not 1 <= value <= hi:
+        raise ValueError(f"{name} must be an int in [1, {hi}]: {value!r}")
+    return value
+
+
 class Node:
     def __init__(self, host="127.0.0.1", port=0,
                  request_timeout=DEFAULT_TIMEOUT,
                  announce_timeout=ANNOUNCE_TIMEOUT,
-                 identity=None, payout=b"", advertised_addrs=()):
+                 identity=None, payout=b"", advertised_addrs=(),
+                 challenge_rate_per_ip_per_minute=
+                 DEFAULT_CHALLENGE_RATE_PER_IP_PER_MINUTE,
+                 challenge_max_concurrent=
+                 DEFAULT_CHALLENGE_MAX_CONCURRENT,
+                 challenge_max_concurrent_per_ip=
+                 DEFAULT_CHALLENGE_MAX_CONCURRENT_PER_IP,
+                 max_seen_challenges=MAX_SEEN_CHALLENGES,
+                 max_seen_challenges_per_ip=
+                 MAX_SEEN_CHALLENGES_PER_IP):
         # artifacts: artifactIdHex -> {"manifest": dict, "bytes": bytes,
         #                              "store": SliceStore}
         self.artifacts = {}
@@ -277,7 +315,26 @@ class Node:
         self.payout = bytes(payout)
         self.advertised_addrs = list(advertised_addrs)
         self._statement_seq = {}    # artifactIdHex -> next seq
-        self._seen_challenges = {}  # sha256(seed||nonce) -> expires_at
+        # sha256(seed||nonce) -> (expires_at, client_ip, insert_seq)
+        self._seen_challenges = {}
+        self._seen_seq = 0
+        # /challenge DoS bounds (H3).
+        self.challenge_rate_per_ip_per_minute = _validate_positive_int(
+            "challenge_rate_per_ip_per_minute",
+            challenge_rate_per_ip_per_minute)
+        self.challenge_max_concurrent = _validate_positive_int(
+            "challenge_max_concurrent", challenge_max_concurrent, 4096)
+        self.challenge_max_concurrent_per_ip = _validate_positive_int(
+            "challenge_max_concurrent_per_ip",
+            challenge_max_concurrent_per_ip, 4096)
+        self.max_seen_challenges = _validate_positive_int(
+            "max_seen_challenges", max_seen_challenges, 1 << 24)
+        self.max_seen_challenges_per_ip = _validate_positive_int(
+            "max_seen_challenges_per_ip", max_seen_challenges_per_ip,
+            1 << 24)
+        self._challenge_rate = {}   # ip -> [monotonic timestamps]
+        self._challenge_inflight = 0
+        self._challenge_inflight_by_ip = {}
         self.request_timeout = _validate_timeout(request_timeout)
         self.announce_timeout = _validate_timeout(announce_timeout)
         self.httpd = _QuietThreadingHTTPServer(
@@ -356,17 +413,128 @@ class Node:
             addrs=self.advertised_addrs, payout=self.payout,
             seq=seq, now=now)
 
-    def answer_challenge(self, req, now=None):
+    # -- /challenge DoS bounds (H3) ---------------------------------------
+
+    def _challenge_admit(self, client_ip):
+        """Rate + concurrency admission for one /challenge request.
+        Returns an HTTP status to refuse with, or None if admitted
+        (caller must _challenge_release). Every request counts
+        against the per-IP rate — valid or not, it costs work."""
+        ip = str(client_ip) if client_ip else "unknown"
+        now_mono = time.monotonic()
+        with self._lock:
+            stamps = [t for t in self._challenge_rate.get(ip, [])
+                      if now_mono - t < 60.0]
+            if len(stamps) >= self.challenge_rate_per_ip_per_minute:
+                self._challenge_rate[ip] = stamps
+                return 429
+            stamps.append(now_mono)
+            self._challenge_rate[ip] = stamps
+            # Opportunistically drop empty buckets so the rate map
+            # itself cannot grow without bound under IP churn.
+            if len(self._challenge_rate) > 65536:
+                self._challenge_rate = {
+                    k: [t for t in v if now_mono - t < 60.0]
+                    for k, v in self._challenge_rate.items()}
+                self._challenge_rate = {
+                    k: v for k, v in self._challenge_rate.items() if v}
+            if self._challenge_inflight >= \
+                    self.challenge_max_concurrent:
+                return 503
+            if self._challenge_inflight_by_ip.get(ip, 0) >= \
+                    self.challenge_max_concurrent_per_ip:
+                return 503
+            self._challenge_inflight += 1
+            self._challenge_inflight_by_ip[ip] = \
+                self._challenge_inflight_by_ip.get(ip, 0) + 1
+        return None
+
+    def _challenge_release(self, client_ip):
+        ip = str(client_ip) if client_ip else "unknown"
+        with self._lock:
+            self._challenge_inflight = max(
+                0, self._challenge_inflight - 1)
+            left = self._challenge_inflight_by_ip.get(ip, 0) - 1
+            if left > 0:
+                self._challenge_inflight_by_ip[ip] = left
+            else:
+                self._challenge_inflight_by_ip.pop(ip, None)
+
+    def _seen_challenge_check(self, replay_key, client_ip, now):
+        """Replay-registry admission (H3). Evicts expired entries;
+        refuses a replay (409) and a per-IP registry flood (429,
+        that IP only); at the global cap evicts the oldest entries
+        of the IP holding the most, so one attacker cannot
+        503-lock honest challengers. Returns status or None.
+        Caller holds no lock; entry is recorded on success only."""
+        ip = str(client_ip) if client_ip else "unknown"
+        with self._lock:
+            self._seen_challenges = {
+                k: v for k, v in self._seen_challenges.items()
+                if v[0] >= now}
+            if replay_key in self._seen_challenges:
+                return 409
+            per_ip = sum(1 for v in self._seen_challenges.values()
+                         if v[1] == ip)
+            if per_ip >= self.max_seen_challenges_per_ip:
+                return 429
+            # Make room fairly: while at/over the global cap, evict
+            # the oldest entry belonging to the largest holder.
+            while len(self._seen_challenges) >= \
+                    self.max_seen_challenges:
+                counts = {}
+                for _exp, holder, _seq in \
+                        self._seen_challenges.values():
+                    counts[holder] = counts.get(holder, 0) + 1
+                if not counts:
+                    break
+                biggest = max(counts, key=lambda h: counts[h])
+                oldest = min(
+                    (k for k, v in self._seen_challenges.items()
+                     if v[1] == biggest),
+                    key=lambda k: self._seen_challenges[k][2])
+                del self._seen_challenges[oldest]
+        return None
+
+    def _seen_challenge_record(self, replay_key, client_ip, expires):
+        """Burn (seed, nonce) after a successful answer. False if a
+        concurrent identical challenge already burned it."""
+        ip = str(client_ip) if client_ip else "unknown"
+        with self._lock:
+            if replay_key in self._seen_challenges:
+                return False
+            self._seen_seq += 1
+            self._seen_challenges[replay_key] = (
+                expires, ip, self._seen_seq)
+            return True
+
+    def answer_challenge(self, req, now=None, client_ip=None):
         """Answer one possession challenge request dict.
 
         Returns (http_status, body_bytes). Fail-closed at every step:
-        malformed request 400, challenge addressed to another PeerId
-        403, unknown artifact / unheld leaf 404, replayed (seed,
-        nonce) or unprovable leaf 409, expired/over-long window 400.
-        A (seed, nonce) pair is burned only by a successful answer,
-        so a refused attempt cannot be used to burn a victim's
-        challenge; a captured successful request replayed verbatim
-        is refused."""
+        malformed request 400, duplicate indices / count over range
+        size 400, challenge addressed to another PeerId 403, unknown
+        artifact / unheld leaf 404, replayed (seed, nonce) or
+        unprovable leaf 409, expired/over-long window 400, per-IP
+        rate or registry cap 429, concurrency saturation 503,
+        oversize response 413. A (seed, nonce) pair is burned only
+        by a successful answer, so a refused attempt cannot be used
+        to burn a victim's challenge; a captured successful request
+        replayed verbatim is refused. client_ip is the socket peer
+        address measured by the handler (rate/concurrency/registry
+        accounting); direct callers may omit it (one shared bucket).
+        """
+        refusal = self._challenge_admit(client_ip)
+        if refusal is not None:
+            return refusal, (b"challenge rate limit exceeded"
+                             if refusal == 429 else
+                             b"challenge concurrency limit exceeded")
+        try:
+            return self._answer_challenge(req, now, client_ip)
+        finally:
+            self._challenge_release(client_ip)
+
+    def _answer_challenge(self, req, now, client_ip):
         now = int(time.time()) if now is None else int(now)
         try:
             if not isinstance(req, dict) \
@@ -412,19 +580,24 @@ class Node:
             if len(seed) != 32 or not 16 <= len(nonce) <= 32:
                 return 400, b"bad seed/nonce length"
             indices = req.get("indices")
+            # Count capped by range size AND wire cap; duplicates
+            # refused (H3: one leaf must not answer several sample
+            # slots, and a repeated index is pure egress amplifier).
             if (not isinstance(indices, list)
-                    or not 1 <= len(indices) <= MAX_CHALLENGE_WIRE_COUNT
+                    or not 1 <= len(indices) <= min(
+                        MAX_CHALLENGE_WIRE_COUNT, hi - lo)
                     or not all(isinstance(i, int)
                                and not isinstance(i, bool)
-                               and lo <= i < hi for i in indices)):
+                               and lo <= i < hi for i in indices)
+                    or len(set(indices)) != len(indices)):
                 return 400, b"bad challenge indices"
             # The sample is committed by the seed: a challenger
             # cannot cherry-pick indices, and the census re-derives
-            # exactly this sample from the transcript seed.
-            if epoch.challenge_indices(seed, len(indices),
-                                       [(lo, hi)]) != indices:
+            # exactly this distinct sample from the transcript seed.
+            if census.sampled_leaf_indices(
+                    seed, len(indices), lo, hi) != indices:
                 return 400, b"indices do not match seed sample"
-        except ValueError:
+        except (ValueError, census.CensusError):
             return 400, b"bad challenge request"
 
         art = self.artifact(aid_hex)
@@ -437,15 +610,11 @@ class Node:
         if hi > leaf_count:
             return 400, b"challenge range past end of file"
         replay_key = hashlib.sha256(seed + nonce).digest()
-        with self._lock:
-            # Prune expired replay entries; bound the registry.
-            self._seen_challenges = {
-                k: exp for k, exp in self._seen_challenges.items()
-                if exp >= now}
-            if replay_key in self._seen_challenges:
-                return 409, b"challenge replay refused"
-            if len(self._seen_challenges) >= MAX_SEEN_CHALLENGES:
-                return 503, b"challenge registry full"
+        refusal = self._seen_challenge_check(replay_key, client_ip, now)
+        if refusal is not None:
+            return refusal, (b"challenge replay refused"
+                             if refusal == 409 else
+                             b"challenge registry per-ip cap exceeded")
         responses = []
         for idx in indices:
             if not store.has_leaf(fi, idx):
@@ -455,19 +624,28 @@ class Node:
             except (ValueError, KeyError, IndexError, TypeError):
                 return 409, b"proof unavailable"
             responses.append((idx, store.leaves[fi][idx], proof))
+        # Response size bound BEFORE signing/encoding (H3): the
+        # encoded body must fit MAX_CHALLENGE_RESPONSE_BYTES.
+        estimated = sum(len(leaf) + len(proof) * 33 + 16
+                        for _idx, leaf, proof in responses) + 4096
+        if estimated > MAX_CHALLENGE_RESPONSE_BYTES:
+            return 413, b"challenge response too large"
         digest = challenge_responses_digest(
             self.identity.peer_id, bytes.fromhex(aid_hex), fi, lo, hi,
-            seed, nonce, responses)
+            seed, responses)
         payload = challenge_signing_payload(
             self.identity.peer_id, bytes.fromhex(aid_hex), fi, lo, hi,
-            seed, nonce, issued, expires, digest)
+            seed, nonce, issued, expires, digest, len(indices))
         signature = self.identity.sign(payload)
-        with self._lock:
-            if replay_key in self._seen_challenges:
-                return 409, b"challenge replay refused"
-            self._seen_challenges[replay_key] = expires
-        return 200, encode_challenge_response(
-            self.identity.peer_id, signature, responses)
+        if not self._seen_challenge_record(replay_key, client_ip,
+                                           expires):
+            return 409, b"challenge replay refused"
+        try:
+            body = encode_challenge_response(
+                self.identity.peer_id, signature, responses)
+        except ValueError:
+            return 413, b"challenge response too large"
+        return 200, body
 
     # -- server ---------------------------------------------------------------
 
@@ -609,7 +787,8 @@ class Node:
                         req = json.loads(body or b"{}")
                     except ValueError:
                         return self._send(400, b"bad json")
-                    status, out = node.answer_challenge(req)
+                    status, out = node.answer_challenge(
+                        req, client_ip=self.client_address[0])
                     return self._send(status, out)
                 self.close_connection = True
                 return self._send(404, b"not found")

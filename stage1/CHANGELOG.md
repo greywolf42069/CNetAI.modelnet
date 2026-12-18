@@ -21,7 +21,21 @@ resume is a held-bitmap check, not a full leaf re-read.
 Bandwidth cap shipped: -max-serve-bytes-per-sec token bucket on
 chunk serving (0 = unlimited, documented default), making the
 PROVIDER_RISK.md operator-hygiene prescription true.
-199 python tests + 87 go tests.
+Audit fixes (Python census/observer/peer): H1 transcripts
+holder-bound (signature+nonce+window carried, census verifies
+under PeerId, verified_at inside signed window, seed not public
+API and revealable only post-expiry, TTL cap 24h->15min; known
+seed + public leaves forge nothing for never-challenged
+identities); H2 fetch-on-demand bounds (window 60s->10s default
+measured, TTL default 15min, census_round challenges simultaneous
+under one shared seed window, residual stated in CENSUS.md §6);
+H3 /challenge DoS (duplicate indices + count>range refused,
+per-IP rate limit, per-IP/global concurrency, response size
+bound, fair per-IP replay registry); M3 observer total deadline
+per endpoint (slow-drip killed) + bounded parallelism; L1
+multi-range transcript union coverage; L2 zero/weak/reused
+explicit seed refused.
+217 python tests + 87 go tests.
 ## v0.3 (2026-12-16) — gate: audit + Virtual Wolf
 Census+repair prototype (Sybil sqrt discount), epoch accounting
 design+prototype (no money live), go-libp2p node skeleton

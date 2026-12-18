@@ -19,14 +19,43 @@ AID = hashlib.sha256(b"census-artifact").digest()
 AID2 = hashlib.sha256(b"other-artifact").digest()
 
 
+_IDENTITIES = {}    # peer_id -> PeerIdentity (holder-bound transcripts)
+_IDENTITY_BY_N = {}
+
+
+def identity_for(n):
+    """Deterministic real holder identity for swarm peer n. Custody
+    transcripts are holder-signed (v0.6 audit H1), so test peers
+    must be real PeerIds with keys, not b"peer-001" strings."""
+    if n not in _IDENTITY_BY_N:
+        ident = tr.PeerIdentity(
+            hashlib.sha256(b"census-peer-%d" % n).digest())
+        _IDENTITY_BY_N[n] = ident
+        _IDENTITIES[ident.peer_id] = ident
+    return _IDENTITY_BY_N[n]
+
+
+def identity_for_peer(peer):
+    """Holder identity for a peer id, deriving (and registering) a
+    fresh identity for unknown ids — transcripts minted for it are
+    then genuinely holder-bound, just for a different peer."""
+    if peer not in _IDENTITIES:
+        ident = tr.PeerIdentity(hashlib.sha256(
+            b"census-unknown-peer:" + bytes(peer)).digest())
+        _IDENTITIES[ident.peer_id] = ident
+        return ident
+    return _IDENTITIES[peer]
+
+
 def stmt(n, ranges, payout=None, addrs=None, artifact=AID, seq=0,
          expires=NOW + 86400):
     """A verified-statement-shaped dict. Default: distinct payout and
     distinct public /24 per peer, so effective count == raw count."""
+    ident = identity_for(n)
     return {
         "v": 1,
-        "peer": b"peer-%03d" % n,
-        "pub": b"",
+        "peer": ident.peer_id,
+        "pub": ident.pubkey,
         "payout": bytes([n]) * 20 if payout is None else payout,
         "artifact": artifact,
         "ranges": [list(r) for r in ranges],
@@ -63,13 +92,16 @@ def file_roots_for(leaf_counts):
             for c in leaf_counts]
 
 
-def transcripts_for(peers, leaf_counts, verified_at=NOW, ttl=3600,
+def transcripts_for(peers, leaf_counts, verified_at=NOW, ttl=900,
                     count=4, epoch_seed=EPOCH_SEED):
-    """Fresh AUTHENTICATED transcripts covering every file: the
-    sampled leaf+proof responses themselves, so the census can
-    re-verify proofs and recompute responses_digest (H2)."""
+    """Fresh HOLDER-BOUND transcripts covering every file: the
+    sampled leaf+proof responses themselves, holder-signed, so the
+    census can re-verify proofs, recompute responses_digest, and
+    verify the holder signature under the PeerId (H1/H2)."""
     out = []
     for peer in peers:
+        ident = identity_for_peer(peer)
+        peer = ident.peer_id
         for fi, c in enumerate(leaf_counts):
             if c:
                 leaves, hashes, root = file_fixture(c)
@@ -82,7 +114,7 @@ def transcripts_for(peers, leaf_counts, verified_at=NOW, ttl=3600,
                     peer, AID, fi, 0, c, epoch_seed=epoch_seed,
                     challenge_count=count, verified_at=verified_at,
                     ttl=ttl, responses=responses, file_root=root,
-                    file_leaf_count=c))
+                    file_leaf_count=c, holder_identity=ident))
     return out
 
 
@@ -143,6 +175,7 @@ class TestGroundTruth(unittest.TestCase):
         envs = []
         for i in range(1, 8):
             ident = tr.PeerIdentity(bytes([i]) * 32)
+            _IDENTITIES[ident.peer_id] = ident   # holder signing (H1)
             env = tr.build_provider_statement(
                 ident, AID, [[0, 0, 64]],
                 addrs=["/ip4/45.%d.1.5/tcp/4001" % i],
@@ -842,9 +875,10 @@ class TestCustodyEvidence(unittest.TestCase):
         with self.assertRaises(cen.CensusError):
             cen.build_possession_transcript(
                 hpeers[0], AID, 0, 0, 64, epoch_seed=EPOCH_SEED,
-                challenge_count=4, verified_at=NOW, ttl=3600,
+                challenge_count=4, verified_at=NOW, ttl=900,
                 responses_digest=b"\x09" * 32,
-                challenger_identity=holders[0])
+                challenger_identity=holders[0],
+                holder_identity=holders[0])
         # Hand-minted validly-signed self-attestations (holder key
         # allowlisted) still count for nothing.
         self_attested = []
@@ -852,13 +886,20 @@ class TestCustodyEvidence(unittest.TestCase):
             seed = cen.possession_challenge_seed(
                 EPOCH_SEED, AID, h.peer_id, 0, 0, 64, 4)
             payload = cen.possession_attestation_payload(
-                h.peer_id, AID, 0, 0, 64, seed, 4, NOW, NOW + 3600,
+                h.peer_id, AID, 0, 0, 64, seed, 4, NOW, NOW + 900,
                 b"\x09" * 32)
+            nonce = b"\x05" * 32
+            holder_payload = cen.possession_holder_payload(
+                h.peer_id, AID, 0, 0, 64, seed, 4, nonce, NOW,
+                NOW + 10, b"\x09" * 32)
             self_attested.append(cen.PossessionTranscript(
                 peer=h.peer_id, artifact_id=AID, file_index=0,
                 range_lo=0, range_hi=64, challenge_seed=seed,
                 challenge_count=4, verified_at=NOW,
-                expires_at=NOW + 3600, responses_digest=b"\x09" * 32,
+                expires_at=NOW + 900, responses_digest=b"\x09" * 32,
+                holder_nonce=nonce, holder_issued_at=NOW,
+                holder_expires_at=NOW + 10,
+                holder_signature=h.sign(holder_payload),
                 challenger_pubkey=h.pubkey,
                 challenger_signature=h.sign(payload)))
         self.assertFalse(cen.transcript_valid(
@@ -872,9 +913,10 @@ class TestCustodyEvidence(unittest.TestCase):
         challenger = tr.PeerIdentity(b"\x99" * 32)
         attested = [cen.build_possession_transcript(
             p, AID, 0, 0, 64, epoch_seed=EPOCH_SEED,
-            challenge_count=4, verified_at=NOW, ttl=3600,
+            challenge_count=4, verified_at=NOW, ttl=900,
             responses_digest=b"\x09" * 32,
-            challenger_identity=challenger) for p in hpeers]
+            challenger_identity=challenger,
+            holder_identity=h) for p, h in zip(hpeers, holders)]
         self.assertTrue(self.evidenced(
             hswarm, hhints, attested,
             trusted=[challenger.pubkey]).in_custody(now=NOW))
@@ -902,8 +944,9 @@ class TestCustodyEvidence(unittest.TestCase):
         with self.assertRaises(cen.CensusError):
             cen.build_possession_transcript(
                 peers[0], AID, 0, 0, 64, epoch_seed=EPOCH_SEED,
-                challenge_count=4, verified_at=NOW, ttl=3600,
-                responses_digest=b"\x00" * 32)
+                challenge_count=4, verified_at=NOW, ttl=900,
+                responses_digest=b"\x00" * 32,
+                holder_identity=identity_for_peer(peers[0]))
         # Tampered carried response: digest no longer commits.
         import dataclasses
         good = transcripts_for(peers, [64])
@@ -930,9 +973,11 @@ class TestCustodyEvidence(unittest.TestCase):
         challenger = tr.PeerIdentity(b"\x99" * 32)
         attested = [cen.build_possession_transcript(
             peer, AID, 0, 0, 64, epoch_seed=EPOCH_SEED,
-            challenge_count=4, verified_at=NOW, ttl=3600,
+            challenge_count=4, verified_at=NOW, ttl=900,
             responses_digest=b"\x09" * 32,
-            challenger_identity=challenger) for peer in peers]
+            challenger_identity=challenger,
+            holder_identity=identity_for_peer(peer))
+            for peer in peers]
         self.assertTrue(self.evidenced(
             swarm, hints, attested,
             trusted=[challenger.pubkey]).in_custody(now=NOW))
@@ -960,7 +1005,7 @@ class TestCustodyEvidence(unittest.TestCase):
         good = transcripts_for(peers, [64])
         # Stale: verified long ago, expired by now.
         stale = transcripts_for(peers, [64], verified_at=NOW - 7200,
-                                ttl=3600)
+                                ttl=900)
         self.assertFalse(self.evidenced(
             swarm, hints, stale).in_custody(now=NOW))
         # Future-dated.
@@ -1205,6 +1250,215 @@ class TestCensusLows(unittest.TestCase):
                      (EPOCH_SEED, AID, b"peer", 0, 0, 64, 5)):
             self.assertNotEqual(
                 base, cen.possession_challenge_seed(*args))
+
+
+def transcript_range(peer, lo, hi, count=4, verified_at=NOW, ttl=900):
+    """One holder-bound transcript over [lo, hi) of the 64-leaf file."""
+    ident = identity_for_peer(peer)
+    leaves, hashes, root = file_fixture(64)
+    seed = cen.possession_challenge_seed(
+        EPOCH_SEED, AID, ident.peer_id, 0, lo, hi, count)
+    responses = [(i, leaves[i], merkle.generate_proof(hashes, i))
+                 for i in cen.sampled_leaf_indices(seed, count, lo, hi)]
+    return cen.build_possession_transcript(
+        ident.peer_id, AID, 0, lo, hi, epoch_seed=EPOCH_SEED,
+        challenge_count=count, verified_at=verified_at, ttl=ttl,
+        responses=responses, file_root=root, file_leaf_count=64,
+        holder_identity=ident)
+
+
+class TestHolderBindingH1(unittest.TestCase):
+    """v0.6 audit H1: transcripts are holder-bound. Seed knowledge
+    + public leaves must not forge custody for never-challenged
+    identities; verified_at is bound to the signed window; TTL is
+    capped at 15 minutes."""
+
+    def evidenced(self, swarm, hints, transcripts):
+        return cen.census_from_statements(
+            swarm, AID, [64], now=NOW, operator_hints=hints,
+            possession_transcripts=transcripts,
+            challenge_epoch_seed=EPOCH_SEED,
+            file_roots=file_roots_for([64]))
+
+    def test_known_seed_public_leaves_never_challenged_no_custody(self):
+        # THE H1 probe: 7 identities that were never challenged,
+        # attacker knows the epoch seed AND every public leaf/proof,
+        # distinct observer hints. Pre-fix this reached custody.
+        swarm = full_swarm(7, [64])
+        peers = [s["peer"] for s in swarm]
+        hints = distinct_hints(peers)
+        leaves, hashes, _root = file_fixture(64)
+        attacker = tr.PeerIdentity(b"\xa7" * 32)
+        for sign_as_attacker in (False, True):
+            forged = []
+            for peer in peers:
+                seed = cen.possession_challenge_seed(
+                    EPOCH_SEED, AID, peer, 0, 0, 64, 4)
+                responses = tuple(
+                    (i, leaves[i], tuple(merkle.generate_proof(
+                        hashes, i)))
+                    for i in cen.sampled_leaf_indices(seed, 4, 0, 64))
+                digest = cen.responses_digest_for(
+                    peer, AID, 0, 0, 64, seed, 4, responses)
+                nonce = b"\x01" * 32
+                sig = b""
+                if sign_as_attacker:
+                    # Attacker signs the exact holder payload with
+                    # the WRONG key: still not the holder.
+                    sig = attacker.sign(cen.possession_holder_payload(
+                        peer, AID, 0, 0, 64, seed, 4, nonce, NOW,
+                        NOW + 10, digest))
+                forged.append(cen.PossessionTranscript(
+                    peer=peer, artifact_id=AID, file_index=0,
+                    range_lo=0, range_hi=64, challenge_seed=seed,
+                    challenge_count=4, verified_at=NOW,
+                    expires_at=NOW + 900, responses_digest=digest,
+                    holder_nonce=nonce, holder_issued_at=NOW,
+                    holder_expires_at=NOW + 10,
+                    holder_signature=sig, responses=responses))
+            self.assertFalse(
+                self.evidenced(swarm, hints, forged).in_custody(
+                    now=NOW),
+                f"sign_as_attacker={sign_as_attacker}")
+        # The builder likewise refuses to mint without the holder,
+        # and refuses a mismatched holder identity.
+        leaves, hashes, root = file_fixture(64)
+        seed = cen.possession_challenge_seed(
+            EPOCH_SEED, AID, peers[0], 0, 0, 64, 4)
+        responses = [(i, leaves[i], merkle.generate_proof(hashes, i))
+                     for i in cen.sampled_leaf_indices(seed, 4, 0, 64)]
+        with self.assertRaises(cen.CensusError):
+            cen.build_possession_transcript(
+                peers[0], AID, 0, 0, 64, epoch_seed=EPOCH_SEED,
+                challenge_count=4, verified_at=NOW, ttl=900,
+                responses=responses, file_root=root,
+                file_leaf_count=64)
+        with self.assertRaises(cen.CensusError):
+            cen.build_possession_transcript(
+                peers[0], AID, 0, 0, 64, epoch_seed=EPOCH_SEED,
+                challenge_count=4, verified_at=NOW, ttl=900,
+                responses=responses, file_root=root,
+                file_leaf_count=64, holder_identity=attacker)
+        # Control: genuinely holder-signed transcripts pass.
+        self.assertTrue(self.evidenced(
+            swarm, hints, transcripts_for(peers, [64])).in_custody(
+                now=NOW))
+
+    def test_verified_at_bound_to_signed_window_and_ttl_capped(self):
+        import dataclasses
+        swarm = full_swarm(7, [64])
+        peers = [s["peer"] for s in swarm]
+        hints = distinct_hints(peers)
+        good = transcripts_for(peers, [64])
+        t = good[0]
+        self.assertTrue(cen.transcript_valid(
+            t, AID, EPOCH_SEED, NOW, file_roots=file_roots_for([64]),
+            file_leaf_counts=[64]))
+        # verified_at moved outside the signed window (still inside
+        # the transcript TTL): builder-asserted time is not evidence.
+        moved = dataclasses.replace(
+            t, verified_at=NOW + 100, expires_at=NOW + 1000)
+        self.assertFalse(cen.transcript_valid(
+            moved, AID, EPOCH_SEED, NOW + 100,
+            file_roots=file_roots_for([64]), file_leaf_counts=[64]))
+        # TTL over the 15-min cap: invalid even though unexpired.
+        long_ttl = dataclasses.replace(t, expires_at=NOW + 24 * 3600)
+        self.assertFalse(cen.transcript_valid(
+            long_ttl, AID, EPOCH_SEED, NOW,
+            file_roots=file_roots_for([64]), file_leaf_counts=[64]))
+        with self.assertRaises(cen.CensusError):
+            transcripts_for(peers[:1], [64], ttl=901)
+        # Over-long signed window refused at mint.
+        with self.assertRaises(cen.CensusError):
+            cen.build_possession_transcript(
+                peers[0], AID, 0, 0, 64, epoch_seed=EPOCH_SEED,
+                challenge_count=4, verified_at=NOW, ttl=900,
+                responses=list(t.responses),
+                holder_identity=identity_for_peer(peers[0]),
+                holder_issued_at=NOW,
+                holder_expires_at=NOW + 3600)
+        # Tampered holder signature / nonce: not evidence.
+        for forged in (
+                dataclasses.replace(
+                    t, holder_signature=bytes(
+                        [t.holder_signature[0] ^ 1])
+                    + t.holder_signature[1:]),
+                dataclasses.replace(t, holder_nonce=b"\x02" * 32),
+                dataclasses.replace(t, holder_signature=b"")):
+            self.assertFalse(cen.transcript_valid(
+                forged, AID, EPOCH_SEED, NOW,
+                file_roots=file_roots_for([64]),
+                file_leaf_counts=[64]))
+
+    def test_count_capped_by_range_and_sample_distinct(self):
+        # H3 (census half): count > range size refused at seed
+        # derivation; the sample never repeats an index.
+        with self.assertRaises(cen.CensusError):
+            cen.possession_challenge_seed(
+                EPOCH_SEED, AID, b"peer", 0, 0, 4, 5)
+        with self.assertRaises(cen.CensusError):
+            cen.sampled_leaf_indices(b"\x01" * 32, 5, 0, 4)
+        for size in (3, 4, 8, 64, 1000):
+            sample = cen.sampled_leaf_indices(
+                b"\x03" * 32, size, 10, 10 + size)
+            self.assertEqual(sorted(sample), list(range(10, 10 + size)))
+        # Duplicate response indices refused at mint.
+        peer = identity_for(1).peer_id
+        leaves, hashes, root = file_fixture(64)
+        seed = cen.possession_challenge_seed(
+            EPOCH_SEED, AID, peer, 0, 0, 64, 4)
+        idx = cen.sampled_leaf_indices(seed, 4, 0, 64)
+        dup = [(idx[0], leaves[idx[0]],
+                merkle.generate_proof(hashes, idx[0]))] * 4
+        with self.assertRaises(cen.CensusError):
+            cen.build_possession_transcript(
+                peer, AID, 0, 0, 64, epoch_seed=EPOCH_SEED,
+                challenge_count=4, verified_at=NOW, ttl=900,
+                responses=dup, file_root=root, file_leaf_count=64,
+                holder_identity=identity_for(1))
+
+
+class TestMultiRangeUnionCoverageL1(unittest.TestCase):
+    """v0.6 audit L1: segment coverage is the UNION of a holder's
+    transcript ranges, not one transcript spanning the segment."""
+
+    def evidenced(self, swarm, hints, transcripts):
+        return cen.census_from_statements(
+            swarm, AID, [64], now=NOW, operator_hints=hints,
+            possession_transcripts=transcripts,
+            challenge_epoch_seed=EPOCH_SEED,
+            file_roots=file_roots_for([64]))
+
+    def test_split_transcripts_union_cover_segment(self):
+        swarm = full_swarm(7, [64])
+        peers = [s["peer"] for s in swarm]
+        hints = distinct_hints(peers)
+        split = []
+        for peer in peers:
+            split.append(transcript_range(peer, 0, 32))
+            split.append(transcript_range(peer, 32, 64))
+        self.assertTrue(self.evidenced(
+            swarm, hints, split).in_custody(now=NOW))
+        # Overlapping union also covers.
+        overlap = []
+        for peer in peers:
+            overlap.append(transcript_range(peer, 0, 40))
+            overlap.append(transcript_range(peer, 24, 64))
+        self.assertTrue(self.evidenced(
+            swarm, hints, overlap).in_custody(now=NOW))
+        # A gap in the union does not cover, however many pieces.
+        gapped = []
+        for peer in peers:
+            gapped.append(transcript_range(peer, 0, 32))
+            gapped.append(transcript_range(peer, 40, 64))
+        self.assertFalse(self.evidenced(
+            swarm, hints, gapped).in_custody(now=NOW))
+        # One holder gapped, six whole: verified count 6, no custody.
+        mixed = transcripts_for(peers[1:], [64]) + [
+            transcript_range(peers[0], 0, 32),
+            transcript_range(peers[0], 40, 64)]
+        self.assertFalse(self.evidenced(
+            swarm, hints, mixed).in_custody(now=NOW))
 
 
 if __name__ == "__main__":

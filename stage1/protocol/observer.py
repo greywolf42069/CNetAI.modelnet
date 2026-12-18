@@ -16,9 +16,14 @@ inputs census.py's custody predicate requires —
     (POST /challenge) for the ranges a peer's signed statement claims,
     verifies leaf+proof responses against the manifest root, verifies
     the holder's signature over the bound response digest, and mints a
-    census PossessionTranscript carrying the responses themselves (so
-    the census re-verifies proofs + digest; no challenger trust or
-    allowlist is needed on this path).
+    census PossessionTranscript carrying the responses AND the
+    holder signature + nonce + signed window (v0.6 audit H1), so the
+    census re-verifies proofs, digest, and holder binding under the
+    PeerId; no challenger trust or allowlist is needed on this path.
+    census_round issues all challenges SIMULTANEOUSLY under one
+    shared seed window with bounded parallelism (H2/M3), so one
+    stored copy cannot serially serve seven identities inside
+    successive windows.
 
 Seed discipline (the predictable-seed attack): the census challenge
 seed is derived from epoch seed material bound to (artifact, peer,
@@ -31,8 +36,13 @@ kept secret until challenges are issued (the peer sees only the
 derived per-assignment seed + indices, at challenge time, inside a
 short response window), and single-use per assignment: challenging the
 same (peer, artifact, file, range, count) twice under one epoch seed
-is refused — rotate_epoch_seed() first. After the round the seed may
-be published for audit; transcripts expire by TTL and a new round's
+is refused — rotate_epoch_seed() first (rotating to the same or a
+previously used seed is refused, and explicit zero/weak seed
+material is refused — audit L2). The seed is NEVER publishable
+before expiry (H1): there is no public epoch_seed attribute on
+Challenger or CensusInputs; reveal_epoch_seed() releases a retired
+seed for audit only after every transcript minted under it has
+expired. Transcripts expire by TTL (<=15 min) and a new round's
 seed invalidates old transcripts' seed binding.
 
 Replay discipline, three layers:
@@ -64,9 +74,12 @@ HONEST LIMITS (read before quoting custody):
   * Possession is proven at challenge instant, from the endpoint
     challenged. Fetch-on-demand (grabbing sampled leaves from the
     swarm inside the response window) and verbatim relay of a copied
-    signed statement are bounded — short window, unpredictable sample,
+    signed statement are bounded — 10s default window, simultaneous
+    issuance across identities, unpredictable sample,
     duplicate-PeerId endpoints lose their diversity hint, relay IP is
-    what gets diversity-credited — not eliminated. Repeated
+    what gets diversity-credited — NOT eliminated: one well-connected
+    copy can still fetch or serve 7x8 leaves inside 10s (CENSUS.md
+    §6 states the bandwidth arithmetic honestly). Repeated
     unpredictable challenges over time are the storage proof; one
     transcript is one instant.
   * One observer's view: hints/transcripts are this node's
@@ -78,13 +91,16 @@ HONEST LIMITS (read before quoting custody):
     the measurement either way.
 """
 
+import hashlib
 import http.client
 import ipaddress
 import json
 import secrets
 import ssl
+import threading
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from . import census as _census
@@ -94,13 +110,32 @@ from .manifest import (decode_and_validate, artifact_id as _artifact_id,
                        expected_leaf_length)
 
 DEFAULT_TIMEOUT = 10.0
-# Challenge issue window: peer refuses expired/over-long windows
-# (peer.MAX_CHALLENGE_WINDOW_SECONDS caps it at 300). 60s is generous
-# for 64 leaves over a slow link and short against fetch-on-demand.
-DEFAULT_CHALLENGE_WINDOW_SECONDS = 60
+# Challenge issue window (v0.6 audit H2): 10s default, down from
+# 60s. Measured honest localhost challenge (8 leaves, 2 MiB +
+# proofs, proof generation + signing + verification) completes in
+# well under a second; 10s leaves ~10x headroom for a slow link
+# (~1.6 Mbit/s for the default sample) while shrinking the
+# fetch-on-demand window 6x. Peer/census hard cap is 60s.
+DEFAULT_CHALLENGE_WINDOW_SECONDS = _census.DEFAULT_HOLDER_WINDOW_SECONDS
 DEFAULT_CHALLENGE_COUNT = 8
-DEFAULT_TRANSCRIPT_TTL = 3600
+# Transcript TTL (H2): 15 min default and cap (census
+# MAX_TRANSCRIPT_TTL), down from 1h default / 24h cap.
+DEFAULT_TRANSCRIPT_TTL = _census.DEFAULT_TRANSCRIPT_TTL
 MAX_ENDPOINTS_PER_ROUND = 512
+# Bounded parallelism for census_round (H2/M3): observations and
+# challenges run concurrently, all challenges under ONE shared
+# issue window. The bound caps observer socket/thread use; a round
+# with more challenge tasks than workers queues the excess, which
+# then likely misses the shared window and is recorded as a named
+# failure (fail closed, never silently serial-extended). Raise
+# max_parallel for large rounds.
+DEFAULT_MAX_PARALLEL = 32
+MAX_MAX_PARALLEL = 128
+# Per-endpoint in-flight challenge cap: a peer's own /challenge
+# concurrency bound (peer.DEFAULT_CHALLENGE_MAX_CONCURRENT_PER_IP)
+# must not turn an honest multi-range round into 503s, while
+# distinct endpoints still challenge fully in parallel.
+MAX_PARALLEL_PER_ENDPOINT = 8
 # A statement may claim up to 1024 ranges; challenging all of them is
 # a work-amplification dial. Peers claiming more ranges than this in
 # one round are recorded as failures, not challenged piecemeal
@@ -149,30 +184,53 @@ def _parse_endpoint(endpoint):
     return parts.scheme, parts.hostname, port, prefix
 
 
-def _fetch(endpoint, method, path, body, cap, timeout):
-    """One HTTP request on a fresh connection.
+def _fetch(endpoint, method, path, body, cap, timeout, deadline=None):
+    """One HTTP request on a fresh connection, under a TOTAL
+    wall-clock deadline (v0.6 audit M3).
 
     Returns (status, body_bytes, observed_ip, observed_port) where the
     observed address is getpeername() of the very socket that carried
     the response — measured, never read from headers/body. Redirects
     are returned as-is (callers treat non-200 as failure); the body
-    read is bounded at cap+1 with a declared-length pre-check."""
+    read is bounded at cap+1 with a declared-length pre-check.
+
+    `timeout` bounds the whole exchange (connect + headers + body),
+    not each socket operation: a slow-drip peer sending one byte
+    just inside every per-read timeout is killed at the deadline.
+    `deadline` (monotonic) lets a caller share one total budget
+    across an endpoint's fetches; the effective deadline is the
+    earlier of now+timeout and `deadline`."""
     scheme, host, port, prefix = _parse_endpoint(endpoint)
+    end_at = time.monotonic() + timeout
+    if deadline is not None:
+        end_at = min(end_at, deadline)
+
+    def remaining():
+        left = end_at - time.monotonic()
+        if left <= 0:
+            raise ObserverError(
+                f"{method} {endpoint}{path} exceeded total deadline")
+        return left
+
     if scheme == "https":
         conn = http.client.HTTPSConnection(
-            host, port, timeout=timeout,
+            host, port, timeout=remaining(),
             context=ssl.create_default_context())
     else:
-        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        conn = http.client.HTTPConnection(
+            host, port, timeout=remaining())
     try:
         conn.connect()
-        peername = conn.sock.getpeername()
+        sock = conn.sock   # getresponse may detach conn.sock (close)
+        peername = sock.getpeername()
         observed_ip, observed_port = str(peername[0]), int(peername[1])
         headers = {"Accept": "application/octet-stream",
                    "Connection": "close"}
         if body is not None:
             headers["Content-Type"] = "application/json"
+        sock.settimeout(remaining())
         conn.request(method, prefix + path, body=body, headers=headers)
+        sock.settimeout(remaining())
         resp = conn.getresponse()
         declared = resp.getheader("Content-Length")
         if declared is not None:
@@ -183,10 +241,31 @@ def _fetch(endpoint, method, path, body, cap, timeout):
             if declared_len is not None and declared_len > cap:
                 raise ObserverError(
                     f"response too large: {declared} > {cap} bytes")
-        data = resp.read(cap + 1)
-        if len(data) > cap:
+        # Chunked read1 (at most one raw recv per call) with the
+        # socket timeout re-armed to the remaining total budget
+        # before every chunk: drip-feeding cannot extend the
+        # exchange past the deadline.
+        chunks, total = [], 0
+        # Stop at the declared length: http.client closes the
+        # socket once it is satisfied, and re-arming its timeout
+        # after that is a bad-fd error, not a drip.
+        target = cap + 1
+        if declared is not None:
+            try:
+                target = min(int(declared), cap + 1)
+            except ValueError:
+                pass
+        while total < target and not resp.isclosed():
+            sock.settimeout(remaining())
+            chunk = resp.read1(min(65536, target - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > cap:
             raise ObserverError(f"response too large: > {cap} bytes")
-        return resp.status, data, observed_ip, observed_port
+        remaining()     # completed inside the deadline, or it did not
+        return resp.status, b"".join(chunks), observed_ip, observed_port
     except ObserverError:
         raise
     except (OSError, http.client.HTTPException) as e:
@@ -249,14 +328,54 @@ class ChallengeOutcome:
     elapsed_seconds: float
 
 
+def _check_explicit_epoch_seed(epoch_seed):
+    """Explicit seed material gate (v0.6 audit L2): zero/weak seeds
+    are refused. A seed anyone can guess (all-zero, one repeated
+    byte, a short string padded out) makes the sample computable in
+    advance — exactly the pre-store attack seed secrecy exists to
+    prevent. Explicit material must be 32..64 bytes with at least
+    16 distinct byte values; CSPRNG material passes trivially.
+    (This is a floor against degenerate seeds, not an entropy
+    proof: secret-until-issuance remains the caller's duty.)"""
+    if not isinstance(epoch_seed, (bytes, bytearray)) \
+            or not 32 <= len(epoch_seed) <= 64:
+        raise ObserverError(
+            "explicit epoch_seed must be 32..64 bytes "
+            "(omit it for fresh CSPRNG material)")
+    seed = bytes(epoch_seed)
+    weak = len(set(seed)) < 16
+    # Periodic material (a short block repeated) and arithmetic
+    # progressions (0,1,2,...) are guessable however many distinct
+    # bytes they contain.
+    if not weak:
+        for period in range(1, len(seed)):
+            if len(seed) % period == 0 and seed == \
+                    seed[:period] * (len(seed) // period):
+                weak = True
+                break
+    if not weak and len(seed) > 2:
+        diffs = {(seed[i + 1] - seed[i]) % 256
+                 for i in range(len(seed) - 1)}
+        weak = len(diffs) == 1
+    if weak:
+        raise ObserverError(
+            "explicit epoch_seed is zero/weak (degenerate, "
+            "periodic, or sequential); omit it for fresh CSPRNG "
+            "material")
+    return seed
+
+
 class Challenger:
     """Issues fresh seed-bound possession challenges to live peers.
 
     epoch_seed: secret seed material for this census round. Default is
     fresh CSPRNG bytes; pass explicit material only if it was secret
     until challenge issuance (a public/predictable seed lets peers
-    pre-store exactly the sampled leaves — module docstring). One
-    assignment is challenged at most once per epoch seed."""
+    pre-store exactly the sampled leaves — module docstring), and
+    never zero/weak material (L2). One assignment is challenged at
+    most once per epoch seed. The seed itself is not public API
+    (H1): epoch_seed_fingerprint identifies it, reveal_epoch_seed()
+    releases a RETIRED seed only after its transcripts expire."""
 
     def __init__(self, epoch_seed=None,
                  challenge_count=DEFAULT_CHALLENGE_COUNT,
@@ -285,54 +404,113 @@ class Challenger:
         self.window_seconds = window_seconds
         self.timeout = _check_timeout(timeout)
         self._clock = clock
+        self._lock = threading.Lock()
         self._issued = set()       # assignments challenged this seed
         self._accepted = {}        # transcript key -> expires_at
         self._epoch_seed = None
+        # Seed history (hashes only): rotating back to any seed this
+        # challenger has used is refused (L2) — a reused seed makes
+        # the sample predictable to anyone who saw the first round.
+        self._used_seed_hashes = set()
+        # Retired seeds awaiting post-expiry reveal:
+        # [(seed, reveal_not_before)] in retirement order.
+        self._retired_seeds = []
+        # Latest expiry (transcript or window) minted under the
+        # current seed; the seed stays secret at least until then.
+        self._seed_active_until = 0
         self.rotate_epoch_seed(epoch_seed)
 
     @property
-    def epoch_seed(self) -> bytes:
-        return self._epoch_seed
+    def epoch_seed_fingerprint(self) -> bytes:
+        """Non-revealing identity of the current seed (truncated
+        SHA-256): enough to tell two rounds apart in logs/tests,
+        useless for computing samples."""
+        return hashlib.sha256(self._epoch_seed).digest()[:8]
+
+    def reveal_epoch_seed(self, now=None) -> bytes:
+        """Release the most recently RETIRED seed for audit, only
+        after every transcript/window minted under it has expired
+        (H1: seed never publishable before expiry). The current
+        seed is never revealable — rotate first, then wait out the
+        TTL. Raises ObserverError while still secret."""
+        now = int(self._clock()) if now is None else int(now)
+        with self._lock:
+            if not self._retired_seeds:
+                raise ObserverError(
+                    "no retired epoch seed to reveal; the current "
+                    "seed stays secret (rotate first)")
+            seed, reveal_at = self._retired_seeds[-1]
+            if now < reveal_at:
+                raise ObserverError(
+                    f"epoch seed stays secret until {reveal_at} "
+                    f"(transcripts minted under it still live)")
+            return seed
 
     def rotate_epoch_seed(self, epoch_seed=None):
         """Start a new census round's seed material. Default: fresh
-        CSPRNG bytes. Explicit material must be 16..64 bytes and —
-        for the sample to be unpredictable — secret until issuance.
-        The accepted-transcript replay registry survives rotation."""
+        CSPRNG bytes. Explicit material must pass the zero/weak
+        gate (L2), must differ from the current seed, and must not
+        repeat any seed this challenger has used. The retired seed
+        becomes revealable only after its transcripts expire. The
+        accepted-transcript replay registry survives rotation.
+        Returns the new seed's fingerprint, never the seed."""
         if epoch_seed is None:
-            epoch_seed = secrets.token_bytes(32)
-        if not isinstance(epoch_seed, (bytes, bytearray)) \
-                or not 16 <= len(epoch_seed) <= 64:
-            raise ObserverError("epoch_seed must be 16..64 bytes")
-        self._epoch_seed = bytes(epoch_seed)
-        self._issued = set()
-        return self._epoch_seed
+            seed = secrets.token_bytes(32)
+        else:
+            seed = _check_explicit_epoch_seed(epoch_seed)
+        digest = hashlib.sha256(seed).digest()
+        with self._lock:
+            if seed == self._epoch_seed:
+                raise ObserverError(
+                    "rotate_epoch_seed refused: same seed as current")
+            if digest in self._used_seed_hashes:
+                raise ObserverError(
+                    "rotate_epoch_seed refused: seed already used "
+                    "by this challenger")
+            if self._epoch_seed is not None:
+                self._retired_seeds.append(
+                    (self._epoch_seed, self._seed_active_until))
+            self._used_seed_hashes.add(digest)
+            self._epoch_seed = seed
+            self._issued = set()
+            self._seed_active_until = 0
+        return self.epoch_seed_fingerprint
 
     @staticmethod
     def _transcript_key(t):
         return (bytes(t.peer), bytes(t.artifact_id), t.file_index,
                 t.range_lo, t.range_hi, bytes(t.challenge_seed),
-                bytes(t.responses_digest))
+                bytes(t.responses_digest), bytes(t.holder_nonce))
 
     def _register(self, transcript, now) -> bool:
         """Replay registry: True first time a transcript is accepted,
-        False on any re-presentation. Expired entries are pruned."""
-        self._accepted = {k: exp for k, exp in self._accepted.items()
-                          if exp > now}
+        False on any re-presentation. Expired entries are evicted;
+        at the cap the earliest-expiring entries are evicted rather
+        than locking honest transcripts out (registry-fill bound,
+        H3) — an evicted transcript is near expiry by construction,
+        and census freshness still applies on re-presentation."""
         key = self._transcript_key(transcript)
-        if key in self._accepted:
-            return False
-        if len(self._accepted) >= MAX_TRANSCRIPT_REGISTRY:
-            raise ObserverError("transcript registry full")
-        self._accepted[key] = transcript.expires_at
+        with self._lock:
+            self._accepted = {k: exp for k, exp in
+                              self._accepted.items() if exp > now}
+            if key in self._accepted:
+                return False
+            while len(self._accepted) >= MAX_TRANSCRIPT_REGISTRY:
+                oldest = min(self._accepted,
+                             key=lambda k: self._accepted[k])
+                del self._accepted[oldest]
+            self._accepted[key] = transcript.expires_at
+            self._seed_active_until = max(
+                self._seed_active_until, transcript.expires_at)
         return True
 
     def accept_transcript(self, transcript, now=None, file_roots=None,
                           file_leaf_counts=None) -> bool:
         """Accept an externally presented transcript as evidence:
-        census-valid (binding, freshness, authenticated responses)
-        AND never accepted before. A replayed transcript — however
-        genuine originally — returns False."""
+        census-valid (holder binding, seed binding, freshness with
+        TTL <= 15 min, authenticated responses) AND never accepted
+        before. A replayed transcript — however genuine originally
+        — returns False."""
         now = int(self._clock()) if now is None else int(now)
         if not isinstance(transcript, _census.PossessionTranscript):
             return False
@@ -346,33 +524,67 @@ class Challenger:
     def challenge_peer(self, endpoint, *, peer_id, artifact_id,
                        file_index, range_lo, range_hi, file_root,
                        file_leaf_count, file_size=None,
-                       now=None) -> ChallengeOutcome:
+                       now=None, issued_at=None) -> ChallengeOutcome:
         """Challenge one live peer for one claimed range.
 
         Verifies, in order: response status, response peer identity ==
         the statement PeerId addressed, sampled indices == the seed's
-        deterministic sample, exact leaf lengths (when file_size is
-        given), every Merkle proof against file_root, and the holder
+        deterministic distinct sample, exact leaf lengths (when
+        file_size is given), every Merkle proof against file_root
+        (inside build_possession_transcript), and the holder
         signature binding (peer, artifact, file, range, seed, nonce,
-        window, responses). Only then mints + registers the census
-        transcript. Raises ObserverError on any failure — a failed
-        challenge mints nothing."""
+        window, responses). The transcript CARRIES that holder
+        signature + nonce + window for census re-verification (H1).
+        Raises ObserverError on any failure — a failed challenge
+        mints nothing.
+
+        issued_at pins the shared issue window (census_round passes
+        one instant for every challenge in the round, H2); the
+        response must complete inside that window or it is refused,
+        however fast the fetch itself was. `now` is the legacy
+        spelling of issued_at for direct callers."""
         peer_id = bytes(peer_id)
         artifact_id = bytes(artifact_id)
-        assignment = (peer_id, artifact_id, file_index, range_lo,
-                      range_hi, self.challenge_count)
-        if assignment in self._issued:
+        # Sample count capped by range size (H3): a range smaller
+        # than the configured count is sampled whole; a range
+        # smaller than MIN_CHALLENGE_COUNT cannot mint evidence.
+        count = min(self.challenge_count, range_hi - range_lo)
+        if count < _census.MIN_CHALLENGE_COUNT:
             raise ObserverError(
-                "assignment already challenged under this epoch seed; "
-                "rotate_epoch_seed() for a fresh unpredictable sample")
-        seed = _census.possession_challenge_seed(
-            self._epoch_seed, artifact_id, peer_id, file_index,
-            range_lo, range_hi, self.challenge_count)
+                f"range of {range_hi - range_lo} leaves is below "
+                f"the challenge floor "
+                f"{_census.MIN_CHALLENGE_COUNT}; cannot mint "
+                f"possession evidence for it")
+        assignment = (peer_id, artifact_id, file_index, range_lo,
+                      range_hi, count)
+        with self._lock:
+            if assignment in self._issued:
+                raise ObserverError(
+                    "assignment already challenged under this epoch "
+                    "seed; rotate_epoch_seed() for a fresh "
+                    "unpredictable sample")
+            # Burn the assignment before sending: a failed/timed-out
+            # attempt must not become a free retry against the same
+            # predictable sample.
+            self._issued.add(assignment)
+            epoch_seed = self._epoch_seed
+        try:
+            seed = _census.possession_challenge_seed(
+                epoch_seed, artifact_id, peer_id, file_index,
+                range_lo, range_hi, count)
+        except _census.CensusError as e:
+            raise ObserverError(str(e))
         indices = _census.sampled_leaf_indices(
-            seed, self.challenge_count, range_lo, range_hi)
+            seed, count, range_lo, range_hi)
         nonce = secrets.token_bytes(32)
-        issued = int(self._clock()) if now is None else int(now)
+        if issued_at is None:
+            issued = int(self._clock()) if now is None else int(now)
+        else:
+            issued = int(issued_at)
         expires = issued + self.window_seconds
+        with self._lock:
+            self._seed_active_until = max(self._seed_active_until,
+                                          expires)
         req = {
             "v": 1,
             "artifactIdHex": artifact_id.hex(),
@@ -386,21 +598,28 @@ class Challenger:
             "issuedAt": issued,
             "expiresAt": expires,
         }
-        # Burn the assignment before sending: a failed/timed-out
-        # attempt must not become a free retry against the same
-        # predictable sample.
-        self._issued.add(assignment)
         started = time.monotonic()
+        # Total fetch deadline (M3): the earlier of the configured
+        # timeout and the remaining shared window — a slow drip
+        # cannot stretch the response past the window end.
+        wall_now = self._clock()
+        window_left = expires - wall_now
+        if window_left <= 0:
+            raise ObserverError(
+                "challenge window already expired before issuance "
+                "(queued past the shared round window)")
         status, body, observed_ip, observed_port = _fetch(
             endpoint, "POST", "/challenge",
             json.dumps(req).encode(),
-            _peer.MAX_CHALLENGE_RESPONSE_BYTES, self.timeout)
+            _peer.MAX_CHALLENGE_RESPONSE_BYTES,
+            min(self.timeout, window_left))
         elapsed = time.monotonic() - started
         if status != 200:
             raise ObserverError(
                 f"challenge refused by {endpoint}: HTTP {status} "
                 f"{body[:120]!r}")
-        if elapsed > self.window_seconds:
+        verified_at = int(self._clock())
+        if verified_at > expires:
             raise ObserverError("challenge response outside window")
         try:
             resp_peer, signature, responses = \
@@ -421,10 +640,10 @@ class Challenger:
                         f"leaf {idx} length disagrees with manifest")
         digest = _peer.challenge_responses_digest(
             peer_id, artifact_id, file_index, range_lo, range_hi,
-            seed, nonce, responses)
+            seed, responses)
         payload = _peer.challenge_signing_payload(
             peer_id, artifact_id, file_index, range_lo, range_hi,
-            seed, nonce, issued, expires, digest)
+            seed, nonce, issued, expires, digest, count)
         try:
             pubkey = _transport.pubkey_from_peer_id(peer_id)
         except _transport.TransportError:
@@ -434,15 +653,16 @@ class Challenger:
             raise ObserverError(
                 "challenge response signature does not verify under "
                 "the statement peer identity")
-        verified_at = int(self._clock()) if now is None else int(now)
         try:
             transcript = _census.build_possession_transcript(
                 peer_id, artifact_id, file_index, range_lo, range_hi,
-                epoch_seed=self._epoch_seed,
-                challenge_count=self.challenge_count,
+                epoch_seed=epoch_seed,
+                challenge_count=count,
                 verified_at=verified_at, ttl=self.transcript_ttl,
                 responses=responses, file_root=file_root,
-                file_leaf_count=file_leaf_count)
+                file_leaf_count=file_leaf_count,
+                holder_signature=signature, holder_nonce=nonce,
+                holder_issued_at=issued, holder_expires_at=expires)
         except _census.CensusError as e:
             raise ObserverError(f"challenge responses invalid: {e}")
         if not self._register(transcript, verified_at):
@@ -455,11 +675,16 @@ class Challenger:
 class CensusInputs:
     """Everything one live census round measured, ready for census.py.
     `failures` names every endpoint/range that produced no evidence —
-    absence is reported, never silently dropped."""
+    absence is reported, never silently dropped.
+
+    The epoch seed is NOT a public field (v0.6 audit H1): it is
+    held privately for census verification and released only via
+    reveal_epoch_seed() after every transcript in the round has
+    expired. Publishing it earlier would let anyone compute the
+    round's samples (and, pre-H1, forge transcripts outright)."""
     artifact_id: bytes
     file_leaf_counts: tuple
     file_roots: tuple
-    epoch_seed: bytes
     statements: tuple = ()
     operator_hints: dict = field(default_factory=dict)
     transcripts: tuple = ()
@@ -467,6 +692,27 @@ class CensusInputs:
     failures: tuple = ()        # (endpoint, reason) pairs
     local_test_mode: bool = False
     measured_at: int = 0        # latest measurement instant in round
+    _epoch_seed: bytes = field(default=b"", repr=False, compare=False)
+
+    @property
+    def epoch_seed_fingerprint(self) -> bytes:
+        return hashlib.sha256(self._epoch_seed).digest()[:8] \
+            if self._epoch_seed else b""
+
+    def reveal_epoch_seed(self, now=None) -> bytes:
+        """Release the round's seed for audit, only after every
+        transcript minted under it has expired (H1). Raises
+        ObserverError while any transcript still lives."""
+        now = int(time.time()) if now is None else int(now)
+        reveal_at = max(
+            [t.expires_at for t in self.transcripts]
+            + [self.measured_at
+               + _census.MAX_HOLDER_WINDOW_SECONDS])
+        if now < reveal_at:
+            raise ObserverError(
+                f"epoch seed stays secret until {reveal_at} "
+                f"(round transcripts still live)")
+        return self._epoch_seed
 
     def census(self, now=None):
         return _census.census_from_statements(
@@ -474,7 +720,7 @@ class CensusInputs:
             list(self.file_leaf_counts), now=now,
             operator_hints=dict(self.operator_hints),
             possession_transcripts=list(self.transcripts),
-            challenge_epoch_seed=self.epoch_seed,
+            challenge_epoch_seed=self._epoch_seed or None,
             file_roots=list(self.file_roots))
 
     def in_custody(self, target=_census.DEFAULT_TARGET, now=None):
@@ -495,13 +741,19 @@ class Observer:
 
     def __init__(self, challenger=None, local_test_mode=False,
                  timeout=DEFAULT_TIMEOUT, clock=time.time,
-                 fetch_have=True):
+                 fetch_have=True, max_parallel=DEFAULT_MAX_PARALLEL):
         self.challenger = challenger or Challenger(
             timeout=timeout, clock=clock)
         self.local_test_mode = bool(local_test_mode)
         self.timeout = _check_timeout(timeout)
         self._clock = clock
         self.fetch_have = bool(fetch_have)
+        if not isinstance(max_parallel, int) \
+                or isinstance(max_parallel, bool) \
+                or not 1 <= max_parallel <= MAX_MAX_PARALLEL:
+            raise ObserverError(
+                f"max_parallel must be in [1, {MAX_MAX_PARALLEL}]")
+        self.max_parallel = max_parallel
 
     # -- single-peer observation ------------------------------------------
 
@@ -509,14 +761,19 @@ class Observer:
             -> PeerObservation:
         """Fetch + verify a peer's signed statement for one artifact,
         measuring the serving socket's IP. /have is fetched
-        best-effort as a self-reported cross-check only."""
+        best-effort as a self-reported cross-check only. The whole
+        endpoint exchange shares ONE total wall-clock deadline
+        (M3): statement + /have together may not exceed `timeout`,
+        however slowly either drips."""
         artifact_id = bytes(artifact_id)
         if len(artifact_id) != 32:
             raise ObserverError("artifact_id must be 32 bytes")
         now = int(self._clock()) if now is None else int(now)
+        deadline = time.monotonic() + self.timeout
         status, body, observed_ip, observed_port = _fetch(
             endpoint, "GET", f"/statement/{artifact_id.hex()}", None,
-            MAX_STATEMENT_RESPONSE_BYTES, self.timeout)
+            MAX_STATEMENT_RESPONSE_BYTES, self.timeout,
+            deadline=deadline)
         if status != 200:
             raise ObserverError(
                 f"statement fetch from {endpoint}: HTTP {status}")
@@ -535,7 +792,8 @@ class Observer:
             try:
                 hstatus, hbody, hip, _hport = _fetch(
                     endpoint, "GET", "/have", None,
-                    MAX_HAVE_RESPONSE_BYTES, self.timeout)
+                    MAX_HAVE_RESPONSE_BYTES, self.timeout,
+                    deadline=deadline)
                 if hstatus == 200:
                     parsed = json.loads(hbody)
                     if isinstance(parsed, dict):
@@ -597,6 +855,16 @@ class Observer:
         collected in CensusInputs.failures; one bad peer never aborts
         the round and never mints evidence.
 
+        Observations run with bounded parallelism (max_parallel,
+        M3). Challenges are then issued SIMULTANEOUSLY — bounded
+        parallel, all under ONE shared seed window (H2): every
+        challenge in the round carries the same issued_at/expires_at,
+        so one stored copy cannot serially serve seven identities
+        across successive windows; it must answer all of them inside
+        the same window or the late ones fail by name. Tasks queued
+        beyond max_parallel that miss the window are recorded as
+        failures, never re-issued under a fresh window in-round.
+
         Duplicate PeerId at multiple endpoints (copied statement /
         relay shape): the peer is counted once and its diversity hint
         is withheld unless every endpoint measured the same diversity
@@ -616,18 +884,25 @@ class Observer:
 
         failures = []
         observations = []
-        for endpoint in endpoints:
-            try:
-                observations.append(
-                    self.observe_peer(endpoint, artifact_id, now=now))
-            except ObserverError as e:
-                failures.append((endpoint, str(e)))
+        if endpoints:
+            with ThreadPoolExecutor(
+                    max_workers=min(self.max_parallel,
+                                    len(endpoints))) as pool:
+                futures = [pool.submit(self.observe_peer, endpoint,
+                                       artifact_id, now=now)
+                           for endpoint in endpoints]
+                for endpoint, future in zip(endpoints, futures):
+                    try:
+                        observations.append(future.result())
+                    except ObserverError as e:
+                        failures.append((endpoint, str(e)))
 
         # Group by PeerId; withhold hint on conflicting measurements.
         by_peer = {}
         for obs in observations:
             by_peer.setdefault(obs.peer_id, []).append(obs)
         statements, hints, transcripts = [], {}, []
+        challenge_tasks = []    # (obs, peer_id, fi, lo, hi)
         for peer_id, group in by_peer.items():
             # Freshest statement wins (census dedupes the same way).
             obs = max(group, key=lambda o: (o.statement.get("seq", 0),
@@ -658,41 +933,63 @@ class Observer:
                     f"{MAX_RANGES_PER_PEER}; not challenged"))
                 continue
             for fi, lo, hi in ranges:
-                try:
-                    # Fresh issuance instant per challenge (now=None):
-                    # a long round must not issue challenges already
-                    # expired against the peer's clock.
-                    outcome = self.challenger.challenge_peer(
+                challenge_tasks.append((obs, peer_id, fi, lo, hi))
+
+        if challenge_tasks:
+            # ONE shared issue window for the whole round (H2).
+            issued_at = int(self._clock())
+            endpoint_sems = {}
+            for obs, _pid, _fi, _lo, _hi in challenge_tasks:
+                endpoint_sems.setdefault(
+                    obs.endpoint,
+                    threading.Semaphore(MAX_PARALLEL_PER_ENDPOINT))
+
+            def run_challenge(obs, peer_id, fi, lo, hi):
+                with endpoint_sems[obs.endpoint]:
+                    return self.challenger.challenge_peer(
                         obs.endpoint, peer_id=peer_id,
                         artifact_id=artifact_id, file_index=fi,
                         range_lo=lo, range_hi=hi,
                         file_root=roots[fi], file_leaf_count=counts[fi],
-                        file_size=sizes[fi])
-                except ObserverError as e:
-                    failures.append((obs.endpoint, str(e)))
-                    continue
-                if outcome.observed_ip != obs.observed_ip:
-                    # Possession proven from a different address than
-                    # the statement was measured on: crediting the
-                    # statement IP's diversity to another endpoint's
-                    # bytes is exactly the relay shape. Discard.
-                    failures.append((
-                        obs.endpoint,
-                        f"challenge served from {outcome.observed_ip}, "
-                        f"statement from {obs.observed_ip}; "
-                        f"transcript discarded"))
-                    continue
-                transcripts.append(outcome.transcript)
+                        file_size=sizes[fi], issued_at=issued_at)
+
+            with ThreadPoolExecutor(
+                    max_workers=min(self.max_parallel,
+                                    len(challenge_tasks))) as pool:
+                futures = [
+                    pool.submit(run_challenge, obs, peer_id, fi, lo, hi)
+                    for obs, peer_id, fi, lo, hi in challenge_tasks]
+                for (obs, peer_id, fi, lo, hi), future in zip(
+                        challenge_tasks, futures):
+                    try:
+                        outcome = future.result()
+                    except ObserverError as e:
+                        failures.append((obs.endpoint, str(e)))
+                        continue
+                    if outcome.observed_ip != obs.observed_ip:
+                        # Possession proven from a different address
+                        # than the statement was measured on:
+                        # crediting the statement IP's diversity to
+                        # another endpoint's bytes is exactly the
+                        # relay shape. Discard.
+                        failures.append((
+                            obs.endpoint,
+                            f"challenge served from "
+                            f"{outcome.observed_ip}, statement from "
+                            f"{obs.observed_ip}; transcript discarded"))
+                        continue
+                    transcripts.append(outcome.transcript)
 
         measured_at = max(
             [now] + [o.observed_at for o in observations]
             + [t.verified_at for t in transcripts])
         return CensusInputs(
             artifact_id=artifact_id, file_leaf_counts=counts,
-            file_roots=roots, epoch_seed=self.challenger.epoch_seed,
+            file_roots=roots,
             statements=tuple(statements), operator_hints=hints,
             transcripts=tuple(transcripts),
             observations=tuple(observations),
             failures=tuple(failures),
             local_test_mode=self.local_test_mode,
-            measured_at=measured_at)
+            measured_at=measured_at,
+            _epoch_seed=self.challenger._epoch_seed)

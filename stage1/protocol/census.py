@@ -24,13 +24,20 @@ claims + observer hints. The custody predicate is stricter in both
 halves: a holder counts toward in_custody() ONLY with (a) a real
 observer diversity key — no hint, a private-IP hint, or a relay hint
 produce no key and count for NOTHING (absence of diversity evidence
-is not perfect diversity) — and (b) a fresh AUTHENTICATED possession
-transcript: either the sampled leaf+proof responses themselves,
-re-verified here against the file root with responses_digest
-recomputed over them, or a challenger attestation signed by a key
-on the caller's trusted_challengers allowlist. A transcript minted
-with an arbitrary responses_digest and no challenge ever run fails.
-Seven empty or fabricated identities fail it. arithmetic_in_custody()
+is not perfect diversity) — and (b) a fresh HOLDER-BOUND possession
+transcript (v0.6 audit H1): the holder's own Ed25519 signature,
+under the key its PeerId derives from, over (peer, artifact, file,
+range, seed, challenger nonce, short issue window, responses
+digest), with verified_at inside that signed window — PLUS either
+the sampled leaf+proof responses themselves, re-verified here
+against the file root with responses_digest recomputed over them,
+or a challenger attestation signed by a key on the caller's
+trusted_challengers allowlist. Knowing the epoch seed and the
+public leaves is NOT enough to forge custody for a peer that was
+never challenged: without the holder's key there is no transcript.
+A transcript minted with an arbitrary responses_digest and no
+challenge ever run fails. Seven empty or fabricated identities
+fail it. arithmetic_in_custody()
 is the old claims-only predicate, kept under an honest name for
 simulation/repair sizing; it is NOT custody evidence and must not
 be quoted as such. See CENSUS.md §6.
@@ -66,7 +73,6 @@ import hashlib
 import math
 from dataclasses import dataclass
 
-from . import epoch as _epoch
 from . import merkle as _merkle
 from . import transport as _transport
 from .merkle import LEAF_SIZE
@@ -111,7 +117,20 @@ MAX_TARGET = 1 << 20
 MAX_EPOCH = (1 << 64) - 1
 MAX_RATE = (1 << 256) - 1       # wei-denominated rates fit uint256
 MAX_CLOCK_TICKS = 2_000_000     # clock_rate loop cap (see clock_rate)
-MAX_TRANSCRIPT_TTL = 24 * 3600
+# Transcript TTL cap (v0.6 audit H1/H2): 15 minutes, not 24h. A
+# transcript is evidence of possession at one instant; a day-long
+# TTL let one instant (or one forged-under-known-seed transcript)
+# stand as custody long after the bytes could be gone. The default
+# TTL equals the cap; settlement re-challenges for fresh evidence.
+MAX_TRANSCRIPT_TTL = 15 * 60
+DEFAULT_TRANSCRIPT_TTL = MAX_TRANSCRIPT_TTL
+# Holder challenge window cap (H1/H2): the signed issue window a
+# holder signature binds must be short — verified_at must lie
+# inside it — so a signature cannot be harvested slowly or
+# replayed as fresh. The challenger default is <=10s (observer.py);
+# 60s is the hard cap any transcript may carry.
+MAX_HOLDER_WINDOW_SECONDS = 60
+DEFAULT_HOLDER_WINDOW_SECONDS = 10
 MAX_CHALLENGE_COUNT = 10_000
 # Transcript-strength floor (LOW, audit FINAL2 §3): a 1- or 2-leaf
 # sample satisfying custody for a large range was unenforced caller
@@ -255,24 +274,40 @@ arithmetic_effective_count = effective_count
 
 
 # --------------------------------------------------------------------------
-# Possession transcripts (H2): the evidence half of custody.
+# Possession transcripts (H2 + v0.6 audit H1): the evidence half of
+# custody.
 #
 # A transcript records that a verifier challenged `peer` for leaves in
 # [range_lo, range_hi) of one file, sampled from a challenge seed bound
 # to (epoch seed material, artifact, peer, file, range, count), and
-# verified `challenge_count` (>= MIN_CHALLENGE_COUNT) responses at
-# `verified_at`. Authentication is mandatory — a bare
-# responses_digest assertion is NOT evidence (anyone can mint one
-# with 0x00..00 and no challenge ever run). A transcript counts only
-# via one of two verifiable paths:
+# verified `challenge_count` (>= MIN_CHALLENGE_COUNT, <= range size,
+# distinct indices) responses at `verified_at`.
+#
+# HOLDER BINDING IS MANDATORY (H1): every transcript carries the
+# holder's signature + the challenger nonce + the issue window it
+# signed over, and the census verifies that signature under the
+# Ed25519 key the holder PeerId derives from, with verified_at
+# inside the signed window (<= MAX_HOLDER_WINDOW_SECONDS). Before
+# this, the observer verified the holder signature on the wire and
+# then DROPPED it: anyone who learned the epoch seed (it was
+# published on CensusInputs) plus the public leaves could mint
+# transcripts for seven identities that were never challenged and
+# reach custody. Seed knowledge + public data now forges nothing
+# without each holder's key.
+#
+# On top of holder binding, authentication of the responses is
+# mandatory — a bare responses_digest assertion is NOT evidence
+# (anyone can mint one with 0x00..00 and no challenge ever run).
+# A transcript counts only via one of two verifiable paths:
 #
 #   1. Response data: `responses` carries the sampled
 #      (leaf_index, leaf_bytes, proof) tuples. The census re-derives
-#      the sampled indices from the seed (epoch.challenge_indices,
-#      hash-counter sampling), re-verifies every proof against the
-#      caller-supplied file root, and recomputes responses_digest
-#      over the exact response bytes — a forged/arbitrary digest, a
-#      wrong leaf, or a proof for another tree fails.
+#      the sampled indices from the seed (sampled_leaf_indices,
+#      hash-counter sampling WITHOUT replacement), re-verifies
+#      every proof against the caller-supplied file root, and
+#      recomputes responses_digest over the exact response bytes —
+#      a forged/arbitrary digest, a wrong leaf, or a proof for
+#      another tree fails.
 #   2. Challenger attestation: `challenger_pubkey` +
 #      `challenger_signature` (Ed25519) over the canonical transcript
 #      payload including responses_digest, where the pubkey is on
@@ -284,11 +319,14 @@ arithmetic_effective_count = effective_count
 #      at mint and at verify — LOW).
 #
 # If both paths are present, both must verify (fail closed).
+# Transcript TTL is capped at MAX_TRANSCRIPT_TTL (15 min).
 # --------------------------------------------------------------------------
 
 _TRANSCRIPT_DOMAIN = b"modelnet/1/possession-challenge\x00"
 _RESPONSES_DOMAIN = b"modelnet/1/possession-responses\x00"
 _ATTESTATION_DOMAIN = b"modelnet/1/possession-attestation\x00"
+_HOLDER_DOMAIN = b"modelnet/1/possession-holder-sig\x00"
+_SAMPLE_DOMAIN = b"modelnet/1/possession-sample\x00"
 
 
 @dataclass(frozen=True)
@@ -303,6 +341,14 @@ class PossessionTranscript:
     verified_at: int
     expires_at: int
     responses_digest: bytes     # commitment to the verified responses
+    # Holder binding (H1, mandatory): the holder's signature over
+    # possession_holder_payload(...) including nonce + window.
+    # Defaults are empty so a hand-built transcript without them is
+    # simply not evidence.
+    holder_nonce: bytes = b""
+    holder_issued_at: int = 0
+    holder_expires_at: int = 0
+    holder_signature: bytes = b""
     # Authentication (at least one path required for custody):
     responses: tuple = ()       # ((leaf_index, leaf_bytes, proof), ...)
     challenger_pubkey: bytes = b""    # Ed25519 pubkey, attestation path
@@ -325,8 +371,12 @@ def possession_challenge_seed(epoch_seed, artifact_id, peer, file_index,
     _check_int("range_hi", range_hi, 0, _transport.MAX_LEAVES_PER_FILE)
     if range_hi <= range_lo:
         raise CensusError("transcript range must be non-empty")
+    # Count capped by range size (v0.6 audit H3): sampling more
+    # indices than the range holds forces duplicates, and duplicate
+    # indices are a bandwidth-amplification dial on /challenge.
     _check_int("challenge_count", challenge_count,
-               MIN_CHALLENGE_COUNT, MAX_CHALLENGE_COUNT)
+               MIN_CHALLENGE_COUNT,
+               min(MAX_CHALLENGE_COUNT, range_hi - range_lo))
     return hashlib.sha256(
         _TRANSCRIPT_DOMAIN + _lp(epoch_seed) + _lp(artifact_id)
         + _lp(peer) + file_index.to_bytes(8, "big")
@@ -337,28 +387,65 @@ def possession_challenge_seed(epoch_seed, artifact_id, peer, file_index,
 def sampled_leaf_indices(challenge_seed, challenge_count,
                          range_lo, range_hi):
     """The deterministic sample a transcript's responses must match:
-    epoch.challenge_indices (hash-counter rejection sampling) over
-    the transcript range, seeded by the bound challenge seed."""
-    return _epoch.challenge_indices(
-        bytes(challenge_seed), challenge_count, [(range_lo, range_hi)])
+    hash-counter rejection sampling WITHOUT replacement over the
+    transcript range, seeded by the bound challenge seed (v0.6
+    audit H3). Distinct indices only — a sample with duplicates
+    would let one leaf answer several sample slots and amplify
+    /challenge response bandwidth. Raises CensusError unless
+    0 <= challenge_count <= range size. (epoch.challenge_indices
+    remains the settlement sampler; this is the possession sample,
+    and peer.py verifies wire indices against exactly this.)"""
+    _check_int("range_lo", range_lo, 0, _transport.MAX_LEAVES_PER_FILE)
+    _check_int("range_hi", range_hi, 0, _transport.MAX_LEAVES_PER_FILE)
+    if range_hi <= range_lo:
+        raise CensusError("sample range must be non-empty")
+    size = range_hi - range_lo
+    _check_int("challenge_count", challenge_count, 0,
+               min(MAX_CHALLENGE_COUNT, size))
+    if not isinstance(challenge_seed, (bytes, bytearray)) \
+            or not challenge_seed:
+        raise CensusError("challenge_seed must be non-empty bytes")
+    # Rejection bound kills modulo bias; duplicate ranks are
+    # skipped and the counter advances, so the sample is a
+    # deterministic function of (seed, count, range) in any
+    # language that can SHA-256.
+    limit = (1 << 256) - ((1 << 256) % size)
+    out, seen, counter = [], set(), 0
+    while len(out) < challenge_count:
+        digest = hashlib.sha256(
+            _SAMPLE_DOMAIN + _lp(challenge_seed)
+            + counter.to_bytes(8, "big")).digest()
+        counter += 1
+        value = int.from_bytes(digest, "big")
+        if value >= limit:
+            continue
+        idx = range_lo + (value % size)
+        if idx in seen:
+            continue
+        seen.add(idx)
+        out.append(idx)
+    return out
 
 
 def _norm_responses(responses, challenge_count, range_lo, range_hi):
     """Validate + normalize response tuples, or None if malformed.
     Bounds: exactly challenge_count responses, leaf <= LEAF_SIZE,
-    proof <= MAX_PROOF_LENGTH 32-byte hashes, index inside range."""
+    proof <= MAX_PROOF_LENGTH 32-byte hashes, index inside range,
+    indices DISTINCT (H3: one leaf must not answer several slots)."""
     if not isinstance(responses, (list, tuple)) \
             or len(responses) != challenge_count:
         return None
     out = []
+    seen = set()
     for r in responses:
         try:
             idx, leaf, proof = r
         except (TypeError, ValueError):
             return None
         if not isinstance(idx, int) or isinstance(idx, bool) \
-                or not range_lo <= idx < range_hi:
+                or not range_lo <= idx < range_hi or idx in seen:
             return None
+        seen.add(idx)
         if not isinstance(leaf, (bytes, bytearray)) \
                 or len(leaf) > LEAF_SIZE:
             return None
@@ -408,26 +495,97 @@ def possession_attestation_payload(peer, artifact_id, file_index,
     return h.digest()
 
 
+def possession_holder_payload(peer, artifact_id, file_index,
+                              range_lo, range_hi, challenge_seed,
+                              challenge_count, holder_nonce,
+                              holder_issued_at, holder_expires_at,
+                              responses_digest):
+    """Canonical bytes the HOLDER signs (H1): binds the responses
+    digest to this peer identity, artifact, file, range, challenge
+    seed, challenger nonce, and the short issue window. This is
+    the exact payload peer.py signs on the wire and the census
+    re-verifies under the PeerId — one definition, no drift."""
+    h = hashlib.sha256()
+    h.update(_HOLDER_DOMAIN)
+    for field in (peer, artifact_id, challenge_seed, holder_nonce,
+                  responses_digest):
+        h.update(_lp(field))
+    for v in (file_index, range_lo, range_hi, challenge_count,
+              holder_issued_at, holder_expires_at):
+        h.update(int(v).to_bytes(8, "big"))
+    return h.digest()
+
+
+def _holder_binding_ok(peer, artifact_id, file_index, range_lo,
+                       range_hi, seed, challenge_count, verified_at,
+                       nonce, issued_at, expires_at, signature,
+                       responses_digest):
+    """Holder-binding check shared by mint and verify: nonce shape,
+    window shape (positive, <= MAX_HOLDER_WINDOW_SECONDS),
+    verified_at INSIDE the signed window, and the signature valid
+    under the Ed25519 key the holder PeerId derives from."""
+    if not isinstance(nonce, (bytes, bytearray)) \
+            or not 16 <= len(nonce) <= 64:
+        return False
+    if not isinstance(signature, (bytes, bytearray)) \
+            or len(signature) != 64:
+        return False
+    for v in (issued_at, expires_at, verified_at):
+        if not isinstance(v, int) or isinstance(v, bool) \
+                or not 0 <= v <= MAX_EPOCH:
+            return False
+    if not issued_at <= verified_at <= expires_at:
+        return False
+    if not 0 < expires_at - issued_at <= MAX_HOLDER_WINDOW_SECONDS:
+        return False
+    try:
+        pubkey = _transport.pubkey_from_peer_id(bytes(peer))
+    except _transport.TransportError:
+        return False            # peer is not a holder identity at all
+    payload = possession_holder_payload(
+        peer, artifact_id, file_index, range_lo, range_hi, seed,
+        challenge_count, bytes(nonce), issued_at, expires_at,
+        responses_digest)
+    return _transport.ed25519_verify(pubkey, payload, bytes(signature))
+
+
 def build_possession_transcript(peer, artifact_id, file_index, range_lo,
                                 range_hi, *, epoch_seed, challenge_count,
                                 verified_at, ttl, responses=None,
                                 responses_digest=None,
                                 challenger_identity=None, file_root=None,
-                                file_leaf_count=None):
-    """Mint an AUTHENTICATED transcript. Supply either:
+                                file_leaf_count=None,
+                                holder_identity=None, holder_nonce=None,
+                                holder_issued_at=None,
+                                holder_expires_at=None,
+                                holder_signature=None):
+    """Mint a HOLDER-BOUND, AUTHENTICATED transcript (H1).
+
+    Holder binding is mandatory: supply either `holder_identity`
+    (a transport.PeerIdentity whose peer_id IS `peer`; it signs
+    here — nonce/window default to a fresh nonce and a window
+    opening at verified_at) or a wire-collected
+    `holder_signature` + `holder_nonce` + `holder_issued_at` +
+    `holder_expires_at` (the observer path). verified_at must lie
+    inside the signed window. Without the holder's key this
+    builder cannot mint evidence for that peer, however well the
+    caller knows the epoch seed and the public leaves.
+
+    Responses authentication: supply either:
       * `responses` — the sampled (index, leaf, proof) tuples; the
         digest is computed from them (a supplied responses_digest
         must match it exactly), indices must equal the deterministic
-        sample, and if file_root/file_leaf_count are given every
-        proof is verified here too; or
+        distinct sample, and if file_root/file_leaf_count are given
+        every proof is verified here too; or
       * `responses_digest` + `challenger_identity` (a
         transport.PeerIdentity) — the challenger signs an
         attestation over the digest of responses it verified.
     A bare arbitrary digest with neither responses nor a challenger
     signature is refused at mint time, and counts for nothing at
     census time even if hand-constructed. challenge_count must be
-    >= MIN_CHALLENGE_COUNT, and a challenger attesting for its own
-    peer id (self-attestation) is refused at mint time."""
+    >= MIN_CHALLENGE_COUNT and <= range size, ttl <=
+    MAX_TRANSCRIPT_TTL (15 min), and a challenger attesting for
+    its own peer id (self-attestation) is refused at mint time."""
     _check_int("verified_at", verified_at, 0, MAX_EPOCH)
     _check_int("ttl", ttl, 1, MAX_TRANSCRIPT_TTL)
     seed = possession_challenge_seed(
@@ -481,20 +639,78 @@ def build_possession_transcript(peer, artifact_id, file_index, range_lo,
             challenge_count, verified_at, verified_at + ttl, digest)
         pubkey = challenger_identity.pubkey
         signature = challenger_identity.sign(payload)
+    # Holder binding (H1): resolve nonce/window/signature, then
+    # verify exactly as the census will — a transcript this builder
+    # mints must be evidence, never builder-asserted.
+    if holder_identity is not None:
+        if bytes(peer) != holder_identity.peer_id:
+            raise CensusError(
+                "holder_identity does not match peer: refusing to "
+                "mint custody evidence for another identity")
+        if holder_signature is not None:
+            raise CensusError(
+                "supply holder_identity or holder_signature, not both")
+        import secrets as _secrets
+        nonce = _secrets.token_bytes(32) if holder_nonce is None \
+            else bytes(holder_nonce)
+        issued_at = verified_at if holder_issued_at is None \
+            else holder_issued_at
+        expires_at = issued_at + DEFAULT_HOLDER_WINDOW_SECONDS \
+            if holder_expires_at is None else holder_expires_at
+        holder_sig = holder_identity.sign(possession_holder_payload(
+            peer, artifact_id, file_index, range_lo, range_hi, seed,
+            challenge_count, nonce, issued_at, expires_at, digest))
+    elif holder_signature is not None:
+        if holder_nonce is None or holder_issued_at is None \
+                or holder_expires_at is None:
+            raise CensusError(
+                "holder_signature requires holder_nonce + "
+                "holder_issued_at + holder_expires_at")
+        nonce = bytes(holder_nonce)
+        issued_at, expires_at = holder_issued_at, holder_expires_at
+        holder_sig = bytes(holder_signature)
+    else:
+        raise CensusError(
+            "holder binding required: supply holder_identity or a "
+            "wire-collected holder_signature (seed knowledge + "
+            "public leaves must not forge custody)")
+    if not _holder_binding_ok(
+            peer, artifact_id, file_index, range_lo, range_hi, seed,
+            challenge_count, verified_at, nonce, issued_at,
+            expires_at, holder_sig, digest):
+        raise CensusError(
+            "holder signature does not verify under the peer "
+            "identity, or verified_at is outside the signed window")
     return PossessionTranscript(
         peer=bytes(peer), artifact_id=bytes(artifact_id),
         file_index=file_index, range_lo=range_lo, range_hi=range_hi,
         challenge_seed=seed, challenge_count=challenge_count,
         verified_at=verified_at, expires_at=verified_at + ttl,
-        responses_digest=digest, responses=norm,
+        responses_digest=digest,
+        holder_nonce=nonce, holder_issued_at=issued_at,
+        holder_expires_at=expires_at, holder_signature=holder_sig,
+        responses=norm,
         challenger_pubkey=pubkey, challenger_signature=signature)
 
 
 def _transcript_authenticated(t, file_roots, file_leaf_counts,
                               trusted_challengers):
-    """True iff at least one authentication path verifies, and every
-    path present verifies. Response data needs the file root;
-    attestation needs the challenger on the allowlist."""
+    """True iff holder binding verifies AND at least one responses
+    authentication path verifies, and every path present verifies.
+    Response data needs the file root; attestation needs the
+    challenger on the allowlist."""
+    # Holder binding first (H1): no holder signature under the
+    # PeerId, no evidence — however genuine the leaves, however
+    # well the presenter knows the epoch seed.
+    if not _holder_binding_ok(
+            t.peer, t.artifact_id, t.file_index, t.range_lo,
+            t.range_hi, t.challenge_seed, t.challenge_count,
+            t.verified_at, getattr(t, "holder_nonce", b""),
+            getattr(t, "holder_issued_at", 0),
+            getattr(t, "holder_expires_at", 0),
+            getattr(t, "holder_signature", b""),
+            bytes(t.responses_digest)):
+        return False
     has_responses = bool(getattr(t, "responses", ()))
     has_attestation = bool(getattr(t, "challenger_pubkey", b"")
                            or getattr(t, "challenger_signature", b""))
@@ -555,10 +771,12 @@ def _transcript_authenticated(t, file_roots, file_leaf_counts,
 
 def transcript_valid(t, artifact_id, epoch_seed, now, file_roots=None,
                      file_leaf_counts=None, trusted_challengers=()):
-    """Binding + freshness + AUTHENTICATION check for one transcript.
-    Never raises: malformed, mis-bound, zero-count, future, stale,
-    or unauthenticated (bare/forged digest, unlisted challenger)
-    transcripts are simply not evidence."""
+    """Holder binding + seed binding + freshness + AUTHENTICATION
+    check for one transcript. Never raises: malformed, mis-bound,
+    zero-count, future, stale, over-long-TTL (>15 min), missing/
+    forged holder signature, verified_at outside the signed
+    window, or unauthenticated (bare/forged digest, unlisted
+    challenger) transcripts are simply not evidence."""
     try:
         if not isinstance(t, PossessionTranscript):
             return False
@@ -571,10 +789,18 @@ def transcript_valid(t, artifact_id, epoch_seed, now, file_roots=None,
             return False
         _check_int("verified_at", t.verified_at, 0, MAX_EPOCH)
         _check_int("expires_at", t.expires_at, 0, MAX_EPOCH)
-        # Strength floor, checked before seed binding so a low-count
-        # transcript is not evidence however it was constructed.
+        # Strength floor + range-size cap, checked before seed
+        # binding so a low/over-count transcript is not evidence
+        # however it was constructed.
+        _check_int("range_lo", t.range_lo, 0,
+                   _transport.MAX_LEAVES_PER_FILE)
+        _check_int("range_hi", t.range_hi, 0,
+                   _transport.MAX_LEAVES_PER_FILE)
+        if t.range_hi <= t.range_lo:
+            return False
         _check_int("challenge_count", t.challenge_count,
-                   MIN_CHALLENGE_COUNT, MAX_CHALLENGE_COUNT)
+                   MIN_CHALLENGE_COUNT,
+                   min(MAX_CHALLENGE_COUNT, t.range_hi - t.range_lo))
         if not t.verified_at <= now < t.expires_at:
             return False
         if t.expires_at - t.verified_at > MAX_TRANSCRIPT_TTL:
@@ -688,7 +914,11 @@ class Census:
         self.rejected = rejected              # envelopes refused upstream
         self._keys_by_peer = dict(keys_by_peer or {})
         self.possession_transcripts = tuple(possession_transcripts)
-        self.challenge_epoch_seed = challenge_epoch_seed
+        # Seed material is verification input, never a public
+        # attribute (H1): publishing it before transcript expiry
+        # would let anyone compute future samples. Callers who
+        # supplied it already know it; nobody reads it back here.
+        self._challenge_epoch_seed = challenge_epoch_seed
         # Custody authentication inputs: file Merkle roots (list by
         # file_index or {file_index: root}) for re-verifying carried
         # challenge responses, and the challenger pubkey allowlist
@@ -757,14 +987,18 @@ class Census:
         """Per-segment effective count over holders who EACH carry
         (a) a non-empty observer diversity key — no hint / private /
         relay hints count for nothing here, however many PeerIds
-        share them — and (b) a fresh AUTHENTICATED possession
-        transcript covering the segment (carried responses
-        re-verified against file_roots, or an allowlisted
-        challenger attestation; a bare responses_digest never
-        counts). Returns {(file_index, lo, hi): verified_effective}."""
+        share them — and (b) fresh HOLDER-BOUND possession
+        transcript(s) whose ranges UNION-cover the segment (v0.6
+        audit L1: a holder challenged over [0,32) and [32,64)
+        covers a [0,64) segment; requiring one transcript to span
+        it whole under-counted honest multi-range holders).
+        Carried responses are re-verified against file_roots, or
+        an allowlisted challenger attestation is checked; a bare
+        responses_digest never counts.
+        Returns {(file_index, lo, hi): verified_effective}."""
         transcripts = self.possession_transcripts \
             if transcripts is None else transcripts
-        epoch_seed = self.challenge_epoch_seed \
+        epoch_seed = self._challenge_epoch_seed \
             if epoch_seed is None else epoch_seed
         file_roots = self.file_roots if file_roots is None else file_roots
         trusted_challengers = self.trusted_challengers \
@@ -775,15 +1009,33 @@ class Census:
                      file_roots=file_roots,
                      file_leaf_counts=self.file_leaf_counts,
                      trusted_challengers=trusted_challengers)]
+        # (peer, file_index) -> sorted transcript ranges, for union
+        # coverage checks per segment.
+        ranges_by_holder = {}
+        for t in valid:
+            ranges_by_holder.setdefault(
+                (t.peer, t.file_index), []).append(
+                (t.range_lo, t.range_hi))
+        for ranges in ranges_by_holder.values():
+            ranges.sort()
+
+        def union_covers(peer, fi, lo, hi):
+            covered_to = lo
+            for rlo, rhi in ranges_by_holder.get((peer, fi), ()):
+                if rlo > covered_to:
+                    break           # gap: union does not cover
+                covered_to = max(covered_to, rhi)
+                if covered_to >= hi:
+                    return True
+            return covered_to >= hi
+
         out = {}
         for fi, segs in self._segments.items():
             for seg in segs:
                 counted = [
                     peer for peer in seg.holders
                     if self._keys_by_peer.get(peer)
-                    and any(t.peer == peer and t.file_index == fi
-                            and t.range_lo <= seg.lo
-                            and t.range_hi >= seg.hi for t in valid)]
+                    and union_covers(peer, fi, seg.lo, seg.hi)]
                 out[(fi, seg.lo, seg.hi)] = effective_count(
                     counted, self._keys_by_peer)
         return out
@@ -791,17 +1043,21 @@ class Census:
     def in_custody(self, target=DEFAULT_TARGET, now=None,
                    transcripts=None, epoch_seed=None, file_roots=None,
                    trusted_challengers=None):
-        """Custody EVIDENCE predicate (H2): every chunk's effective
-        count over holders with a real observer diversity key AND a
-        fresh authenticated possession transcript (seed-bound,
-        challenge_count >= MIN_CHALLENGE_COUNT, responses
-        re-verified or challenger
-        allowlisted) reaches target. Fails closed: no transcripts,
+        """Custody EVIDENCE predicate (H2 + H1): every chunk's
+        effective count over holders with a real observer diversity
+        key AND fresh holder-bound possession transcript(s)
+        union-covering the chunk (holder signature verified under
+        the PeerId, verified_at inside the signed window,
+        seed-bound, challenge_count >= MIN_CHALLENGE_COUNT,
+        responses re-verified or challenger allowlisted, TTL
+        <= 15 min) reaches target. Fails closed: no transcripts,
         no epoch seed, no `now`, no file roots / challenger
         allowlist to authenticate against, stale/mis-bound/
-        zero-count/forged-digest transcripts, holders with absent/
-        private/relay hints, or seven empty/fabricated identities
-        all return False. Raw/arithmetic custody is
+        zero-count/forged-digest/unholder-signed transcripts —
+        including transcripts forged from a known epoch seed +
+        public leaves for never-challenged identities — holders
+        with absent/private/relay hints, or seven empty/fabricated
+        identities all return False. Raw/arithmetic custody is
         arithmetic_in_custody(), deliberately named so it cannot be
         mistaken for this."""
         _check_target(target)
@@ -809,7 +1065,7 @@ class Census:
             return False
         transcripts = self.possession_transcripts \
             if transcripts is None else transcripts
-        epoch_seed = self.challenge_epoch_seed \
+        epoch_seed = self._challenge_epoch_seed \
             if epoch_seed is None else epoch_seed
         if not transcripts or epoch_seed is None:
             return False

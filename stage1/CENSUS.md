@@ -5,12 +5,13 @@ H1/H5 applied 2026-12-16; H2 custody-evidence fix applied 2026-12-16;
 FINAL2 gate G1 + transcript LOWs applied 2026-12-16; FINAL3 gate
 H3-1 bare-string dispatch fix applied 2026-12-16; FINAL4 gate
 H4-1 bare-token allowlist fix applied 2026-12-16) **+ live
-observer/challenger (protocol 0.6 lane C, 2026-12-17)**.
+observer/challenger (protocol 0.6 lane C, 2026-12-17) + v0.6 audit
+fixes H1/H2/H3/M3/L1/L2 (2026-12-17)**.
 `protocol/census.py` implements and tests the census/repair math in
 dependency-free Python; `protocol/tests/test_census.py` checks it against
-ground truth in a controlled swarm (39 tests).
+ground truth in a controlled swarm (43 tests).
 `protocol/observer.py` now feeds it live evidence over the HTTP peer
-stub (`protocol/tests/test_observer.py`, 16 tests): socket-measured
+stub (`protocol/tests/test_observer.py`, 30 tests): socket-measured
 observed IPs, signed-statement ingestion, and fresh seed-bound
 possession challenges (`POST /challenge` in `protocol/peer.py`)
 minting response-carrying transcripts. A two-node localhost demo
@@ -29,12 +30,21 @@ peers on real addresses has been taken yet.
 > private-IP + DNS hint, or a special-use-IP hint count for
 > nothing — absence of diversity evidence is not perfect
 > diversity, and fabricated diversity counts for nothing) **and** a
-> fresh **authenticated** possession transcript: the sampled
-> leaf+proof responses re-verified by the census against the file
+> fresh **holder-bound** possession transcript (v0.6 audit H1):
+> the holder's own signature + challenger nonce + signed issue
+> window carried in the transcript and re-verified by the census
+> under the PeerId, with `verified_at` inside that window, **plus**
+> the sampled leaf+proof responses re-verified against the file
 > root with `responses_digest` recomputed over them, or a
-> challenger attestation signed by an allowlisted key. A transcript
-> minted with an arbitrary digest and no challenge ever run fails,
-> as do seven empty or fabricated identities. The claims-only arithmetic predicate survives under the
+> challenger attestation signed by an allowlisted key. Knowing the
+> epoch seed and the public leaves forges nothing without each
+> holder's key — seven never-challenged identities fail custody
+> even with the seed known (regression probe in `test_census.py`).
+> The seed is not public API and is revealable only after the
+> round's transcripts expire; transcript TTL is capped at
+> 15 minutes. A transcript minted with an arbitrary digest and no
+> challenge ever run fails, as do seven empty or fabricated
+> identities. The claims-only arithmetic predicate survives under the
 > honest name `arithmetic_in_custody()` for simulation/repair sizing;
 > it is not custody evidence and must not be quoted as such. The live
 > observer/challenger feeding real hints and transcripts now exists
@@ -47,14 +57,34 @@ fetches each peer's signed provider statement
 (`GET /statement/<artifactId>`), records the remote IP from the socket
 that served it (never statement addrs, payout, `/have`, or forwarding
 headers — self-reported data mints nothing), challenges every claimed
-range (`POST /challenge`: seed + sampled indices + nonce + short issue
-window; leaf+proof responses signed by the holder identity over the
-bound digest), verifies proofs against the manifest root, and returns
-census-ready inputs with per-endpoint/range failures named, never
-silently dropped. Seed discipline: the challenger's epoch seed is
-fresh CSPRNG material per round, secret until issuance, single-use
-per assignment — a public/predictable seed would let a peer pre-store
-exactly the sampled leaves. Replay is refused at the peer (a
+range (`POST /challenge`: seed + distinct sampled indices + nonce +
+short issue window; leaf+proof responses signed by the holder
+identity over the bound digest), verifies proofs against the
+manifest root, and returns census-ready inputs with
+per-endpoint/range failures named, never silently dropped.
+Challenges for the whole round are issued **simultaneously** —
+bounded parallelism (`max_parallel`, default 32), one shared seed
+window (10s default, 60s hard cap; measured honest localhost
+challenge ≈40ms at the default 8-leaf sample, ≈190ms at the
+64-leaf wire maximum, so 10s is ~50–250× headroom locally and
+~1.6 Mbit/s for the default sample on a slow link) — so one stored
+copy cannot serially serve seven identities across successive
+windows (H2). Every observer fetch carries a total wall-clock
+deadline per endpoint; slow-drip responses are killed at the
+deadline, not extended by per-read timeouts (M3; DNS resolution
+inside connect is the one phase stdlib cannot deadline — a
+hostname endpoint with a hanging resolver can exceed it, an
+IP-literal endpoint cannot). `/challenge`
+itself is DoS-bounded (H3): duplicate indices and count > range
+size refused, per-IP rate limit, per-IP + global concurrency caps,
+response size bound, and a replay registry with per-IP caps,
+expired eviction, and fair eviction at the global cap so one
+attacker cannot lock honest challengers out. Seed discipline: the
+challenger's epoch seed is fresh CSPRNG material per round, secret
+until issuance, single-use per assignment, never publishable
+before transcript expiry, and explicit zero/weak or reused seed
+material is refused (L2) — a public/predictable seed would let a
+peer pre-store exactly the sampled leaves. Replay is refused at the peer (a
 (seed, nonce) pair is answered once), at the challenger (accepted
 transcripts are registered; re-presentation fails), and by transcript
 expiry/seed binding in the census. A duplicate PeerId measured at
@@ -203,18 +233,21 @@ bare transcript assertion is not possession: `in_custody()` counts a
 holder only with (a) a non-empty observer diversity key — absent,
 private-IP, relay, DNS-only / private-IP + DNS, and special-use-IP
 hints produce no key and the holder counts for nothing, however
-genuine its transcript — and (b) a fresh
-**authenticated** possession transcript: challenge seed bound to
-(epoch seed material, artifact, peer, file, range, count) with
-length-prefixed fields, `challenge_count >= MIN_CHALLENGE_COUNT`
-(3, a `PROPOSED` floor against degenerate transcripts — a 1-leaf
-sample no longer satisfies custody for a large range; settlement
-may pin a higher count, never a lower one), within its TTL
-(≤ 24 h), covering the chunk's segment, **and** either carrying
+genuine its transcript — and (b) fresh **holder-bound** possession
+transcript(s): challenge seed bound to (epoch seed material,
+artifact, peer, file, range, count) with length-prefixed fields,
+`MIN_CHALLENGE_COUNT` (3) ≤ `challenge_count` ≤ range size with
+distinct sampled indices, within TTL (≤ 15 min, default and cap),
+whose ranges **union-cover** the chunk's segment (L1: split-range
+challenges count together; a gap does not), carrying the holder's
+signature + challenger nonce + signed issue window (≤ 60s) with
+`verified_at` inside that window, re-verified by the census under
+the key the PeerId derives from (H1) — **and** either carrying
 the sampled `(leaf_index, leaf, proof)` responses — which the
-census re-derives the sample for (`epoch.challenge_indices`),
-re-verifies against the caller-supplied file root, and recomputes
-`responses_digest` over, so a forged/arbitrary digest fails — or
+census re-derives the distinct sample for
+(`census.sampled_leaf_indices`), re-verifies against the
+caller-supplied file root, and recomputes `responses_digest`
+over, so a forged/arbitrary digest fails — or
 carrying a challenger attestation (Ed25519 signature over the
 canonical transcript payload including the digest) from a key on
 the caller's `trusted_challengers` allowlist. **Self-attestation
@@ -222,12 +255,19 @@ counts for nothing**: the attester must not be the holder
 (challenger PeerId/pubkey ≠ holder peer, enforced at mint and at
 verify), even if the holder's key is allowlisted. If both paths
 are present, both must verify. Stale, future, below-floor-count,
-self-attested, mis-bound
-(other peer/range/epoch-seed), unauthenticated, or
-unverifiable-without-root/allowlist transcripts count for nothing;
-no transcripts / no epoch seed / no `now` fails closed. The
-builder likewise refuses to mint a bare-digest, below-floor-count,
-or self-attested transcript.
+self-attested, mis-bound (other peer/range/epoch-seed),
+unauthenticated, **unholder-signed or wrong-key-signed**,
+`verified_at`-outside-the-signed-window, over-long-TTL, or
+unverifiable-without-root/allowlist transcripts count for
+nothing; no transcripts / no epoch seed / no `now` fails closed.
+The builder likewise refuses to mint a bare-digest,
+below-floor-count, self-attested, or unholder-bound transcript —
+seed knowledge plus public leaves cannot mint custody for a peer
+whose key the minter does not hold. The epoch seed itself is
+never public API (`Challenger`/`CensusInputs` expose only a
+fingerprint) and is revealable only after the round's transcripts
+expire; explicit zero/weak/periodic/sequential or reused seed
+material is refused at issuance (L2).
 
 A component of *n* contributes **√n** (`PROPOSED` exponent): 1→1.0,
 2→1.41, 4→2.0, 7→2.65, 49→7.0. Concave, so splitting one operator into
@@ -331,10 +371,27 @@ asserts end-to-end.
   is caller-supplied endpoints, no gossip/DHT crawl; (d) possession is
   proven at challenge instant from the challenged endpoint —
   fetch-on-demand inside the response window and verbatim relay of a
-  copied signed statement are bounded (unpredictable sample, short
-  window, duplicate-PeerId hint withholding, relay IP is what gets
-  diversity-credited), not eliminated; repeated unpredictable
-  challenges over time are the storage proof. Until a census is taken
+  copied signed statement are bounded, **not eliminated**, and the
+  residual is stated plainly (H2): the default sample is 8 leaves
+  (2 MiB) per identity, so seven identities answering
+  simultaneously inside the 10s window need only ~14 MiB of
+  aggregate serving — roughly 11 Mbit/s from one well-connected
+  copy, or a fast fetch of the sampled leaves from elsewhere in
+  the swarm. Simultaneity + the 10s window raise the bar from
+  "one copy, serially, at leisure" to "one copy with real
+  bandwidth, right now"; they do not prove seven stored copies.
+  Larger samples, shorter windows, and repeated unpredictable
+  challenges over time are the storage proof, and custody claims
+  must be read that way. Rounds with more challenge tasks than
+  `max_parallel` (default 32) queue the excess past the shared
+  window and record named failures rather than extending it —
+  split large rounds knowingly, since splitting re-opens serial
+  serving across rounds. Ranges smaller than
+  `MIN_CHALLENGE_COUNT` leaves cannot mint transcripts at all
+  (count is capped by range size), so a segment held only in
+  sub-3-leaf claims cannot reach custody. Duplicate-PeerId hint
+  withholding and relay-IP diversity crediting bound the relay
+  shape the same way: bounded, not eliminated. Until a census is taken
   over real peers on globally-routable addresses, `in_custody()` will
   (correctly) return False for every real artifact in production
   posture. Payment must never trust the arithmetic census directly,
@@ -348,8 +405,12 @@ asserts end-to-end.
   the arithmetic — hints are only as honest as the observer, and two
   observers will disagree (local view, below).
 - **Transcript trust boundary.** Response-carrying transcripts are
-  re-verified by the census itself (sample, proofs, digest), so no
-  challenger trust is needed on that path. Attestation-path
+  re-verified by the census itself (holder signature under the
+  PeerId, sample, proofs, digest), so no challenger trust is
+  needed on that path — and no seed secrecy either, after the
+  fact: a revealed-after-expiry seed plus public leaves still
+  cannot forge a holder signature. Seed secrecy before issuance
+  remains load-bearing against pre-storing the sample. Attestation-path
   transcripts trust the allowlisted challenger key to have verified
   responses before signing; a compromised or lazy allowlisted
   challenger defeats that path, which is why the allowlist is an
