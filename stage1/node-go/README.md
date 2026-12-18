@@ -1,6 +1,10 @@
-# stage1/node-go — ModelNet node skeleton (go-libp2p, ASSUMED)
+# stage1/node-go — ModelNet node (go-libp2p, ASSUMED)
 
-**Status:** skeleton, Lane 3 transport (2026-12-16). Design:
+**Status:** Lane 3 transport (2026-12-16) + protocol 0.6 lane A
+transport store wiring (2026-12-17): persistent slice store wired
+into the binary — it ingests, fetches, persists across restarts,
+and serves real bytes; `NOT_HAVE` is now the honest answer only
+for artifacts/leaves not held. Design:
 `../TRANSPORT.md`. Record formats: `../protocol/transport.py`
 (Python prototype, byte-pinned by cross-implementation test vectors
 here). Stage 0 contracts / freeze path: untouched.
@@ -15,8 +19,10 @@ here). Stage 0 contracts / freeze path: untouched.
 > prototype either way; only `internal/node` + `cmd/` would be
 > rewritten if Wolf picks Rust.
 
-**Claim discipline:** "node skeleton builds; two loopback hosts
-exchange a verified chunk; mesh not live." No NAT traversal between
+**Claim discipline:** "node builds; two loopback hosts fetch a
+whole artifact into persistent stores through verify-before-store,
+survive restart, and serve it back; mesh not live." No NAT
+traversal between
 real machines has been measured — that is the Lane 3 done-criterion
 (TRANSPORT.md §5/§7 step 5) and it is still owed. Do not claim
 otherwise anywhere public.
@@ -24,7 +30,14 @@ otherwise anywhere public.
 ## Layout
 
 ```
-cmd/modelnet-node/     binary: flags, identity load, host, NOT_HAVE sources
+cmd/modelnet-node/     binary: flags (-store/-ingest/-fetch/-oneshot),
+                       identity load, host, persistent store sources,
+                       publish-held-statements at startup
+internal/slicestore/   persistent slice store (== protocol/diskstore.py
+                       layout/semantics): manifest validation/build,
+                       verify-before-store, restart re-verify +
+                       quarantine, quota, ingest, single-peer fetch,
+                       have-statement signing from held ranges
 internal/identity/     Ed25519 identity, libp2p PeerId derivation, base58btc,
                        seed-file keystore (0600 in 0700 dir, symlink/perms
                        fail-closed, fsynced; optional passphrase encryption)
@@ -74,6 +87,47 @@ Real (implemented + tested):
   manifest root (`LeafVerifier` interface for the slice-store lane
   to substitute); `AdmitManifest` likewise hash-gates. Poisoned-leaf
   and wrong-index tests assert the store is never touched.
+- **Persistent slice store** (`internal/slicestore`, 0.6 lane A) —
+  implements `LeafSource`/`ManifestSource`/`HaveSource` +
+  `VerifiedStore`/`ManifestStore`, mirroring
+  `protocol/diskstore.py` layout and semantics (a store dir written
+  by Python loads in Go and vice versa — verified both ways
+  2026-12-17; Go adds only a `have-seq` file Python ignores).
+  Manifest validation/build byte-identical to `manifest.py`
+  (caps, Windows-reserved/trailing-dot/colon/control-char path
+  rules, case/NFC collision aliasing, canonical re-encode check;
+  pinned Python vector). Store re-verifies proof + exact leaf
+  length itself (defense in depth behind `AdmitChunk`). Restart
+  re-validates fail-closed: manifest must hash to its directory
+  name or the whole artifact quarantines; leaves trust only a
+  re-verifying persisted proof or a complete root-verified hash
+  list; corrupt meta recovers from the manifest; symlinks below
+  the store root are never followed (leaf/manifest/artifact-dir/
+  quarantine-dir cases tested, targets untouched); atomic writes
+  (O_EXCL tmp + fsync + rename + fsync dir), unique quarantine
+  destinations, 0700/0600 tightening, tmp cleanup, optional disk
+  quota refused before mutation (over-quota data still loads and
+  serves), artifact-count cap. Leaves read from disk and
+  proof-re-verified on every serve (corruption after load →
+  `NOT_HAVE` + quarantine); held index is a sparse bitmap, so RAM
+  follows leaves held, never manifest-claimed leafCounts.
+  `hashes.bin` entries append (36 B) instead of Python's whole-list
+  rewrite per leaf — arrival order, both decoders accept it.
+  Binary: `-store` (default `~/.modelnet/store`),
+  `-store-quota-bytes`, `-ingest <file>` (repeatable, one artifact,
+  streamed two-pass), `-fetch <artifactIdHex>` from the first
+  `-bootstrap` peer (`-fetch-max-bytes` cap, default 1 GiB;
+  resume skips held leaves), `-oneshot`. Held statements publish
+  (gossip + DHT, small manifests to DHT) at startup and after
+  ingest/fetch; publish failure is logged, never fatal (a first
+  node with an empty routing table cannot DHT-publish — expected).
+  Have statements sign only actually-held ranges (subset claim if
+  fragmentation exceeds the 1024-range cap), cached per artifact
+  (no sign/write per `/have` request), seq monotonic across
+  restarts via persisted `have-seq`. Two-node loopback test:
+  ingest → publish → whole-artifact fetch into the client's
+  persistent store → both stores restart → chunk served back,
+  reconstruction byte-identical.
 - **libp2p host** — TCP + QUIC, Noise XX (`/noise`), yamux
   (`/yamux/1.0.0`), identify + ping (stock), stream handlers for
   the three application protocols (uvarint length-prefixed frames,
@@ -143,9 +197,21 @@ Real (implemented + tested):
 
 Stub / not yet / honest gaps:
 
-- **No slice store wired.** The binary serves `NOT_HAVE` for
-  everything (`emptySources` in `main.go`). Persistence is the
-  diskstore lane's; handlers take source interfaces for it.
+- **Fetch is single-bootstrap-peer.** `-fetch` pulls from the first
+  `-bootstrap` peer only; discovery-driven multi-peer piece
+  selection (find providers, parallel ranges, peer scoring) is not
+  built. The store is single-process (no inter-process locking —
+  two nodes must not share one `-store` dir), quota accounting is
+  cached after the load scan (external mutation recounted only at
+  restart), and there is no encryption at rest for stored bytes.
+  A statement spanning >512 record keys (e.g. one range over a
+  >512 GiB file) still serves over `/have` but its DHT publish leg
+  is refused by the per-peer key cap and logged. Statements
+  publish at startup and after ingest/fetch only — no periodic
+  republish loop yet, so DHT/gossip records expire (24 h TTL) on a
+  long-running node even though `/have` keeps serving fresh ones;
+  a node that starts alone gossip-announces only until restart or
+  the next ingest/fetch (empty routing table at publish time).
 - **NAT traversal unmeasured.** Relay/DCUtR/AutoNAT are configured,
   not proven. No two-residential-NAT hole-punch measurement, no
   relay reservation exercised against a public relay. Lane 3
@@ -237,10 +303,13 @@ go vet ./...
 go test ./...          # unit + two-node loopback; DHT test retries ~20s max
 go run ./cmd/modelnet-node -help
 go run ./cmd/modelnet-node \
-  -listen /ip4/127.0.0.1/tcp/4001,/ip4/127.0.0.1/udp/4001/quic-v1
-# second node, bootstrapped from the first's printed listen addr:
+  -listen /ip4/127.0.0.1/tcp/4001,/ip4/127.0.0.1/udp/4001/quic-v1 \
+  -ingest /path/to/model.bin        # publish; prints artifactId
+# second node (own identity/store), fetch from the first:
 go run ./cmd/modelnet-node -listen /ip4/127.0.0.1/tcp/4002 \
-  -bootstrap /ip4/127.0.0.1/tcp/4001/p2p/<peerId-from-first-node>
+  -identity ~/.modelnet2/identity.seed -store ~/.modelnet2/store \
+  -bootstrap /ip4/127.0.0.1/tcp/4001/p2p/<peerId-from-first-node> \
+  -fetch <artifactIdHex-from-first-node>
 ```
 
 Identity seed defaults to `~/.modelnet/identity.seed` (created
@@ -255,8 +324,9 @@ Relay service (public nodes only):
 ## Next steps (TRANSPORT.md §7)
 
 1. **Wolf: lock node stack** (go-libp2p assumed above).
-2. Wire slice store (diskstore lane) into handlers + `VerifiedStore`;
-   two-node local chunk fetch against persistent store.
+2. ~~Wire slice store into handlers + `VerifiedStore`~~ — done
+   2026-12-17 (0.6 lane A, `internal/slicestore`). Next on this
+   lane: discovery-driven multi-peer fetch.
 3. Pin `/have` framing + gossip payload schemas in `transport.py`;
    validators + rate limits + scoring for remaining topics.
 4. Decide literal-vs-derived keyspace keys; observer-measured
