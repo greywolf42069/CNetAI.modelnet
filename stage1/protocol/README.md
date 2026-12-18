@@ -84,6 +84,9 @@ protocol/
   manifest.py   schema v1, caps/path validation, CLI
   slices.py     slice store, possession challenges
   diskstore.py  persistent on-disk slice store (restart-surviving, fail-closed)
+  observer.py   live census observer + possession challenger (0.6 lane C):
+                socket-measured IPs, signed-statement ingestion, fresh
+                seed-bound /challenge transcripts feeding census custody
   transport.py  Lane 3 record formats: Ed25519 identity/PeerId, signed
                 provider statements, DHT record keying/store, wire codecs
   peer.py       HTTP node + client + gossip stub (v0.1 transport)
@@ -97,9 +100,10 @@ demo.py         end-to-end scenario
 - Leaf hash lists are transferred in full (`/hashes`) so partial nodes can
   serve proofs — fine at demo scale, needs a hash-tree/rsync-style structure
   at production scale.
-- Challenges are deterministic per seed; a real deployment wants verifier-
-  supplied fresh randomness (it has it — the seed — but no nonce/mono
-  ordering) and economic slashing wired to the contract side.
+- Slice-store challenges are deterministic per seed; the live challenger
+  (`observer.py`) supplies fresh secret seed material per census round
+  plus a per-challenge nonce, single-use assignments, and replay
+  refusal. Economic slashing wired to the contract side does not exist.
 - HTTP responses are unauthenticated; integrity comes solely from merkle
   verification, which is by design, but traffic is plaintext.
 - `fetch_and_store` aborts mid-range on a bad chunk; partially fetched ranges

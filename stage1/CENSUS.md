@@ -4,10 +4,20 @@
 H1/H5 applied 2026-12-16; H2 custody-evidence fix applied 2026-12-16;
 FINAL2 gate G1 + transcript LOWs applied 2026-12-16; FINAL3 gate
 H3-1 bare-string dispatch fix applied 2026-12-16; FINAL4 gate
-H4-1 bare-token allowlist fix applied 2026-12-16).
+H4-1 bare-token allowlist fix applied 2026-12-16) **+ live
+observer/challenger (protocol 0.6 lane C, 2026-12-17)**.
 `protocol/census.py` implements and tests the census/repair math in
 dependency-free Python; `protocol/tests/test_census.py` checks it against
 ground truth in a controlled swarm (39 tests).
+`protocol/observer.py` now feeds it live evidence over the HTTP peer
+stub (`protocol/tests/test_observer.py`, 16 tests): socket-measured
+observed IPs, signed-statement ingestion, and fresh seed-bound
+possession challenges (`POST /challenge` in `protocol/peer.py`)
+minting response-carrying transcripts. A two-node localhost demo
+reaches `in_custody(target=1)` for an honest holder — under an
+explicit, default-off `local_test_mode` (loopback IPs mint no
+diversity key in production posture; see §6). No census over real
+peers on real addresses has been taken yet.
 
 > **CUSTODY EVIDENCE (gate H2, fixed).** Diversity comes **only** from
 > observer-measured hints (observed connection address / ASN / operator
@@ -26,20 +36,44 @@ ground truth in a controlled swarm (39 tests).
 > minted with an arbitrary digest and no challenge ever run fails,
 > as do seven empty or fabricated identities. The claims-only arithmetic predicate survives under the
 > honest name `arithmetic_in_custody()` for simulation/repair sizing;
-> it is not custody evidence and must not be quoted as such. What does
-> not exist yet is the live observer/challenger feeding real hints and
-> transcripts (§6).
+> it is not custody evidence and must not be quoted as such. The live
+> observer/challenger feeding real hints and transcripts now exists
+> (`protocol/observer.py`, 0.6 lane C) over the HTTP stub; its honest
+> limits are §6.
 
-**What does not exist yet:** a live census. No gossip collection, no DHT
-crawl, no job announcement on `/modelnet/1/jobs`, no escrow, no bond, no
-payment. The inputs are provider statements as pinned by Lane 3
-(`protocol/transport.py`) — signed *claims*, not proof of possession.
-Claim discipline: "census arithmetic matches ground truth in a controlled
-swarm; a simulated repair job fills an under-replicated range," never
-"the network maintains 7 replicas," until a real artifact's census is
-taken over real peers and a real repair fills a real range (the Lane 4
-done-criterion, PROTOCOL_ROADMAP). Stage 0 contracts and frontend are
-untouched; this is Stage 1 construction, off the freeze path.
+**What exists now (0.6 lane C):** a live observer/challenger over the
+HTTP peer stub. `Observer.census_round(endpoints, manifest_bytes)`
+fetches each peer's signed provider statement
+(`GET /statement/<artifactId>`), records the remote IP from the socket
+that served it (never statement addrs, payout, `/have`, or forwarding
+headers — self-reported data mints nothing), challenges every claimed
+range (`POST /challenge`: seed + sampled indices + nonce + short issue
+window; leaf+proof responses signed by the holder identity over the
+bound digest), verifies proofs against the manifest root, and returns
+census-ready inputs with per-endpoint/range failures named, never
+silently dropped. Seed discipline: the challenger's epoch seed is
+fresh CSPRNG material per round, secret until issuance, single-use
+per assignment — a public/predictable seed would let a peer pre-store
+exactly the sampled leaves. Replay is refused at the peer (a
+(seed, nonce) pair is answered once), at the challenger (accepted
+transcripts are registered; re-presentation fails), and by transcript
+expiry/seed binding in the census. A duplicate PeerId measured at
+multiple endpoints with conflicting diversity loses its hint (copied
+statement / relay shape).
+
+**What does not exist yet:** a census over real peers on real
+addresses, gossip collection, a DHT crawl, job announcement on
+`/modelnet/1/jobs`, escrow, bond, or payment. Peer discovery is still
+"the caller hands the observer endpoints." Claim discipline: "census
+arithmetic matches ground truth in a controlled swarm; a live
+observer/challenger over localhost mints transcripts the census
+accepts (custody at target=1 under explicit local_test_mode, since
+loopback mints no production diversity key); a simulated repair job
+fills an under-replicated range," never "the network maintains 7
+replicas," until a real artifact's census is taken over real peers
+and a real repair fills a real range (the Lane 4 done-criterion,
+PROTOCOL_ROADMAP). Stage 0 contracts and frontend are untouched; this
+is Stage 1 construction, off the freeze path.
 
 Basis: SPEC §5.1 (jobs + procurement clock), §5.5 (demand-responsive
 targets, census honesty), §5.7 (slice serving, per-chunk target, custody
@@ -284,16 +318,27 @@ asserts end-to-end.
 
 ## 6. Honest limits
 
-- **Evidence inputs do not exist live yet.** The census now *requires*
-  observer-measured hints and possession transcripts for custody, but
-  no live transport observer or challenger feeds them yet — in tests
-  they are constructed fixtures. Until Lane 3's node supplies observed
-  connection addresses/ASNs and §5.3 challenges produce transcripts,
-  `in_custody()` will (correctly) return False for every real artifact,
-  and only `arithmetic_in_custody()` / rarity / repair sizing — all
-  arithmetic over claims + whatever hints are supplied — are usable.
-  Payment must never trust the arithmetic census directly, only
-  verified transcripts behind it (SPEC §5.7).
+- **Evidence inputs exist live, over the HTTP stub only.** The census
+  *requires* observer-measured hints and possession transcripts for
+  custody, and `protocol/observer.py` (0.6 lane C) now feeds both from
+  live peers: socket-measured IPs and §5.3-style challenges minting
+  response-carrying transcripts. Honest bounds: (a) loopback/private
+  endpoints mint no diversity key, so localhost custody is reachable
+  only under the explicit, default-off `local_test_mode` (per-endpoint
+  operator hint, loopback only) and is test evidence, never production
+  custody — any local process can mint endpoints; (b) no ASN/operator
+  clustering is measured yet, only the observed IP; (c) peer discovery
+  is caller-supplied endpoints, no gossip/DHT crawl; (d) possession is
+  proven at challenge instant from the challenged endpoint —
+  fetch-on-demand inside the response window and verbatim relay of a
+  copied signed statement are bounded (unpredictable sample, short
+  window, duplicate-PeerId hint withholding, relay IP is what gets
+  diversity-credited), not eliminated; repeated unpredictable
+  challenges over time are the storage proof. Until a census is taken
+  over real peers on globally-routable addresses, `in_custody()` will
+  (correctly) return False for every real artifact in production
+  posture. Payment must never trust the arithmetic census directly,
+  only verified transcripts behind it (SPEC §5.7).
 - **Arithmetic counts remain claim-shaped.** Without observer hints,
   every claimant is a singleton component: fabricated holders inflate
   the arithmetic effective count, suppress repair jobs, and deflate

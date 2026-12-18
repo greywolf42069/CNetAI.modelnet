@@ -7,10 +7,30 @@ peer authentication, no NAT traversal — do not use beyond local/test networks.
 Endpoints:
   GET /have                         -> JSON {artifactIdHex: {fileIndex: [[s,e],...]}}
   GET /manifest/<artifactIdHex>     -> manifest CBOR bytes
+  GET /statement/<artifactIdHex>    -> signed provider-statement envelope
+                                       (transport.py; ranges = held ranges)
   POST /announce                    -> gossip stub: receive have-summary, propagate to peers
+  POST /challenge                   -> possession challenge (protocol 0.6):
+                                       JSON {seed, indices, nonce, window,
+                                       peerId, artifact, file, range} ->
+                                       CBOR [1, peerId, signature,
+                                       [[leafIndex, leaf, proof], ...]]
   GET /chunk/<artifactId>/<file>/<leaf> -> binary: len-prefixed leaf + proof encoding
 
 Client verifies every chunk against the manifest merkle root before storing.
+
+Challenge discipline (observer.py is the challenger): the sampled indices
+must equal epoch.challenge_indices(seed, count, [(lo, hi)]) — the same
+sample census transcripts re-derive — the challenge must be addressed to
+this node's own PeerId (an honest node never signs a challenge addressed
+to another identity), the issue window is short, and a (seed, nonce) pair
+is answered at most once: replaying a captured challenge request is
+refused 409. The response signature binds (peer, artifact, file, range,
+seed, nonce, window, responses digest) under the node identity key, so a
+response cannot be re-credited to another peer/artifact/range/time. It
+does NOT stop a relay that copies this node's signed statement and
+forwards challenges verbatim — that is bounded by the observer measuring
+the relay endpoint's IP for diversity, not by this endpoint (CENSUS.md).
 
 Hardening (v0.3 audit LOWs): every read is bounded — /announce bodies by
 MAX_ANNOUNCE_BYTES (Content-Length parsed strictly, oversize refused
@@ -21,14 +41,16 @@ carries a timeout. A held leaf whose proof cannot be produced is a clean
 409, never an uncaught handler exception.
 """
 
+import hashlib
 import json
 import math
 import threading
+import time
 import urllib.request
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import cbor_det, merkle
+from . import cbor_det, epoch, merkle, transport
 from .manifest import (decode_and_validate, artifact_id, ManifestError,
                        expected_leaf_length, MAX_MANIFEST_BYTES)
 from .merkle import LEAF_SIZE
@@ -42,6 +64,27 @@ MAX_CHUNK_RESPONSE_BYTES = LEAF_SIZE + MAX_PROOF_SIBLINGS * 33 + 64
 MAX_ANNOUNCE_RESPONSE_BYTES = 64 * 1024
 DEFAULT_TIMEOUT = 10.0
 ANNOUNCE_TIMEOUT = 5.0
+# Possession challenge wire bounds. The count cap is a bandwidth bound:
+# each response carries a full 256 KiB leaf, so an uncapped count is a
+# bandwidth-amplification dial. 64 leaves (16 MiB) is far above the
+# census transcript floor (MIN_CHALLENGE_COUNT=3) and the challenger's
+# default sample; settlement wanting a larger sample issues several
+# challenges over sub-ranges, never one giant one.
+MAX_CHALLENGE_WIRE_COUNT = 64
+MAX_CHALLENGE_REQUEST_BYTES = 64 * 1024
+MAX_CHALLENGE_RESPONSE_BYTES = (
+    MAX_CHALLENGE_WIRE_COUNT * (LEAF_SIZE + MAX_PROOF_SIBLINGS * 33) + 4096)
+# A challenge is a freshness proof: the issue window is short, and the
+# peer refuses windows that are expired, far-future, or over-long.
+MAX_CHALLENGE_WINDOW_SECONDS = 300
+CHALLENGE_CLOCK_SKEW_SECONDS = 60
+# Replay registry bound: (seed, nonce) pairs answered, kept until the
+# challenge window expires. Full-after-prune refuses new challenges
+# (fail closed) rather than growing without bound.
+MAX_SEEN_CHALLENGES = 8192
+
+_CHALLENGE_RESPONSES_DOMAIN = b"modelnet/1/challenge-responses\x00"
+_CHALLENGE_SIGNING_DOMAIN = b"modelnet/1/challenge-response-sig\x00"
 
 
 def _validate_timeout(timeout) -> float:
@@ -111,6 +154,94 @@ def decode_chunk_response(data: bytes):
     return obj[0], obj[1]
 
 
+def _lp(data):
+    data = bytes(data)
+    return len(data).to_bytes(8, "big") + data
+
+
+def challenge_responses_digest(peer_id, artifact_id, file_index,
+                               range_lo, range_hi, seed, nonce,
+                               responses) -> bytes:
+    """Commitment over the exact challenge responses, bound to the
+    assignment (peer, artifact, file, range, seed, nonce). The
+    challenger recomputes this; the peer signs over it."""
+    h = hashlib.sha256()
+    h.update(_CHALLENGE_RESPONSES_DOMAIN)
+    for field in (peer_id, artifact_id, seed, nonce):
+        h.update(_lp(field))
+    for v in (file_index, range_lo, range_hi, len(responses)):
+        h.update(int(v).to_bytes(8, "big"))
+    for idx, leaf, proof in responses:
+        h.update(int(idx).to_bytes(8, "big"))
+        h.update(_lp(leaf))
+        h.update(len(proof).to_bytes(8, "big"))
+        for node in proof:
+            h.update(_lp(node))
+    return h.digest()
+
+
+def challenge_signing_payload(peer_id, artifact_id, file_index,
+                              range_lo, range_hi, seed, nonce,
+                              issued_at, expires_at,
+                              responses_digest) -> bytes:
+    """Canonical bytes the holder signs: binds the responses digest to
+    this peer identity, artifact, file, range, seed, challenger nonce,
+    and issue window. A captured response cannot be re-credited to a
+    different peer/artifact/range or a later challenge."""
+    h = hashlib.sha256()
+    h.update(_CHALLENGE_SIGNING_DOMAIN)
+    for field in (peer_id, artifact_id, seed, nonce, responses_digest):
+        h.update(_lp(field))
+    for v in (file_index, range_lo, range_hi, issued_at, expires_at):
+        h.update(int(v).to_bytes(8, "big"))
+    return h.digest()
+
+
+def encode_challenge_response(peer_id: bytes, signature: bytes,
+                              responses) -> bytes:
+    responses = [(int(idx), bytes(leaf), list(proof))
+                 for idx, leaf, proof in responses]
+    if not 1 <= len(responses) <= MAX_CHALLENGE_WIRE_COUNT:
+        raise ValueError("challenge response count out of bounds")
+    for idx, leaf, proof in responses:
+        if idx < 0 or len(leaf) > LEAF_SIZE \
+                or len(proof) > MAX_PROOF_SIBLINGS \
+                or not all(isinstance(h, bytes) and len(h) == 32
+                           for h in proof):
+            raise ValueError("malformed challenge response entry")
+    return cbor_det.encode(
+        [1, bytes(peer_id), bytes(signature),
+         [[idx, leaf, proof] for idx, leaf, proof in responses]])
+
+
+def decode_challenge_response(data: bytes):
+    """-> (peer_id, signature, [(leaf_index, leaf, proof_tuple), ...]).
+    Strict shape/bounds; raises ValueError on anything malformed."""
+    if len(data) > MAX_CHALLENGE_RESPONSE_BYTES:
+        raise ValueError("challenge response too large")
+    obj = cbor_det.decode(data)
+    if (not isinstance(obj, list) or len(obj) != 4 or obj[0] != 1
+            or not isinstance(obj[1], bytes) or not obj[1]
+            or not isinstance(obj[2], bytes) or len(obj[2]) != 64
+            or not isinstance(obj[3], list)
+            or not 1 <= len(obj[3]) <= MAX_CHALLENGE_WIRE_COUNT):
+        raise ValueError("malformed challenge response")
+    out = []
+    for entry in obj[3]:
+        if (not isinstance(entry, list) or len(entry) != 3
+                or not isinstance(entry[0], int)
+                or isinstance(entry[0], bool) or entry[0] < 0
+                or not isinstance(entry[1], bytes)
+                or len(entry[1]) > LEAF_SIZE
+                or not isinstance(entry[2], list)
+                or len(entry[2]) > MAX_PROOF_SIBLINGS
+                or not all(isinstance(h, bytes) and len(h) == 32
+                           for h in entry[2])):
+            raise ValueError("malformed challenge response entry")
+        out.append((entry[0], entry[1], tuple(entry[2])))
+    return obj[1], obj[2], out
+
+
 class _QuietThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
@@ -126,12 +257,27 @@ class _QuietThreadingHTTPServer(ThreadingHTTPServer):
 class Node:
     def __init__(self, host="127.0.0.1", port=0,
                  request_timeout=DEFAULT_TIMEOUT,
-                 announce_timeout=ANNOUNCE_TIMEOUT):
+                 announce_timeout=ANNOUNCE_TIMEOUT,
+                 identity=None, payout=b"", advertised_addrs=()):
         # artifacts: artifactIdHex -> {"manifest": dict, "bytes": bytes,
         #                              "store": SliceStore}
         self.artifacts = {}
         self.peers = set()          # gossip stub: "host:port" strings
         self._lock = threading.Lock()
+        # Node identity (Ed25519): signs provider statements and
+        # challenge responses. Ephemeral by default — a production
+        # node loads its keystore identity and passes it in, so its
+        # PeerId survives restarts. payout / advertised_addrs are
+        # SELF-REPORTED statement fields: they are carried for the
+        # record and must never create census diversity (census H2);
+        # the observer measures the connection IP itself.
+        self.identity = identity or transport.PeerIdentity.generate()
+        if payout and len(payout) != 20:
+            raise ValueError("payout must be a 20-byte ETH address or empty")
+        self.payout = bytes(payout)
+        self.advertised_addrs = list(advertised_addrs)
+        self._statement_seq = {}    # artifactIdHex -> next seq
+        self._seen_challenges = {}  # sha256(seed||nonce) -> expires_at
         self.request_timeout = _validate_timeout(request_timeout)
         self.announce_timeout = _validate_timeout(announce_timeout)
         self.httpd = _QuietThreadingHTTPServer(
@@ -185,6 +331,144 @@ class Node:
     def artifact(self, aid_hex):
         return self.artifacts.get(aid_hex)
 
+    @property
+    def peer_id(self) -> bytes:
+        return self.identity.peer_id
+
+    def statement_envelope(self, aid_hex, now=None) -> bytes:
+        """Signed provider statement claiming exactly the ranges this
+        node currently holds (transport.build_provider_statement).
+        seq increases per artifact so a narrower re-announce wins
+        census dedupe. Raises KeyError for an unknown artifact."""
+        _validate_aid_hex(aid_hex)
+        with self._lock:
+            art = self.artifacts.get(aid_hex)
+            if art is None:
+                raise KeyError(f"unknown artifact {aid_hex}")
+            ranges = []
+            for fi in sorted(art["store"].roots):
+                for lo, hi in art["store"].held_ranges(fi):
+                    ranges.append([fi, lo, hi])
+            seq = self._statement_seq.get(aid_hex, 0)
+            self._statement_seq[aid_hex] = seq + 1
+        return transport.build_provider_statement(
+            self.identity, bytes.fromhex(aid_hex), ranges,
+            addrs=self.advertised_addrs, payout=self.payout,
+            seq=seq, now=now)
+
+    def answer_challenge(self, req, now=None):
+        """Answer one possession challenge request dict.
+
+        Returns (http_status, body_bytes). Fail-closed at every step:
+        malformed request 400, challenge addressed to another PeerId
+        403, unknown artifact / unheld leaf 404, replayed (seed,
+        nonce) or unprovable leaf 409, expired/over-long window 400.
+        A (seed, nonce) pair is burned only by a successful answer,
+        so a refused attempt cannot be used to burn a victim's
+        challenge; a captured successful request replayed verbatim
+        is refused."""
+        now = int(time.time()) if now is None else int(now)
+        try:
+            if not isinstance(req, dict) \
+                    or not isinstance(req.get("v"), int) \
+                    or isinstance(req.get("v"), bool) \
+                    or req.get("v") != 1:
+                return 400, b"bad challenge request"
+            aid_hex = _validate_aid_hex(req.get("artifactIdHex"))
+            peer_hex = req.get("peerIdHex")
+            if not isinstance(peer_hex, str):
+                return 400, b"bad peerIdHex"
+            try:
+                addressed = bytes.fromhex(peer_hex)
+            except ValueError:
+                return 400, b"bad peerIdHex"
+            if addressed != self.identity.peer_id:
+                # Never sign a challenge addressed to another
+                # identity: that is exactly the relay/identity-swap
+                # shape possession evidence must not mint.
+                return 403, b"challenge addressed to another peer"
+            fi, lo, hi = req.get("fileIndex"), req.get("rangeLo"), \
+                req.get("rangeHi")
+            issued, expires = req.get("issuedAt"), req.get("expiresAt")
+            for v in (fi, lo, hi, issued, expires):
+                if not isinstance(v, int) or isinstance(v, bool):
+                    return 400, b"bad challenge integers"
+            if fi < 0 or lo < 0 or hi <= lo:
+                return 400, b"bad challenge range"
+            if expires <= issued \
+                    or expires - issued > MAX_CHALLENGE_WINDOW_SECONDS \
+                    or now > expires \
+                    or issued > now + CHALLENGE_CLOCK_SKEW_SECONDS:
+                return 400, b"challenge window expired or invalid"
+            seed_hex, nonce_hex = req.get("seedHex"), req.get("nonceHex")
+            if not isinstance(seed_hex, str) \
+                    or not isinstance(nonce_hex, str):
+                return 400, b"bad seed/nonce"
+            try:
+                seed, nonce = bytes.fromhex(seed_hex), \
+                    bytes.fromhex(nonce_hex)
+            except ValueError:
+                return 400, b"bad seed/nonce"
+            if len(seed) != 32 or not 16 <= len(nonce) <= 32:
+                return 400, b"bad seed/nonce length"
+            indices = req.get("indices")
+            if (not isinstance(indices, list)
+                    or not 1 <= len(indices) <= MAX_CHALLENGE_WIRE_COUNT
+                    or not all(isinstance(i, int)
+                               and not isinstance(i, bool)
+                               and lo <= i < hi for i in indices)):
+                return 400, b"bad challenge indices"
+            # The sample is committed by the seed: a challenger
+            # cannot cherry-pick indices, and the census re-derives
+            # exactly this sample from the transcript seed.
+            if epoch.challenge_indices(seed, len(indices),
+                                       [(lo, hi)]) != indices:
+                return 400, b"indices do not match seed sample"
+        except ValueError:
+            return 400, b"bad challenge request"
+
+        art = self.artifact(aid_hex)
+        if art is None:
+            return 404, b"unknown artifact"
+        store = art["store"]
+        if fi not in store.roots:
+            return 404, b"unknown file"
+        _root, leaf_count = store.roots[fi]
+        if hi > leaf_count:
+            return 400, b"challenge range past end of file"
+        replay_key = hashlib.sha256(seed + nonce).digest()
+        with self._lock:
+            # Prune expired replay entries; bound the registry.
+            self._seen_challenges = {
+                k: exp for k, exp in self._seen_challenges.items()
+                if exp >= now}
+            if replay_key in self._seen_challenges:
+                return 409, b"challenge replay refused"
+            if len(self._seen_challenges) >= MAX_SEEN_CHALLENGES:
+                return 503, b"challenge registry full"
+        responses = []
+        for idx in indices:
+            if not store.has_leaf(fi, idx):
+                return 404, b"leaf not held"
+            try:
+                proof = store.make_proof(fi, idx)
+            except (ValueError, KeyError, IndexError, TypeError):
+                return 409, b"proof unavailable"
+            responses.append((idx, store.leaves[fi][idx], proof))
+        digest = challenge_responses_digest(
+            self.identity.peer_id, bytes.fromhex(aid_hex), fi, lo, hi,
+            seed, nonce, responses)
+        payload = challenge_signing_payload(
+            self.identity.peer_id, bytes.fromhex(aid_hex), fi, lo, hi,
+            seed, nonce, issued, expires, digest)
+        signature = self.identity.sign(payload)
+        with self._lock:
+            if replay_key in self._seen_challenges:
+                return 409, b"challenge replay refused"
+            self._seen_challenges[replay_key] = expires
+        return 200, encode_challenge_response(
+            self.identity.peer_id, signature, responses)
+
     # -- server ---------------------------------------------------------------
 
     def _make_handler(self):
@@ -224,6 +508,14 @@ class Node:
                     if not art:
                         return self._send(404, b"unknown artifact")
                     return self._send(200, art["bytes"])
+                if parts[0] == "statement" and len(parts) == 2:
+                    try:
+                        envelope = node.statement_envelope(parts[1])
+                    except KeyError:
+                        return self._send(404, b"unknown artifact")
+                    except ValueError:
+                        return self._send(400, b"bad artifact id")
+                    return self._send(200, envelope)
                 if parts[0] == "hashes" and len(parts) == 3:
                     art = node.artifact(parts[1])
                     if not art:
@@ -265,28 +557,41 @@ class Node:
                     return self._send(200, body)
                 return self._send(404, b"not found")
 
+            def _read_body(self, cap):
+                """Bounded strict Content-Length body read. Returns the
+                body bytes, or None after sending the refusal."""
+                declared = self.headers.get("Content-Length")
+                if declared is None:
+                    self.close_connection = True
+                    self._send(411, b"content-length required")
+                    return None
+                if not declared.isdigit():
+                    # Rejects negatives, signs, whitespace, junk.
+                    self.close_connection = True
+                    self._send(400, b"bad content-length")
+                    return None
+                length = int(declared)
+                if length > cap:
+                    # Refuse before reading a single body byte.
+                    self.close_connection = True
+                    self._send(413, b"body too large")
+                    return None
+                try:
+                    body = self.rfile.read(length) if length else b""
+                except OSError:
+                    self._send(400, b"body read failed")
+                    return None
+                if len(body) != length:
+                    self._send(400, b"truncated body")
+                    return None
+                return body
+
             def do_POST(self):
                 parts = self.path.strip("/").split("/")
                 if parts == ["announce"]:
-                    declared = self.headers.get("Content-Length")
-                    if declared is None:
-                        self.close_connection = True
-                        return self._send(411, b"content-length required")
-                    if not declared.isdigit():
-                        # Rejects negatives, signs, whitespace, junk.
-                        self.close_connection = True
-                        return self._send(400, b"bad content-length")
-                    length = int(declared)
-                    if length > MAX_ANNOUNCE_BYTES:
-                        # Refuse before reading a single body byte.
-                        self.close_connection = True
-                        return self._send(413, b"announce too large")
-                    try:
-                        body = self.rfile.read(length) if length else b""
-                    except OSError:
-                        return self._send(400, b"body read failed")
-                    if len(body) != length:
-                        return self._send(400, b"truncated body")
+                    body = self._read_body(MAX_ANNOUNCE_BYTES)
+                    if body is None:
+                        return
                     try:
                         msg = json.loads(body or b"{}")
                     except ValueError:
@@ -296,6 +601,16 @@ class Node:
                     node.receive_announce(msg,
                                           exclude=self.headers.get("X-Origin"))
                     return self._send(200, b"ok")
+                if parts == ["challenge"]:
+                    body = self._read_body(MAX_CHALLENGE_REQUEST_BYTES)
+                    if body is None:
+                        return
+                    try:
+                        req = json.loads(body or b"{}")
+                    except ValueError:
+                        return self._send(400, b"bad json")
+                    status, out = node.answer_challenge(req)
+                    return self._send(status, out)
                 self.close_connection = True
                 return self._send(404, b"not found")
 
