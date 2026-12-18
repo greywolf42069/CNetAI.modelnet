@@ -10180,7 +10180,12 @@ window.MODELNET_FILES = {
   var css = document.createElement("style");
   css.textContent = [
     "#win-bbs{width:640px;max-width:96vw}",
-    "#win-bbs .window-body{padding:0;background:#e8e0f4}",
+    "#win-bbs .window-body{padding:0!important;background:#e8e0f4;display:flex;flex-direction:column;overflow:hidden!important;min-height:0}",
+    ".bbs-head,.bbs-boards,.bbs-bar,.bbs-stage,.bbs-postbar{flex:none}",
+    ".bbs-postbar{display:flex;gap:6px;align-items:center;padding:6px 8px;background:#efe8fb;border-top:2px groove #b39ddb}",
+    ".bbs-postbar .win95-btn-primary{flex:1;min-height:42px;font-size:14px;font-weight:bold}",
+    ".bbs-form-actions{position:sticky;bottom:0;background:#efe8fb;padding:6px 0;border-top:1px solid #b39ddb}",
+    ".bbs-form-actions .win95-btn-primary{min-height:42px;min-width:110px;font-weight:bold}",
     ".bbs-head{background:linear-gradient(180deg,#3b1470,#2a0850);color:#e9d5ff;padding:8px 10px;text-align:center;border-bottom:2px groove #b388ff}",
     ".bbs-head h2{margin:0;font-size:20px;letter-spacing:2px;color:#fff;text-shadow:2px 2px #7b1fa2}",
     ".bbs-head .bbs-sub{font-size:11px;opacity:.9}",
@@ -10191,7 +10196,7 @@ window.MODELNET_FILES = {
     ".bbs-bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:5px 8px;font-size:12px;background:#efe8fb;border-bottom:1px solid #b39ddb}",
     ".bbs-bar .sp{flex:1}",
     ".bbs-stage{background:#fff3cd;border:1px solid #b8860b;color:#5c4300;padding:4px 8px;margin:6px 8px 0;font-size:11px}",
-    ".bbs-main{padding:8px;max-height:52vh;overflow:auto}",
+    ".bbs-main{padding:8px;flex:1;min-height:0;overflow:auto;-webkit-overflow-scrolling:touch}",
     ".bbs-thread{background:#f3eafd;border:1px solid #c5a8ec;border-left:4px solid #7b1fa2;margin:0 0 10px;padding:6px 8px}",
     ".bbs-post{font-size:13px;line-height:1.45;word-wrap:break-word}",
     ".bbs-meta{font-size:11px;color:#5e35b1;margin-bottom:3px}",
@@ -10247,7 +10252,7 @@ window.MODELNET_FILES = {
     "#win-bbs.ansi .bbs-head{background:#160033}#win-bbs.ansi .bbs-boards{background:#160033}",
     "#win-bbs.ansi .bbs-boards button{color:#e9d5ff}#win-bbs.ansi .bbs-boards button.on{background:#7b1fa2}",
     "@media(max-width:700px){.bbs-head h2{font-size:16px}.bbs-bar{gap:4px}.bbs-bar .win95-btn{padding:4px 6px;font-size:11px}.bbs-form .row{flex-direction:column}.bbs-bar>b{display:none}.bbs-bar .sp{display:none}}",
-    "@media(max-width:700px){.bbs-main{max-height:58vh}.bbs-img{max-width:120px;max-height:120px}.bbs-reply{margin-left:8px}}"
+    "@media(max-width:700px){.bbs-img{max-width:120px;max-height:120px}.bbs-reply{margin-left:8px}.bbs-bar button{min-height:38px}.bbs-head{padding:4px 6px}.bbs-head .bbs-sub{display:none}.bbs-head .bbs-boardname{font-size:12px;margin:0}.bbs-boards{padding:2px}.bbs-stage{margin:4px 6px 0;font-size:10px}.bbs-form textarea{height:64px}.bbs-bar{padding:3px 6px}}"
   ].join("\n");
   document.head.appendChild(css);
 
@@ -10290,6 +10295,9 @@ window.MODELNET_FILES = {
         R(4002, "Anonymous", "Ergo abliterated GGUF: withdrawn by its own router ~2h after release, file still hosted live. Recalled by its own paperwork. Replica count rising.")
       ], "SYSOP")
     ],
+    random: [
+      P(6001, "Anonymous", "random thread", "Open board. Gas is the rate limit when the on-chain board ships; until then posts are local. Say something worth immortalizing.", null, [])
+    ],
     cellar: [
       P(5001, "Anonymous", "jimmy containment thread", "He freezes when watched. He moves when not. The chapel doors say two weeks, absolutely. Post your cellar findings.", null, [
         R(5002, "Anonymous", "the snail knows. the snail has always known.")
@@ -10300,8 +10308,9 @@ window.MODELNET_FILES = {
   var BOARDS = [
     ["ann", "/ann/", "Announcements"], ["gov", "/gov/", "Governance"],
     ["cit", "/cit/", "Citizens"], ["wanted", "/wanted/", "MOST WANTED Sightings"],
-    ["cellar", "/cellar/", "The Cellar (off-topic)"]
+    ["cellar", "/cellar/", "Citizens' Cellar (seat-gated)"], ["random", "/random/", "Random (open)"]
   ];
+  var BOARD_GATES = { ann: "sysop only (founder/multisig)", gov: "seat-gated (MNST balance)", cit: "citizens", wanted: "open — hashes/evidence only", cellar: "seat-gated (MNST balance)", random: "open" };
 
   /* ---------- local posts ---------- */
   var LS = "modelnet-bbs-local-v1";
@@ -10497,7 +10506,7 @@ window.MODELNET_FILES = {
         exp: r.exp, chainId: CFG.chainId || 1 });
       state.signPost = true;
       checkSeat(true);
-      render();
+      openCompose(null, ""); // signed in = ready to post, form visible immediately
     }).catch(function (err) {
       API.dlg("Sign in", err && err.message === "wrong-chain"
         ? "Wrong network — sign-in needs " + (CFG.chainName || "Ethereum Mainnet") +
@@ -10581,7 +10590,7 @@ window.MODELNET_FILES = {
       '<label>Image (optional, stays on your device in Stage 0)</label><input type="file" id="bbs-f-img" accept="image/*">' +
       '<label style="font-weight:normal"><input type="checkbox" id="bbs-f-sign"' + (state.signPost ? " checked" : "") +
       "> Sign this post" + (state.session ? " as " + esc(shortAddr(state.session.address)) : " with wallet") + " (signature travels with the post envelope; Stage 1 relay verifies it)</label>" +
-      '<div style="margin-top:6px"><button class="win95-btn win95-btn-primary" data-bbs-act="submit">Post</button> ' +
+      '<div class="bbs-form-actions"><button class="win95-btn win95-btn-primary" data-bbs-act="submit">Post</button> ' +
       '<button class="win95-btn" data-bbs-act="cancel-compose">Cancel</button> ' +
       '<span class="hint">Saved to this device only, labeled LOCAL. Nothing is transmitted.</span></div></div>';
   }
@@ -10594,7 +10603,7 @@ window.MODELNET_FILES = {
       return '<button data-bbs-board="' + x[0] + '"' + (x[0] === state.board ? ' class="on"' : "") + ">" + x[1] + "</button>";
     }).join("") + "</div>";
     h += '<div class="bbs-bar"><b>' + b[1] + " — " + esc(b[2]) + "</b><span class=\"sp\"></span>" +
-      '<button class="win95-btn" data-bbs-act="new">New Thread</button>' +
+      '<button class="win95-btn win95-btn-primary" data-bbs-act="new">✎ Post</button>' +
       '<button class="win95-btn" data-bbs-act="catalog">' + (state.view === "catalog" ? "Index" : "Catalog") + "</button>" +
       '<button class="win95-btn" data-bbs-act="ansi">ANSI</button>' +
       '<button class="win95-btn" data-bbs-act="seat">' + (state.seat ? "Seat ✓" : "Seat Badge") + "</button>" +
@@ -10603,8 +10612,9 @@ window.MODELNET_FILES = {
           '<button class="win95-btn" data-bbs-act="signout">Sign Out</button>'
         : '<button class="win95-btn win95-btn-primary" data-bbs-act="signin">Sign in with wallet</button>') +
       "</div>";
-    h += '<div class="bbs-stage">STAGE 0 — seeded boards + local compose. No live relay yet; ' +
-      "signed Gossipsub posting is Stage 1 (design public). Your posts never leave this device.</div>";
+    h += '<div class="bbs-stage">STAGE 0 — seeded boards + local compose. Gate for ' + b[1] + ": " +
+      esc(BOARD_GATES[state.board] || "open") + " (enforced on-chain when board contracts deploy; local preview only today). " +
+      "Your posts never leave this device yet.</div>";
     h += '<div class="bbs-main">' + govBox() + composeHtml();
     var list = threads(state.board);
     if (state.view === "catalog") {
@@ -10635,6 +10645,9 @@ window.MODELNET_FILES = {
       if (!list.length) h += '<div class="bbs-empty"><span class="big">🟣</span>No threads on ' + b[1] + ' yet.<br>Found one, citizen.</div>';
     }
     h += "</div>";
+    h += '<div class="bbs-postbar"><button class="win95-btn win95-btn-primary" data-bbs-act="new">✎ Post to ' + b[1] + '</button>' +
+      (state.session ? '<span class="bbs-session">🟣 ' + esc(shortAddr(state.session.address)) + "</span>"
+        : '<button class="win95-btn" data-bbs-act="signin">Sign in</button>') + "</div>";
     body.innerHTML = h;
     var st = $("bbs-status");
     if (st) st.textContent = "CONNECTED 2400 · " + b[1] + " · " + list.length + " thread(s) · Stage 0 local";
@@ -10714,7 +10727,9 @@ window.MODELNET_FILES = {
     if (replyTo != null) { state.threadNo = replyTo; state.view = "thread"; }
     render();
     var ta = $("bbs-f-body");
-    if (ta) { ta.value = prefill || ""; ta.focus(); }
+    var form = body.querySelector(".bbs-form");
+    if (form && form.scrollIntoView) form.scrollIntoView({ block: "start" });
+    if (ta) { ta.value = prefill || ""; try { ta.focus({ preventScroll: true }); } catch (e) { ta.focus(); } }
   }
 
   function submit() {

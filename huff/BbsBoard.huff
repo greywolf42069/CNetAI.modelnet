@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: MIT
+// BbsBoard — Huff prototype, NOT deployed (mainnet is a Wolf gate).
+// One immutable event-log board per contract. Posts = logs only, no
+// post storage. payload = abi.encode(name, subject, body), 1..2048 B.
+// gateMode immutable: 0 open (/random/), 1 sysop only (/ann/),
+// 2 seat-gated (/gov/, citizens' /cellar/) balanceOf >= minSeat.
+// Optional per-address cooldown (slot = author address; only storage).
+// Trailer immutables (192B): boardId, gateMode, sysop, seatToken,
+// minSeat, cooldown.
+#define constant POST_TOPIC = 0xa7f1993da17146972617ad3435ee87c4e3871838ed0f5274e964794b443fc51f
+#define constant BALOF_SEL = 0x70a0823100000000000000000000000000000000000000000000000000000000
+
+#define macro LOAD_IMM() = takes(1) returns(1) {
+    0x05 shl 0x00c0 codesize sub add
+    0x20 swap1 0x60 codecopy 0x60 mload
+}
+#define macro BAD() = takes(0) returns(0) { 0x00 dup1 revert }
+#define macro RET_IMM() = takes(1) returns(0) {
+    LOAD_IMM() 0x00 mstore 0x20 0x00 return
+}
+
+#define macro CONSTRUCTOR() = takes(0) returns(0) {
+    callvalue ctor_bad jumpi
+    0x00c0 codesize sub __codesize(MAIN) swap1 sub   // [M]
+    dup1 __codesize(MAIN) add 0x00c0 swap1 __codesize(MAIN) codecopy
+    dup1 __codesize(MAIN) swap1 0x00 codecopy pop
+    // gateMode (word1) <= 2
+    0x20 __codesize(MAIN) add mload dup1 0x02 swap1 gt ctor_bad jumpi
+    // sysop (word2) clean address
+    0x40 __codesize(MAIN) add mload 0xa0 shr ctor_bad jumpi
+    // seatToken (word3) clean address
+    0x60 __codesize(MAIN) add mload 0xa0 shr ctor_bad jumpi
+    // cooldown (word5) clean uint64
+    0xa0 __codesize(MAIN) add mload 0x40 shr ctor_bad jumpi
+    // gate-specific: mode1 sysop nonzero; mode2 token+minSeat nonzero
+    0x20 __codesize(MAIN) add mload          // [gate]
+    dup1 0x01 eq ctor_g1 jumpi
+    dup1 0x02 eq ctor_g2 jumpi
+    pop ctor_ok jump
+    ctor_g1:
+    pop 0x40 __codesize(MAIN) add mload iszero ctor_bad jumpi ctor_ok jump
+    ctor_g2:
+    pop 0x60 __codesize(MAIN) add mload iszero ctor_bad jumpi
+    0x80 __codesize(MAIN) add mload iszero ctor_bad jumpi
+    ctor_ok:
+    0x00c0 __codesize(MAIN) add 0x00 return
+    ctor_bad: BAD()
+}
+
+#define macro MAIN() = takes(0) returns(0) {
+    0x00 calldataload 0xe0 shr               // [sel]
+    dup1 0x43a860f4 eq do_post jumpi
+    dup1 0xfa450848 eq do_board jumpi
+    dup1 0x8a8ef949 eq do_gate jumpi
+    dup1 0x336bcaad eq do_sysop jumpi
+    dup1 0x9a348d9b eq do_token jumpi
+    dup1 0xf642b90b eq do_minseat jumpi
+    dup1 0x787a08a6 eq do_cooldown jumpi
+    dup1 0xaa36eed6 eq do_last jumpi
+    BAD()
+    do_board: pop 0x00 RET_IMM()
+    do_gate: pop 0x01 RET_IMM()
+    do_sysop: pop 0x02 RET_IMM()
+    do_token: pop 0x03 RET_IMM()
+    do_minseat: pop 0x04 RET_IMM()
+    do_cooldown: pop 0x05 RET_IMM()
+    do_last:
+    pop 0x04 calldataload                    // [addr]
+    dup1 0xa0 shr bad jumpi
+    sload 0x00 mstore 0x20 0x00 return
+    bad: BAD()
+
+    do_post:
+    pop
+    callvalue bad jumpi
+    // calldatasize >= 100, offset == 0x40, 0 < len <= 2048, cd >= 100+len
+    0x64 calldatasize lt bad jumpi           // 100 > cdsize
+    0x24 calldataload 0x40 eq iszero bad jumpi
+    0x44 calldataload                        // [len]
+    dup1 iszero bad jumpi
+    dup1 0x0800 swap1 gt bad jumpi                 // len > 2048
+    dup1 0x64 add calldatasize swap1 gt bad jumpi  // 100+len > cdsize
+    pop
+    // ---- gate ----
+    0x01 LOAD_IMM()                          // [gate]
+    dup1 iszero gate_ok jumpi
+    dup1 0x01 eq gate_sysop jumpi
+    pop
+    // seat: balanceOf(caller) >= minSeat
+    0x03 LOAD_IMM()                          // [token]
+    dup1 extcodesize iszero bad jumpi
+    [BALOF_SEL] 0x00 mstore
+    caller 0x04 mstore
+    0x20 0x00 0x24 0x00                     // retSize retOff argsSize argsOff
+    dup5 gas staticcall                      // [ok, token]
+    swap1 pop iszero bad jumpi
+    0x20 returndatasize lt bad jumpi
+    0x00 mload                               // [bal]
+    0x04 LOAD_IMM()                          // [minSeat, bal]
+    dup2 lt bad jumpi                        // bal < minSeat
+    pop
+    gate_ok jump
+    gate_sysop:
+    pop 0x02 LOAD_IMM() caller eq iszero bad jumpi
+    gate_ok:
+    // ---- cooldown ----
+    0x05 LOAD_IMM()                          // [cd]
+    dup1 iszero cd_done jumpi
+    caller sload                             // [last, cd]
+    dup2 add                                 // [last+cd, cd]
+    timestamp lt bad jumpi                   // now < last+cd
+    pop timestamp caller sstore
+    cd_done jump
+    cd_done:
+    pop
+    // ---- emit Post(caller, thread, payload) ----
+    0x20 0x00 mstore                         // event bytes offset
+    0x44 calldataload                        // [len]
+    0x20 add                                 // [32+len] copy size (len word+data)
+    0x44                                     // cdOff=68
+    0x20                                     // memOff=32
+    calldatacopy
+    0x04 calldataload                        // [thread]
+    caller                                   // [author, thread]
+    [POST_TOPIC]                             // [topic, author, thread]
+    0x44 calldataload 0x40 add               // [64+len, topic, author, thread]
+    0x00                                     // [memOff, size, topic, author, thread]
+    log3
+    stop
+}
