@@ -1793,8 +1793,12 @@ func (s *Store) appendHash(hashesPath string, leafIndex uint64, hash []byte) err
 // ChunkResponseSize implements transport.ChunkSizer (re-audit F3):
 // an upper bound on EncodeChunkResponse length for a chunk served
 // from the manifest, so transport can reserve bandwidth before
-// reading leaves. Unknown artifacts, out-of-range leaves, or
-// inconsistent lengths return ok=false (no reservation).
+// reading leaves. ok=true only when every requested leaf is held
+// (held bitmap, checked under the same lock as the manifest);
+// unknown artifacts, out-of-range leaves, any unheld leaf, or
+// inconsistent lengths return ok=false, and transport answers
+// NOT_HAVE immediately: no reservation, no throttle wait, no leaf
+// reads for a range this node cannot serve in full.
 func (s *Store) ChunkResponseSize(artifactID []byte, fileIndex, leafStart, leafCount uint64, wantProof bool) (int64, bool) {
 	if len(artifactID) != 32 || leafCount == 0 || leafCount > transport.MaxChunkLeaves {
 		return 0, false
@@ -1802,7 +1806,8 @@ func (s *Store) ChunkResponseSize(artifactID []byte, fileIndex, leafStart, leafC
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	a, ok := s.artifacts[[32]byte(artifactID)]
-	if !ok || fileIndex >= uint64(len(a.manifest.Files)) {
+	if !ok || fileIndex >= uint64(len(a.manifest.Files)) ||
+		fileIndex >= uint64(len(a.files)) {
 		return 0, false
 	}
 	f := a.manifest.Files[fileIndex]
@@ -1810,8 +1815,12 @@ func (s *Store) ChunkResponseSize(artifactID []byte, fileIndex, leafStart, leafC
 	if end < leafStart || end > f.LeafCount {
 		return 0, false
 	}
+	held := a.files[fileIndex].held
 	var leavesBytes int64
 	for i := uint64(0); i < leafCount; i++ {
+		if !held.has(leafStart + i) {
+			return 0, false
+		}
 		n, ok := ExpectedLeafLength(f.Size, f.LeafCount, leafStart+i)
 		if !ok {
 			return 0, false

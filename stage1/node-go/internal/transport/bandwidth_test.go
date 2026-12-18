@@ -209,7 +209,7 @@ func TestServeBandwidthMaxWaitShedsImmediately(t *testing.T) {
 	}
 	// Refund restored the burst: a small response now fits without wait.
 	sized.sizeFn = func([]byte, uint64, uint64, uint64, bool) (int64, bool) {
-		return 0, false
+		return 16, true
 	}
 	resp, err = DecodeChunkResponse(h.HandleChunk(context.Background(), req))
 	if err != nil || resp.Status != StatusOK {
@@ -224,7 +224,8 @@ func TestServeBandwidthMaxWaitShedsImmediately(t *testing.T) {
 }
 
 // F3: a ChunkSizer source is throttled before Leaf is called, and a
-// NOT_HAVE result refunds the whole reservation.
+// NOT_HAVE result (leaf held at sizing time, unreadable at read
+// time) refunds the whole reservation.
 func TestServeBandwidthReserveBeforeReadNotHaveRefunds(t *testing.T) {
 	now := time.Unix(1700000000, 0)
 	var events []string
@@ -270,7 +271,7 @@ func TestServeBandwidthReserveBeforeReadNotHaveRefunds(t *testing.T) {
 	// response fits the restored burst with no wait.
 	leafOK = true
 	sized.sizeFn = func([]byte, uint64, uint64, uint64, bool) (int64, bool) {
-		return 0, false
+		return 700, true
 	}
 	resp, err = DecodeChunkResponse(h.HandleChunk(context.Background(), req))
 	if err != nil || resp.Status != StatusOK {
@@ -333,5 +334,66 @@ func TestServeBandwidthSurplusRefund(t *testing.T) {
 	want := time.Duration(float64(2*len(actualBytes)-1000) / 1000 * float64(time.Second))
 	if diff := waits[0] - want; diff < -20*time.Millisecond || diff > 20*time.Millisecond {
 		t.Fatalf("second wait %v, want ~%v (surplus refund missing?)", waits[0], want)
+	}
+}
+
+// F3 (final): a range the sizer cannot serve in full (any leaf
+// unheld) answers NOT_HAVE immediately: no throttle wait, no leaf
+// reads, and no charge against the bucket, so the next held chunk
+// still fits the untouched burst. Holds with the cap on and off.
+func TestServeBandwidthUnheldRangeNotHaveUncharged(t *testing.T) {
+	for _, rate := range []int64{1000, 0} {
+		leaf := bytes.Repeat([]byte{7}, 600)
+		leafCalls := 0
+		src := &recordingSource{leafFn: func(uint64) ([]byte, [][]byte, bool) {
+			leafCalls++
+			return leaf, nil, true
+		}}
+		held := false
+		sized := &sizingSource{
+			recordingSource: src,
+			sizeFn: func([]byte, uint64, uint64, uint64, bool) (int64, bool) {
+				if !held {
+					return 0, false // unheld range
+				}
+				return 700, true
+			},
+		}
+		now := time.Unix(1700000000, 0)
+		var waits []time.Duration
+		h := &Handlers{
+			Leaves: sized, Manifests: src, Have: src,
+			MaxServeBytesPerSec: rate,
+			nowFn:               func() time.Time { return now },
+			sleepFn: func(_ context.Context, d time.Duration) error {
+				waits = append(waits, d)
+				now = now.Add(d)
+				return nil
+			},
+		}
+		req := chunkReq(t)
+		resp, err := DecodeChunkResponse(h.HandleChunk(context.Background(), req))
+		if err != nil || resp.Status != StatusNotHave {
+			t.Fatalf("rate %d: unheld chunk status %d err %v, want NOT_HAVE", rate, resp.Status, err)
+		}
+		if len(waits) != 0 {
+			t.Fatalf("rate %d: unheld chunk waited %v, want no throttle wait", rate, waits)
+		}
+		if leafCalls != 0 {
+			t.Fatalf("rate %d: unheld chunk read %d leaves, want none", rate, leafCalls)
+		}
+		// Uncharged: the burst is intact, so a held chunk whose
+		// reservation fits it serves with no wait.
+		held = true
+		resp, err = DecodeChunkResponse(h.HandleChunk(context.Background(), req))
+		if err != nil || resp.Status != StatusOK {
+			t.Fatalf("rate %d: held chunk after NOT_HAVE status %d err %v", rate, resp.Status, err)
+		}
+		if len(waits) != 0 {
+			t.Fatalf("rate %d: held chunk waited %v, bucket was charged for NOT_HAVE", rate, waits)
+		}
+		if leafCalls != 1 {
+			t.Fatalf("rate %d: leaf calls = %d, want 1", rate, leafCalls)
+		}
 	}
 }

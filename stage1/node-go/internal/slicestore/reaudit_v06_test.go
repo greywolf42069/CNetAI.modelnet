@@ -290,6 +290,85 @@ func TestChunkResponseSizeUpperBound(t *testing.T) {
 	}
 }
 
+// F3 (final): ChunkResponseSize returns ok=false unless every
+// requested leaf is held in the bitmap, so an unheld range is
+// answered NOT_HAVE before any bandwidth reservation or leaf read,
+// even when the manifest range itself is valid and a held prefix
+// precedes the gap.
+func TestChunkResponseSizeRequiresEveryLeafHeld(t *testing.T) {
+	s := openStore(t, t.TempDir(), Options{})
+	// 6 leaves, leaf 2 never stored: a gap inside a valid range.
+	id, _, _ := buildArtifact(t, s,
+		[][]byte{pattern(5*merkle.LeafSize+1234, 87)},
+		func(_, li int) bool { return li != 2 })
+	if s.HeldLeaf(id[:], 0, 2) {
+		t.Fatal("leaf 2 unexpectedly held")
+	}
+	for _, tc := range []struct {
+		start, count uint64
+		wantOK       bool
+	}{
+		{0, 2, true},  // fully held prefix
+		{0, 3, false}, // held prefix, unheld last leaf
+		{1, 2, false}, // unheld inside the range
+		{2, 1, false}, // the gap alone
+		{2, 4, false}, // gap first, held rest
+		{3, 3, true},  // fully held suffix
+		{5, 1, true},  // short final leaf, held
+	} {
+		for _, wantProof := range []bool{false, true} {
+			size, ok := s.ChunkResponseSize(id[:], 0, tc.start, tc.count, wantProof)
+			if ok != tc.wantOK {
+				t.Fatalf("range start=%d count=%d proof=%v: ok=%v, want %v",
+					tc.start, tc.count, wantProof, ok, tc.wantOK)
+			}
+			if ok && size <= 0 {
+				t.Fatalf("range start=%d count=%d: size %d, want positive",
+					tc.start, tc.count, size)
+			}
+			if !ok && size != 0 {
+				t.Fatalf("range start=%d count=%d: size %d with ok=false, want 0",
+					tc.start, tc.count, size)
+			}
+		}
+	}
+	// End to end through the handler with a cap so tight a held
+	// chunk would shed BUSY on reservation: the unheld range still
+	// answers NOT_HAVE (no reservation attempted, nothing charged),
+	// while a held range sheds BUSY honestly.
+	h := &transport.Handlers{Leaves: s, MaxServeBytesPerSec: 1}
+	mkReq := func(start, count uint64) []byte {
+		req, err := transport.EncodeChunkRequest(transport.ChunkRequest{
+			ArtifactID: id[:], FileIndex: 0,
+			LeafStart: start, LeafCount: count, WantProof: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return req
+	}
+	resp, err := transport.DecodeChunkResponse(h.HandleChunk(ctx, mkReq(0, 3)))
+	if err != nil || resp.Status != transport.StatusNotHave {
+		t.Fatalf("unheld range via handler: status %d err %v, want NOT_HAVE", resp.Status, err)
+	}
+	resp, err = transport.DecodeChunkResponse(h.HandleChunk(ctx, mkReq(3, 3)))
+	if err != nil || resp.Status != transport.StatusBusy {
+		t.Fatalf("held range via handler: status %d err %v, want BUSY (cap shed)", resp.Status, err)
+	}
+	// The NOT_HAVE above charged nothing: with the cap lifted the
+	// held range serves, and the unheld range still refuses.
+	h.MaxServeBytesPerSec = 0
+	resp, err = transport.DecodeChunkResponse(h.HandleChunk(ctx, mkReq(0, 3)))
+	if err != nil || resp.Status != transport.StatusNotHave {
+		t.Fatalf("unheld range uncapped: status %d err %v, want NOT_HAVE", resp.Status, err)
+	}
+	resp, err = transport.DecodeChunkResponse(h.HandleChunk(ctx, mkReq(3, 3)))
+	if err != nil || resp.Status != transport.StatusOK || len(resp.Leaves) != 3 {
+		t.Fatalf("held range uncapped: status %d leaves %d err %v, want OK/3",
+			resp.Status, len(resp.Leaves), err)
+	}
+}
+
 func leafResultWithin(t *testing.T, s *Store, id [32]byte, timeout time.Duration) (ok bool) {
 	t.Helper()
 	type result struct {

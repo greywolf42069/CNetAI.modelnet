@@ -270,31 +270,43 @@ func (h *Handlers) handleChunk(ctx context.Context, peer string, reqBytes []byte
 	if err != nil || h.Leaves == nil {
 		return badRequestChunk()
 	}
+
+	// F3: a ChunkSizer source sizes the response only when it holds
+	// every requested leaf. ok=false (unknown artifact/range, any
+	// leaf unheld) is an immediate NOT_HAVE: uncharged, no throttle
+	// wait, no leaf reads, and no in-flight slot spent queueing
+	// behind held work. An insane size from the source fails
+	// closed the same way rather than bypassing the cap.
+	sizer, isSizer := h.Leaves.(ChunkSizer)
+	var size int64
+	if isSizer {
+		var sizeOK bool
+		size, sizeOK = sizer.ChunkResponseSize(req.ArtifactID,
+			req.FileIndex, req.LeafStart, req.LeafCount, req.WantProof)
+		if !sizeOK || size < 0 || size > int64(^uint(0)>>1) {
+			return notHaveChunk()
+		}
+	}
+
 	release, ok := h.acquire(peer)
 	if !ok {
 		return busyChunk()
 	}
 	defer release()
 
-	// F3: reserve estimated response bytes before reading leaves
-	// when the source can size them, so shed/cancelled work does
-	// not burn disk/CPU first. Sources that cannot size the request
-	// stay on the post-encode throttle path.
+	// F3: reserve the estimated response bytes before reading
+	// leaves, so shed/cancelled work does not burn disk/CPU first.
+	// Sources without ChunkSizer stay on the post-encode throttle
+	// path below.
 	sized := false
 	var reserved int64
-	if h.MaxServeBytesPerSec > 0 {
-		if sizer, ok := h.Leaves.(ChunkSizer); ok {
-			size, sizeOK := sizer.ChunkResponseSize(req.ArtifactID,
-				req.FileIndex, req.LeafStart, req.LeafCount, req.WantProof)
-			if sizeOK && size >= 0 && size <= int64(^uint(0)>>1) {
-				if !h.throttleChunk(ctx, int(size)) {
-					// throttleChunk refunded its own reservation.
-					return busyChunk()
-				}
-				reserved = size
-				sized = true
-			}
+	if isSizer && h.MaxServeBytesPerSec > 0 {
+		if !h.throttleChunk(ctx, int(size)) {
+			// throttleChunk refunded its own reservation.
+			return busyChunk()
 		}
+		reserved = size
+		sized = true
 	}
 	// Refund the full pre-read reservation on every non-send exit.
 	// (Do not call this after throttleChunk returns false: it has

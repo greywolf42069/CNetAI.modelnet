@@ -359,10 +359,14 @@ type LeafSource interface {
 
 // ChunkSizer is an optional LeafSource capability (re-audit F3): it
 // returns an upper bound on the EncodeChunkResponse length for the
-// requested chunk, or ok=false when it cannot size it (unknown
-// artifact/range). The handler uses it to reserve bandwidth before
-// reading leaves so shed/cancelled work does not burn disk/CPU;
-// unknown artifacts must not be charged.
+// requested chunk, and ok=true only when the source holds every
+// requested leaf. ok=false means the chunk cannot be served in
+// full (unknown artifact/range, or any leaf unheld): the handler
+// answers NOT_HAVE immediately, uncharged, with no throttle wait
+// and no leaf reads. When ok=true the handler reserves bandwidth
+// before reading leaves so shed/cancelled work does not burn
+// disk/CPU first. Sources that do not implement ChunkSizer stay on
+// the post-encode throttle path.
 type ChunkSizer interface {
 	ChunkResponseSize(artifactID []byte, fileIndex, leafStart, leafCount uint64, wantProof bool) (int64, bool)
 }
