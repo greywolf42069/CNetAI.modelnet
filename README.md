@@ -32,9 +32,9 @@ Honest scope, in one place:
   challenges, verify-before-store peer chunk exchange, and read-only
   registry reads from the Sepolia SponsorshipVault. The demo
   (`stage1/demo.py`) kills the origin node and reconstructs the artifact
-  byte-identical from two slice holders. 199 Python tests pass. Python standard
+  byte-identical from two slice holders. 242 Python tests pass. Python standard
   library only, zero dependencies. The Go node
-  ([`stage1/node-go/`](stage1/node-go/README.md), 87 Go tests) now
+  ([`stage1/node-go/`](stage1/node-go/README.md), 102 Go tests) now
   serves real bytes from a persistent slice store on loopback;
   publish gates are in [`stage1/GATES.md`](stage1/GATES.md).
 - **What v0.6 is not.** It is not a live mesh and pays no providers. The

@@ -58,7 +58,7 @@ pruned seed, CensusInputs fallback measured_at + max holder
 window + max transcript TTL when the generation record is gone,
 revealed-hash checks block assignments/evidence under a pruned
 revealed seed).
-242 python tests + 87 go tests.
+242 python tests + 102 go tests.
 ## v0.3 (2026-12-16) — gate: audit + Virtual Wolf
 Census+repair prototype (Sybil sqrt discount), epoch accounting
 design+prototype (no money live), go-libp2p node skeleton

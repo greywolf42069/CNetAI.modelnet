@@ -12,7 +12,7 @@ your choice and your risk.
 ## What exists
 
 [`protocol/`](protocol/README.md) — Python 3 standard library only, zero
-dependencies, 199 tests:
+dependencies, 242 tests:
 
 - Deterministic CBOR manifests; `artifactId = SHA-256(canonical bytes)`.
 - RFC 6962 Merkle trees over 256 KiB leaves, inclusion proofs.
@@ -38,7 +38,7 @@ dependencies, 199 tests:
   slice store (ingest/fetch/serve real bytes; loopback verified,
   NAT unmeasured — measurement attempted, blocked by egress
   proxies, see [`NAT_MEASUREMENT_0.6.md`](NAT_MEASUREMENT_0.6.md)),
-  87 Go tests. Not a production node: no NAT traversal between
+  102 Go tests. Not a production node: no NAT traversal between
   real machines yet, and that blocks v0.9.
 - [`first_citizen/`](first_citizen/README.md) — Qwen2.5-1.5B first-citizen
   manifest and origin-kill reconstruction tooling.
@@ -51,7 +51,7 @@ From this directory (`stage1/`), Python 3 standard library only
 ```bash
 cd stage1
 python3 demo.py                              # kill-the-origin demo
-python3 -m unittest discover -s protocol/tests -v   # 199 tests, ~1 min
+python3 -m unittest discover -s protocol/tests -v   # 242 tests, ~1 min
 ```
 
 Demo: origin serves a 3 MiB artifact (12 leaves), two nodes each fetch
