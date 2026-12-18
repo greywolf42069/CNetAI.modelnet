@@ -84,6 +84,15 @@ window.MODELNET_CONFIG = {
   // FOUNDER_VESTING, LIQUIDITY_SEEDER. The frontend reads addresses ONLY
   // from this object — no contract address is hardcoded anywhere else.
 
+  // ---- BBS boards ----
+  // /ann/ is sysop-only: only this address (founder/multisig) may post.
+  // Zero pre-deploy = nobody is sysop in the UI, compose locked for all.
+  // Set to the multisig when board contracts deploy; the Huff board
+  // contract enforces the same gate on-chain.
+  bbs: {
+    sysopAddress: "0x0000000000000000000000000000000000000000"
+  },
+
   // ---- DEX (MNST State Exchange) ----
   // MNST trades ONLY against these exactly six quote assets; MNST is always
   // one side. No token search, no custom import, no other pairs, ever.

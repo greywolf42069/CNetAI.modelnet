@@ -230,6 +230,24 @@
     ["cellar", "/cellar/", "Citizens' Cellar (seat-gated)"], ["random", "/random/", "Random (open)"]
   ];
   var BOARD_GATES = { ann: "sysop only (founder/multisig)", gov: "seat-gated (MNST balance)", cit: "citizens", wanted: "open — hashes/evidence only", cellar: "seat-gated (MNST balance)", random: "open" };
+  /* /ann/ is sysop-only (Wolf order). Sysop = signed-in session address
+     matching CFG.bbs.sysopAddress (founder/multisig, set in config.js at
+     board deploy; zero/unset pre-deploy means NOBODY is sysop here, so
+     compose stays locked for everyone). The board contract enforces the
+     same gate on-chain when deployed; this UI lock mirrors it today. */
+  function sysopAddress() {
+    var a = CFG.bbs && CFG.bbs.sysopAddress;
+    return (typeof a === "string" && /^0x[0-9a-fA-F]{40}$/.test(a) && !/^0x0+$/.test(a))
+      ? a.toLowerCase() : null;
+  }
+  function isSysop() {
+    var a = sysopAddress();
+    return !!(a && state.session && state.session.address === a);
+  }
+  function canPost(board) { return board !== "ann" || isSysop(); }
+  var ANN_LOCKED = "🔒 /ann/ is SYSOP-ONLY — only the founder/multisig can post here. " +
+    "Compose is disabled for everyone else, and the gate is enforced on-chain " +
+    "when the board contracts deploy.";
 
   /* ---------- local posts ---------- */
   var LS = "modelnet-bbs-local-v1";
@@ -286,7 +304,8 @@
   local._nextNo = local._nextNo || 900000;
 
   function threads(board) {
-    var all = (SEED[board] || []).concat(local[board] || []);
+    var mine = (board === "ann" && !canPost(board)) ? [] : (local[board] || []);
+    var all = (SEED[board] || []).concat(mine);
     // bump order: most recent activity first
     return all.slice().sort(function (a, b) {
       var ba = Math.max(a.ts, a.replies.length ? a.replies[a.replies.length - 1].ts : 0);
@@ -425,7 +444,8 @@
         exp: r.exp, chainId: CFG.chainId || 1 });
       state.signPost = true;
       checkSeat(true);
-      openCompose(null, ""); // signed in = ready to post, form visible immediately
+      if (canPost(state.board)) openCompose(null, ""); // signed in = ready to post
+      else render(); // /ann/ non-sysop: stay locked, no compose
     }).catch(function (err) {
       API.dlg("Sign in", err && err.message === "wrong-chain"
         ? "Wrong network — sign-in needs " + (CFG.chainName || "Ethereum Mainnet") +
@@ -484,6 +504,10 @@
       '<div class="bbs-post">' + txt + '</div><div class="bbs-clear"></div>';
   }
   function actionsHtml(p, isOp) {
+    if (!canPost(state.board)) // /ann/ non-sysop: read-only, no reply/quote
+      return '<div class="bbs-actions">' +
+        (isOp ? '<button data-bbs-act="view" data-no="' + p.no + '">[View]</button>' : "") +
+        '<button data-bbs-act="report" data-no="' + p.no + '">[Report]</button></div>';
     return '<div class="bbs-actions">' +
       (isOp ? '<button data-bbs-act="open" data-no="' + p.no + '">[Reply]</button>' : "") +
       '<button data-bbs-act="quote" data-no="' + p.no + '">[Quote]</button>' +
@@ -499,6 +523,8 @@
         : "Connect a wallet to show your seat badge.") + "</div>";
   }
   function composeHtml() {
+    if (!canPost(state.board))
+      return '<div class="bbs-gov"><b>' + ANN_LOCKED + "</b></div>";
     if (!state.compose) return "";
     var isReply = state.replyTo != null;
     return '<div class="bbs-form"><b>' + (isReply ? "Reply to No." + state.replyTo : "New thread on " + boardName(state.board)[1]) + "</b>" +
@@ -522,7 +548,9 @@
       return '<button data-bbs-board="' + x[0] + '"' + (x[0] === state.board ? ' class="on"' : "") + ">" + x[1] + "</button>";
     }).join("") + "</div>";
     h += '<div class="bbs-bar"><b>' + b[1] + " — " + esc(b[2]) + "</b><span class=\"sp\"></span>" +
-      '<button class="win95-btn win95-btn-primary" data-bbs-act="new">✎ Post</button>' +
+      (canPost(state.board)
+        ? '<button class="win95-btn win95-btn-primary" data-bbs-act="new">✎ Post</button>'
+        : '<span class="bbs-session" title="' + ANN_LOCKED + '">🔒 SYSOP ONLY</span>') +
       '<button class="win95-btn" data-bbs-act="catalog">' + (state.view === "catalog" ? "Index" : "Catalog") + "</button>" +
       '<button class="win95-btn" data-bbs-act="ansi">ANSI</button>' +
       '<button class="win95-btn" data-bbs-act="seat">' + (state.seat ? "Seat ✓" : "Seat Badge") + "</button>" +
@@ -532,8 +560,9 @@
         : '<button class="win95-btn win95-btn-primary" data-bbs-act="signin">Sign in with wallet</button>') +
       "</div>";
     h += '<div class="bbs-stage">STAGE 0 — seeded boards + local compose. Gate for ' + b[1] + ": " +
-      esc(BOARD_GATES[state.board] || "open") + " (enforced on-chain when board contracts deploy; local preview only today). " +
-      "Your posts never leave this device yet.</div>";
+      esc(BOARD_GATES[state.board] || "open") + " (enforced on-chain when board contracts deploy). " +
+      (canPost(state.board) ? "Your posts never leave this device yet."
+        : "<b>" + ANN_LOCKED + "</b> Posts on other boards never leave this device yet.") + "</div>";
     h += '<div class="bbs-main">' + govBox() + composeHtml();
     var list = threads(state.board);
     if (state.view === "catalog") {
@@ -561,10 +590,13 @@
             return '<div class="bbs-reply">' + postHtml(r, false) + actionsHtml(r, false) + "</div>";
           }).join("") + "</div>";
       }).join("");
-      if (!list.length) h += '<div class="bbs-empty"><span class="big">🟣</span>No threads on ' + b[1] + ' yet.<br>Found one, citizen.</div>';
+      if (!list.length) h += '<div class="bbs-empty"><span class="big">🟣</span>No threads on ' + b[1] + " yet." +
+        (canPost(state.board) ? "<br>Found one, citizen." : "<br>Sysop announcements will appear here.") + "</div>";
     }
     h += "</div>";
-    h += '<div class="bbs-postbar"><button class="win95-btn win95-btn-primary" data-bbs-act="new">✎ Post to ' + b[1] + '</button>' +
+    h += '<div class="bbs-postbar">' + (canPost(state.board)
+      ? '<button class="win95-btn win95-btn-primary" data-bbs-act="new">✎ Post to ' + b[1] + '</button>'
+      : '<span class="win95-btn win95-btn-primary" aria-disabled="true" style="opacity:.65;text-align:center">🔒 /ann/ SYSOP-ONLY — read only</span>') +
       (state.session ? '<span class="bbs-session">🟣 ' + esc(shortAddr(state.session.address)) + "</span>"
         : '<button class="win95-btn" data-bbs-act="signin">Sign in</button>') + "</div>";
     body.innerHTML = h;
@@ -614,10 +646,15 @@
     var cat = e.target.closest ? e.target.closest("[data-bbs-open]") : null;
     if (cat) { state.threadNo = +cat.getAttribute("data-bbs-open"); state.view = "thread"; render(); return; }
     var q = e.target.closest ? e.target.closest("[data-bbs-quote]") : null;
-    if (q) { e.preventDefault(); openCompose(state.threadNo, ">>" + q.getAttribute("data-bbs-quote") + "\n"); return; }
+    if (q) { e.preventDefault();
+      if (canPost(state.board)) openCompose(state.threadNo, ">>" + q.getAttribute("data-bbs-quote") + "\n");
+      return; }
     var noEl = e.target.closest ? e.target.closest("[data-bbs-no]") : null;
-    if (noEl) { openCompose(state.view === "thread" ? state.threadNo : +noEl.getAttribute("data-bbs-no"),
-      ">>" + noEl.getAttribute("data-bbs-no") + "\n"); return; }
+    if (noEl) {
+      if (!canPost(state.board)) { state.threadNo = +noEl.getAttribute("data-bbs-no");
+        state.view = "thread"; state.compose = false; render(); return; }
+      openCompose(state.view === "thread" ? state.threadNo : +noEl.getAttribute("data-bbs-no"),
+        ">>" + noEl.getAttribute("data-bbs-no") + "\n"); return; }
     var btn = e.target.closest ? e.target.closest("[data-bbs-act]") : null;
     if (!btn) return;
     var act = btn.getAttribute("data-bbs-act"), no = +(btn.getAttribute("data-no") || 0);
@@ -627,6 +664,7 @@
     else if (act === "seat") checkSeat();
     else if (act === "signin") signIn();
     else if (act === "signout") signOut();
+    else if (act === "view") { state.threadNo = no; state.view = "thread"; state.compose = false; render(); }
     else if (act === "open") { state.threadNo = no; state.view = "thread"; openCompose(no, ""); }
     else if (act === "quote") openCompose(state.view === "thread" ? state.threadNo : no, ">>" + no + "\n");
     else if (act === "back") { state.view = "index"; state.compose = false; render(); }
@@ -642,6 +680,7 @@
   });
 
   function openCompose(replyTo, prefill) {
+    if (!canPost(state.board)) { state.compose = false; state.replyTo = null; render(); return; }
     state.compose = true; state.replyTo = replyTo;
     if (replyTo != null) { state.threadNo = replyTo; state.view = "thread"; }
     render();
@@ -652,6 +691,7 @@
   }
 
   function submit() {
+    if (!canPost(state.board)) { state.compose = false; render(); return; }
     var name = ($("bbs-f-name").value || "").trim() || "Anonymous";
     var text = ($("bbs-f-body").value || "").trim();
     var subjEl = $("bbs-f-subj");
