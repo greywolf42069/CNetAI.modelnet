@@ -22,7 +22,7 @@ def check(name, cond, detail=''):
 # ---- dummy identities (constructed, never literals) ----
 def dummy(byte): return '0x' + byte * 20
 ADDR = {'MNST': dummy('11'), 'VRGDA_AUCTION': dummy('22'), 'SPONSOR_VAULT': dummy('33'),
-        'FEE_SPLITTER': dummy('44'), 'AMM': dummy('55'), 'BOUNTY_RESERVE': dummy('66'),
+        'FEE_SPLITTER': dummy('44'), 'AMM': dummy('55'),
         'SEAT_STAKING': dummy('77'), 'FOUNDER_VESTING': dummy('88'), 'LIQUIDITY_SEEDER': dummy('99')}
 ACCOUNT = dummy('aa')
 TXHASH = '0x' + 'cd' * 32
@@ -36,12 +36,12 @@ def err_string(reason):
 
 def rpc_eth_call(data):
     sel, args = data[:10], data[10:]
-    if RPC['sim_revert'] and sel in ('0x40993b26','0x5b480bac','0x8e19899e','0xa694fc3a','0x2e17de78','0x4e71d92d','0x095ea7b3'):
+    if RPC['sim_revert'] and sel in ('0x40993b26','0x5b480bac','0x8e19899e','0xa694fc3a','0x2e17de78','0x095ea7b3'):
         return {'error': {'code': 3, 'message': 'execution reverted: cost>maxCost',
                           'data': err_string('cost>maxCost')}}
     views = {'0x02c7e7af': 12 * 10**18, '0x55234ec0': 730 * 10**18,
              '0x398482d8': 222 * 10**15, '0x70a08231': 5 * 10**18,
-             '0x98807d84': 2 * 10**18, '0x008cc262': 5 * 10**16,
+             '0x98807d84': 2 * 10**18,
              '0xdd62ed3e': RPC['allowance']}
     if sel == '0xed1bd76c':  # quote(qty) = qty * 0.222 ETH
         return {'result': '0x' + word(int(args[:64], 16) * 222 // 1000)}
@@ -119,9 +119,10 @@ def live_config(launch_iso=None, rpc=None):
 MOCK_WALLET = """
 window.__mock = {chain:'0x1', mode:'ok', receipt:'0x1', receiptNulls:0, ethCallFails:false, account:'%s', handlers:{}};
 window.__txs = [];
-window.__mock.emit = (ev, arg) => { if (window.__mock.handlers[ev]) window.__mock.handlers[ev](arg); };
+window.__mock.emit = (ev, arg) => { (window.__mock.handlers[ev] || []).forEach(fn => fn(arg)); };
 window.ethereum = {
-  on: (ev, fn) => { window.__mock.handlers[ev] = fn; },
+  on: (ev, fn) => { (window.__mock.handlers[ev] = window.__mock.handlers[ev] || []).push(fn); },
+  removeListener: (ev, fn) => { window.__mock.handlers[ev] = (window.__mock.handlers[ev] || []).filter(f => f !== fn); },
   request: async ({method, params}) => {
     const m = window.__mock;
     if (method === 'eth_requestAccounts') {
@@ -161,6 +162,10 @@ def new_page(browser, wallet=True):
     pg._errs = errs
     if wallet: pg.add_init_script(MOCK_WALLET)
     pg.goto(BASE); pg.wait_for_timeout(700)
+    # The terminal opens FOUNDING.TXT at boot on top of the desktop.
+    # Close it with a real tap so desktop icons are reachable.
+    if pg.locator('#win-manifesto .tb-close').is_visible():
+        pg.tap('#win-manifesto .tb-close'); pg.wait_for_timeout(120)
     return ctx, pg
 
 def vis(pg, sel):
@@ -336,13 +341,14 @@ with sync_playwright() as p:
           tx['data'].startswith('0x8e19899e') and tx['data'][10:] == pg.evaluate("window.__txs[0].data.slice(10,74)"))
     ctx.close()
 
-    # ---------- stake (exact approval) / unstake / claim ----------
+    # ---------- stake (exact approval) / unstake ----------
     RPC['allowance'] = 0
     ctx, pg = new_page(b); connect(pg); open_win(pg, 'win-treasury')
     pg.wait_for_function("document.querySelector('#stk-balance').textContent.includes('5 MNST')", timeout=8000)
     check('stake: balances from chain',
-          text(pg, '#stk-staked') == '2 MNST' and text(pg, '#stk-earned') == '0.05 ETH',
-          text(pg, '#stk-staked') + ' / ' + text(pg, '#stk-earned'))
+          text(pg, '#stk-staked') == '2 MNST' and pg.locator('#stk-claim-btn').count() == 0
+          and pg.locator('#stk-earned').count() == 0,
+          text(pg, '#stk-staked'))
     pg.evaluate("document.querySelector('#stk-stake-btn').scrollIntoView()")
     pg.screenshot(path=os.path.join(HERE, 'shot-live-stake.png'))
     pg.fill('#stk-amt', '0.05'); pg.tap('#stk-stake-btn'); pg.wait_for_timeout(400)
@@ -366,13 +372,9 @@ with sync_playwright() as p:
     check('stake: stake tx after approval', tx['to'] == ADDR['SEAT_STAKING']
           and tx['data'].startswith('0xa694fc3a') and int(tx['data'][10:74], 16) == 15 * 10**17)
     tap_dlg(pg, 'OK')
-    pg.tap('#stk-claim-btn'); wait_dlg(pg, 'Claim ETH?')
-    tap_dlg(pg, 'Confirm in wallet'); wait_dlg(pg, 'Success', timeout=10000)
-    check('claim: tx selector', pg.evaluate("window.__txs[2].data") == '0x4e71d92d')
-    tap_dlg(pg, 'OK')
     pg.fill('#stk-amt', '0.5'); pg.tap('#stk-unstake-btn'); wait_dlg(pg, 'Unstake seats?')
     tap_dlg(pg, 'Confirm in wallet'); wait_dlg(pg, 'Success', timeout=10000)
-    check('unstake: tx selector+amount', pg.evaluate("window.__txs[3].data").startswith('0x2e17de78'))
+    check('unstake: tx selector+amount', pg.evaluate("window.__txs[2].data").startswith('0x2e17de78'))
     check('stake page: no JS errors', not pg._errs, '; '.join(pg._errs[:2]))
     ctx.close()
 
@@ -416,6 +418,7 @@ with sync_playwright() as p:
     # JSON-RPC error on endpoint 1 retries endpoint 2 (reads + quorum)
     RPC['rpc1_error'] = True
     ctx, pg = new_page(b); connect(pg); open_win(pg, 'win-auction')
+    pg.fill('#auc-qty', '1'); pg.wait_for_timeout(150)
     pg.tap('#auc-buy-btn'); wait_dlg(pg, 'Buy seats?')
     check('hardening: rpc error retries next endpoint, quote ok',
           '0.222 ETH' in dlg_msg(pg), dlg_msg(pg).replace('\n', ' | ')[:140])
@@ -450,8 +453,8 @@ with sync_playwright() as p:
     check('hardening: board staleness meta visible',
           'to block 12345' in text(pg, '#lb-board-meta'), text(pg, '#lb-board-meta'))
     check('hardening: version/genesis line visible',
-          'Terminal v5' in text(pg, '#config-version-line')
-          and 'config v2' in text(pg, '#config-version-line')
+          'Terminal v6' in text(pg, '#config-version-line')
+          and 'config v7' in text(pg, '#config-version-line')
           and 'genesis' in text(pg, '#config-version-line'),
           text(pg, '#config-version-line')[:160])
     ctx.close(); BOARD_JSON[0] = None
@@ -462,10 +465,12 @@ with sync_playwright() as p:
     pg.tap('#auc-buy-btn'); pg.wait_for_timeout(400)
     check('pre-launch: buy explains, sends nothing',
           dlg_title(pg) == 'Pre-launch' and pg.evaluate("window.__txs.length") == 0, dlg_title(pg))
-    tap_dlg(pg, 'OK'); open_win(pg, 'win-treasury')
-    pg.evaluate("document.querySelector('#stk-claim-btn').scrollIntoView()")
-    pg.tap('#stk-claim-btn'); pg.wait_for_timeout(400)
-    check('pre-launch: claim explains', dlg_title(pg) == 'Pre-launch', dlg_title(pg))
+    tap_dlg(pg, 'OK')
+    pg.tap('#win-auction .tb-close'); pg.wait_for_timeout(200)
+    open_win(pg, 'win-treasury')
+    check('pre-launch: no claim or reward surface',
+          pg.locator('#stk-claim-btn').count() == 0 and pg.locator('#stk-earned').count() == 0
+          and not vis(pg, '#win-dialog'))
     ctx.close()
     b.close()
 

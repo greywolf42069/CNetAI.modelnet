@@ -665,7 +665,7 @@ can build, verify, and mirror it before then.
   and runtime bytecode, differential tests, and recorded hashes.
   All 6 genesis Huff contracts present (SeatStaking landed 2026-12-13;
   Wolf rulings 2026-12-18/19: NO voting at all, BountyReserve deleted
-  from genesis — reserve share 0%, staking reward share 0%, seat-sale
+  from genesis; reserve share 0%, staking reward share 0%, seat-sale
   proceeds 35% founder vesting / 65% remainder LiquiditySeeder, protocol
   fees founder decay 40/25/15/10/5 with the depth remainder pushed to
   LiquiditySeeder; a staked seat is forum gating plus a future host-pay

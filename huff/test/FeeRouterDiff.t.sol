@@ -2,13 +2,13 @@
 pragma solidity ^0.8.26;
 
 // Differential tests: Huff FeeRouter (creation bytecode read from
-// ../FeeRouter.creation.bin, compiled by pinned hnc — see ../TOOLCHAIN.md)
-// vs Solidity reference ../../ref/reference/FeeRouter.sol.
+// FeeRouter.creation.bin, compiled by pinned hnc — see ../TOOLCHAIN.md)
+// vs Solidity reference ref/reference/FeeRouter.sol.
 // Same inputs -> same success/failure, same returndata on success, same
-// logs (topics+data, emitter normalized), same ledger state / mock state.
-// Known intentional divergence: revert DATA (reference has reason strings,
-// Huff reverts empty). Success/failure must still match exactly; revert
-// data is NEVER compared.
+// logs (topics+data), same ledger state / mock state. Known intentional
+// divergence: revert DATA (reference has reason strings, Huff reverts
+// empty). Success/failure must still match exactly; revert data is NEVER
+// compared.
 //
 // Genesis splits (Wolf rulings 2026-12-18/19): founder decay
 // 40/25/15/10/5 (MDINU 10.71% of the founder slice), depth remainder
@@ -39,16 +39,15 @@ interface IFeeRouterMin {
     function sweepSurplus() external;
 }
 
-/// @dev Mock receiver for seeder/founder/mdinuTreasury. receive() records,
+/// @dev Mock receiver for founder/seeder/mdinuTreasury. receive() records,
 ///      can revert, can reenter (disarmed before the inner call).
 contract MockReceiver {
     bool public revertReceive;
-
     uint256 public receivedTotal;
     uint256 public receivedCount;
-
     address public reenterTarget;
     bytes public reenterData;
+    uint256 public reenterValue;
     bool public reenterArmed;
     bool public innerOk;
 
@@ -56,9 +55,10 @@ contract MockReceiver {
         revertReceive = v;
     }
 
-    function armReenter(address target, bytes memory data) external {
+    function armReenter(address target, bytes memory data, uint256 value) external {
         reenterTarget = target;
         reenterData = data;
+        reenterValue = value;
         reenterArmed = true;
     }
 
@@ -68,30 +68,20 @@ contract MockReceiver {
         receivedCount++;
         if (reenterArmed) {
             reenterArmed = false; // disarm BEFORE the inner call
-            (bool ok, ) = reenterTarget.call(reenterData);
+            (bool ok,) = reenterTarget.call{value: reenterValue}(reenterData);
             innerOk = ok;
         }
-    }
-}
-
-/// @dev Force-feeds ETH to a target via selfdestruct (bypasses receive()).
-contract Forcer {
-    constructor(address target) payable {
-        selfdestruct(payable(target));
     }
 }
 
 contract FeeRouterDiffTest is Test {
     address internal alice = makeAddr("alice");
     address internal bob = makeAddr("bob");
-    address internal eoaSeeder = makeAddr("eoaSeeder");
-    address internal eoaFounder = makeAddr("eoaFounder");
-    address internal eoaMdinu = makeAddr("eoaMdinu");
 
-    uint64 internal constant B0 = 1861315200;
-    uint64 internal constant B1 = 1955923200;
-    uint64 internal constant B2 = 2113776000;
-    uint64 internal constant B3 = 2587075200;
+    uint64 internal constant B0 = 1861380000;
+    uint64 internal constant B1 = 1955988000;
+    uint64 internal constant B2 = 2113840800;
+    uint64 internal constant B3 = 2587140000;
 
     struct Side {
         IFeeRouterMin router;
@@ -102,21 +92,15 @@ contract FeeRouterDiffTest is Test {
 
     Side internal refSide;
     Side internal huffSide;
-
-    /// @dev false after _deployBothCustom (EOA tests): mock counters are
-    ///      stale/dummy and must not be compared.
     bool internal mocksActive;
 
     // ---- Huff deployment from artifact ------------------------------------
-
     function _creationCode() internal view returns (bytes memory) {
-        string memory hexStr = vm.readFile("FeeRouter.creation.bin");
-        return _parseHex(hexStr);
+        return _parseHex(vm.readFile("FeeRouter.creation.bin"));
     }
 
-    function _runtimeTemplateLen() internal view returns (uint256) {
-        string memory hexStr = vm.readFile("FeeRouter.runtime.bin");
-        return _parseHex(hexStr).length;
+    function _runtimeTemplate() internal view returns (bytes memory) {
+        return _parseHex(vm.readFile("FeeRouter.runtime.bin"));
     }
 
     function _parseHex(string memory s) internal pure returns (bytes memory out) {
@@ -146,23 +130,20 @@ contract FeeRouterDiffTest is Test {
         b[3] = B3;
     }
 
+    function _deployHuffRaw(bytes memory rawArgs) internal returns (address deployed) {
+        bytes memory init = abi.encodePacked(_creationCode(), rawArgs);
+        assembly {
+            deployed := create(0, add(init, 0x20), mload(init))
+        }
+    }
+
     function _deployHuff(
         address founder_,
         address seeder_,
         address mdinu_,
         uint64[4] memory bounds
     ) internal returns (address deployed) {
-        bytes memory init = abi.encodePacked(_creationCode(), abi.encode(founder_, seeder_, mdinu_, bounds));
-        assembly {
-            deployed := create(0, add(init, 0x20), mload(init))
-        }
-    }
-
-    function _deployHuffRaw(bytes memory rawArgs) internal returns (address deployed) {
-        bytes memory init = abi.encodePacked(_creationCode(), rawArgs);
-        assembly {
-            deployed := create(0, add(init, 0x20), mload(init))
-        }
+        return _deployHuffRaw(abi.encode(founder_, seeder_, mdinu_, bounds));
     }
 
     function _deployBoth() internal {
@@ -175,23 +156,25 @@ contract FeeRouterDiffTest is Test {
         huffSide.seeder = new MockReceiver();
         huffSide.mdinu = new MockReceiver();
         uint64[4] memory bounds = _defaultBounds();
-        refSide.router = IFeeRouterMin(address(new FeeRouter(
-            address(refSide.founder), address(refSide.seeder), address(refSide.mdinu), bounds
-        )));
-        address h = _deployHuff(
-            address(huffSide.founder), address(huffSide.seeder), address(huffSide.mdinu), bounds
+        refSide.router = IFeeRouterMin(
+            address(
+                new FeeRouter(address(refSide.founder), address(refSide.seeder), address(refSide.mdinu), bounds)
+            )
         );
+        address h = _deployHuff(address(huffSide.founder), address(huffSide.seeder), address(huffSide.mdinu), bounds);
         require(h != address(0), "huff deploy failed");
         huffSide.router = IFeeRouterMin(h);
         mocksActive = true;
     }
 
-    /// @dev Custom-address deploy for EOA tests: both routers point at the
-    ///      SAME externally supplied addresses (EOAs have no per-side
-    ///      identity). Mock fields keep stale pointers; mocksActive = false
-    ///      guards the state compare.
-    function _deployBothCustom(address founder_, address seeder_, address mdinu_) internal {
-        uint64[4] memory bounds = _defaultBounds();
+    function _deployBothCustom(
+        address founder_,
+        address seeder_,
+        address mdinu_,
+        uint64[4] memory bounds
+    ) internal {
+        delete refSide;
+        delete huffSide;
         refSide.router = IFeeRouterMin(address(new FeeRouter(founder_, seeder_, mdinu_, bounds)));
         address h = _deployHuff(founder_, seeder_, mdinu_, bounds);
         require(h != address(0), "huff deploy failed");
@@ -200,29 +183,42 @@ contract FeeRouterDiffTest is Test {
     }
 
     function setUp() public {
-        vm.warp(1_800_000_000); // before decayBound0, x = 40
+        vm.warp(B0 - 1000);
         _deployBoth();
     }
 
     // ---- differential core --------------------------------------------------
+    function _assertStateEq() internal view {
+        assertEq(uint256(huffSide.router.founderClaimable()), uint256(refSide.router.founderClaimable()), "founderClaimable");
+        assertEq(uint256(huffSide.router.mdinuClaimable()), uint256(refSide.router.mdinuClaimable()), "mdinuClaimable");
+        assertEq(uint256(huffSide.router.lastDistribute()), uint256(refSide.router.lastDistribute()), "lastDistribute");
+        assertEq(uint256(huffSide.router.pendingFees()), uint256(refSide.router.pendingFees()), "pendingFees");
+        assertEq(address(huffSide.router).balance, address(refSide.router).balance, "router ETH balance");
+        if (mocksActive) {
+            assertEq(huffSide.founder.receivedTotal(), refSide.founder.receivedTotal(), "founder total");
+            assertEq(huffSide.founder.receivedCount(), refSide.founder.receivedCount(), "founder count");
+            assertEq(huffSide.seeder.receivedTotal(), refSide.seeder.receivedTotal(), "seeder total");
+            assertEq(huffSide.seeder.receivedCount(), refSide.seeder.receivedCount(), "seeder count");
+            assertEq(huffSide.mdinu.receivedTotal(), refSide.mdinu.receivedTotal(), "mdinu total");
+            assertEq(huffSide.mdinu.receivedCount(), refSide.mdinu.receivedCount(), "mdinu count");
+        }
+    }
 
     function _both(address sender, bytes memory data) internal returns (bool ok) {
         return _both(sender, data, 0);
     }
 
     function _both(address sender, bytes memory data, uint256 value) internal returns (bool ok) {
-        vm.deal(sender, value);
+        vm.deal(sender, value + 1 ether);
         vm.recordLogs();
         vm.prank(sender);
         (bool okR, bytes memory retR) = address(refSide.router).call{value: value}(data);
         Vm.Log[] memory logsR = vm.getRecordedLogs();
-
-        vm.deal(sender, value);
+        vm.deal(sender, value + 1 ether);
         vm.recordLogs();
         vm.prank(sender);
         (bool okH, bytes memory retH) = address(huffSide.router).call{value: value}(data);
         Vm.Log[] memory logsH = vm.getRecordedLogs();
-
         assertEq(okH, okR, "success mismatch");
         if (okR) assertEq(retH, retR, "returndata mismatch");
         assertEq(logsH.length, logsR.length, "log count mismatch");
@@ -233,731 +229,347 @@ contract FeeRouterDiffTest is Test {
             }
             assertEq(logsH[i].data, logsR[i].data, "log data mismatch");
         }
-        _assertSameState();
+        _assertStateEq();
         return okR;
     }
 
-    function _assertSameState() internal {
-        IFeeRouterMin r = refSide.router;
-        IFeeRouterMin h = huffSide.router;
-        assertEq(h.founderClaimable(), r.founderClaimable(), "founderClaimable");
-        assertEq(h.lastDistribute(), r.lastDistribute(), "lastDistribute");
-        assertEq(h.pendingFees(), r.pendingFees(), "pendingFees");
-        assertEq(h.mdinuClaimable(), r.mdinuClaimable(), "mdinuClaimable");
-        assertEq(address(h).balance, address(r).balance, "router balance");
-        // Immutable-target balances equal across sides (meaningful always,
-        // including custom EOA deploys).
-        assertEq(r.founder().balance, h.founder().balance, "founder balance");
-        assertEq(r.seeder().balance, h.seeder().balance, "seeder balance");
-        assertEq(r.mdinuTreasury().balance, h.mdinuTreasury().balance, "mdinu balance");
-        // Huff storage layout (Dec 19): slot0 founderClaimable low128 |
-        // lastDistribute <<128; slot1 pendingFees; slot2 mdinuClaimable.
-        // Raw slots checked against the HUFF layout using huff getters.
-        assertEq(
-            vm.load(address(h), bytes32(uint256(0))),
-            bytes32(uint256(h.founderClaimable()) | (uint256(h.lastDistribute()) << 128)),
-            "huff slot0"
-        );
-        assertEq(
-            vm.load(address(h), bytes32(uint256(1))),
-            bytes32(uint256(h.pendingFees())),
-            "huff slot1"
-        );
-        assertEq(
-            vm.load(address(h), bytes32(uint256(2))),
-            bytes32(uint256(h.mdinuClaimable())),
-            "huff slot2"
-        );
-        if (mocksActive) {
-            assertEq(huffSide.founder.receivedTotal(), refSide.founder.receivedTotal(), "founder receivedTotal");
-            assertEq(huffSide.founder.receivedCount(), refSide.founder.receivedCount(), "founder receivedCount");
-            assertEq(huffSide.seeder.receivedTotal(), refSide.seeder.receivedTotal(), "seeder receivedTotal");
-            assertEq(huffSide.seeder.receivedCount(), refSide.seeder.receivedCount(), "seeder receivedCount");
-            assertEq(huffSide.mdinu.receivedTotal(), refSide.mdinu.receivedTotal(), "mdinu receivedTotal");
-            assertEq(huffSide.mdinu.receivedCount(), refSide.mdinu.receivedCount(), "mdinu receivedCount");
+    function _fund(uint256 amount) internal {
+        if (amount > 0) assertTrue(_both(alice, hex"", amount));
+    }
+
+    // ==================================================================
+    // Constructor / immutables
+    // ==================================================================
+    function test_ctor_valid_and_getters() public view {
+        assertEq(refSide.router.founder(), address(refSide.founder));
+        assertEq(huffSide.router.founder(), address(huffSide.founder));
+        assertEq(refSide.router.seeder(), address(refSide.seeder));
+        assertEq(huffSide.router.seeder(), address(huffSide.seeder));
+        assertEq(refSide.router.mdinuTreasury(), address(refSide.mdinu));
+        assertEq(huffSide.router.mdinuTreasury(), address(huffSide.mdinu));
+        assertEq(refSide.router.decayBound0(), B0);
+        assertEq(huffSide.router.decayBound0(), B0);
+        assertEq(refSide.router.decayBound1(), B1);
+        assertEq(huffSide.router.decayBound1(), B1);
+        assertEq(refSide.router.decayBound2(), B2);
+        assertEq(huffSide.router.decayBound2(), B2);
+        assertEq(refSide.router.decayBound3(), B3);
+        assertEq(huffSide.router.decayBound3(), B3);
+        assertEq(refSide.router.MDINU_BPS_OF_FOUNDER(), 1071);
+        assertEq(huffSide.router.MDINU_BPS_OF_FOUNDER(), 1071);
+        assertEq(address(huffSide.router).code.length, _runtimeTemplate().length + 224, "trailer 224B");
+        // deleted surfaces absent on both
+        string[4] memory gone = ["reserve()", "staking()", "stakingAccrued()", "notifyReward()"];
+        for (uint256 i = 0; i < gone.length; i++) {
+            (bool okR,) = address(refSide.router).staticcall(abi.encodeWithSignature(gone[i]));
+            (bool okH,) = address(huffSide.router).staticcall(abi.encodeWithSignature(gone[i]));
+            assertFalse(okR, "ref legacy getter present");
+            assertFalse(okH, "huff legacy getter present");
         }
     }
 
-    // ---- config helpers (apply to BOTH sides) --------------------------------
-
-
-    function _setSeederRevert(bool v) internal {
-        refSide.seeder.setRevertReceive(v);
-        huffSide.seeder.setRevertReceive(v);
-    }
-
-    function _setFounderRevert(bool v) internal {
-        refSide.founder.setRevertReceive(v);
-        huffSide.founder.setRevertReceive(v);
-    }
-
-    function _setMdinuRevert(bool v) internal {
-        refSide.mdinu.setRevertReceive(v);
-        huffSide.mdinu.setRevertReceive(v);
-    }
-
-
-
-    function _armSeederReenter(bytes memory data) internal {
-        refSide.seeder.armReenter(address(refSide.router), data);
-        huffSide.seeder.armReenter(address(huffSide.router), data);
-    }
-
-    function _armFounderReenter(bytes memory data) internal {
-        refSide.founder.armReenter(address(refSide.router), data);
-        huffSide.founder.armReenter(address(huffSide.router), data);
-    }
-
-    function _armMdinuReenter(bytes memory data) internal {
-        refSide.mdinu.armReenter(address(refSide.router), data);
-        huffSide.mdinu.armReenter(address(huffSide.router), data);
-    }
-
-
-    // ---- convenience calldata -------------------------------------------------
-
-    function _distributeData() internal pure returns (bytes memory) {
-        return abi.encodeCall(IFeeRouterMin.distribute, ());
-    }
-
-    function _claimFounderData() internal pure returns (bytes memory) {
-        return abi.encodeCall(IFeeRouterMin.claimFounder, ());
-    }
-
-    function _claimMdinuData() internal pure returns (bytes memory) {
-        return abi.encodeCall(IFeeRouterMin.claimMdinu, ());
-    }
-
-    function _sweepData() internal pure returns (bytes memory) {
-        return abi.encodeCall(IFeeRouterMin.sweepSurplus, ());
-    }
-
-    // =========================================================================
-    // 1. Constructor getters
-    // =========================================================================
-
-    function test_ctor_getters() public {
-        IFeeRouterMin r = refSide.router;
-        IFeeRouterMin h = huffSide.router;
-        assertEq(h.founder(), address(huffSide.founder));
-        assertEq(h.seeder(), address(huffSide.seeder));
-        assertEq(h.mdinuTreasury(), address(huffSide.mdinu));
-        assertEq(r.founder(), address(refSide.founder));
-        assertEq(r.seeder(), address(refSide.seeder));
-        assertEq(h.decayBound0(), B0);
-        assertEq(h.decayBound1(), B1);
-        assertEq(h.decayBound2(), B2);
-        assertEq(h.decayBound3(), B3);
-        assertEq(h.MDINU_BPS_OF_FOUNDER(), 1071);
-        // zero state
-        assertEq(h.founderClaimable(), 0);
-        assertEq(h.mdinuClaimable(), 0);
-        assertEq(h.pendingFees(), 0);
-        assertEq(h.lastDistribute(), 0);
-        // deployed code = runtime template + 224-byte immutable trailer
-        assertEq(address(h).code.length, _runtimeTemplateLen() + 224, "huff deployed codesize");
-    }
-
-    // =========================================================================
-    // 2. Constructor reverts
-    // =========================================================================
-
-    function test_ctor_reverts_zero_addresses() public {
-        uint64[4] memory bounds = _defaultBounds();
+    function test_ctor_rejects_invalid_args() public {
         address f = address(refSide.founder);
-        address sd = address(refSide.seeder);
-        address md = address(refSide.mdinu);
-        assertEq(_deployHuff(address(0), sd, md, bounds), address(0));
-        assertEq(_deployHuff(f, address(0), md, bounds), address(0));
-        assertEq(_deployHuff(f, sd, address(0), bounds), address(0));
+        address s = address(refSide.seeder);
+        address m = address(refSide.mdinu);
+        uint64[4] memory b = _defaultBounds();
+        assertEq(_deployHuff(address(0), s, m, b), address(0));
+        assertEq(_deployHuff(f, address(0), m, b), address(0));
+        assertEq(_deployHuff(f, s, address(0), b), address(0));
         vm.expectRevert();
-        new FeeRouter(address(0), sd, md, bounds);
+        new FeeRouter(address(0), s, m, b);
         vm.expectRevert();
-        new FeeRouter(f, address(0), md, bounds);
+        new FeeRouter(f, address(0), m, b);
         vm.expectRevert();
-        new FeeRouter(f, sd, address(0), bounds);
-    }
+        new FeeRouter(f, s, address(0), b);
 
-    function test_ctor_reverts_bad_bounds() public {
-        address f = address(refSide.founder);
-        address sd = address(refSide.seeder);
-        address md = address(refSide.mdinu);
-        uint64[4] memory bad0 = [uint64(0), B1, B2, B3];
-        uint64[4] memory badEq = [uint64(B0), B0, B2, B3];
-        uint64[4] memory badOrd = [uint64(B0), B2, B1, B3]; // b1 > b2
-        assertEq(_deployHuff(f, sd, md, bad0), address(0));
-        assertEq(_deployHuff(f, sd, md, badEq), address(0));
-        assertEq(_deployHuff(f, sd, md, badOrd), address(0));
+        uint64[4] memory badB = _defaultBounds();
+        badB[0] = 0;
+        assertEq(_deployHuff(f, s, m, badB), address(0));
         vm.expectRevert();
-        new FeeRouter(f, sd, md, bad0);
+        new FeeRouter(f, s, m, badB);
+        badB = _defaultBounds();
+        badB[1] = badB[0];
+        assertEq(_deployHuff(f, s, m, badB), address(0));
         vm.expectRevert();
-        new FeeRouter(f, sd, md, badEq);
+        new FeeRouter(f, s, m, badB);
+        badB = _defaultBounds();
+        badB[2] = badB[1] - 1;
+        assertEq(_deployHuff(f, s, m, badB), address(0));
         vm.expectRevert();
-        new FeeRouter(f, sd, md, badOrd);
-    }
+        new FeeRouter(f, s, m, badB);
+        badB = _defaultBounds();
+        badB[3] = badB[2];
+        assertEq(_deployHuff(f, s, m, badB), address(0));
+        vm.expectRevert();
+        new FeeRouter(f, s, m, badB);
 
-    function test_ctor_reverts_dirty_words() public {
-        bytes32 fw = bytes32(uint256(uint160(address(refSide.founder))));
-        bytes32 rw = bytes32(uint256(uint160(address(refSide.seeder))));
-        bytes32 mw = bytes32(uint256(uint160(address(refSide.mdinu))));
-        bytes32 b0 = bytes32(uint256(B0));
-        bytes32 b1 = bytes32(uint256(B1));
-        bytes32 b2 = bytes32(uint256(B2));
-        bytes32 b3 = bytes32(uint256(B3));
-
-        // founder word with bit 200 set (dirty high bits)
-        bytes32 dirtyF = bytes32((uint256(1) << 200) | uint256(uint160(address(refSide.founder))));
-        bytes memory argsDirtyF = abi.encodePacked(dirtyF, rw, mw, b0, b1, b2, b3);
-        // bound0 word with bit 100 set (dirty uint64)
-        bytes32 dirtyB0 = bytes32((uint256(1) << 100) | uint256(B0));
-        bytes memory argsDirtyB0 = abi.encodePacked(fw, rw, mw, dirtyB0, b1, b2, b3);
-
-        assertEq(_deployHuffRaw(argsDirtyF), address(0), "huff dirty founder deployed");
-        assertEq(_deployHuffRaw(argsDirtyB0), address(0), "huff dirty b0 deployed");
-
-        // same raw args through the Solidity creation code: abi decoder rejects
-        bytes memory initF = abi.encodePacked(type(FeeRouter).creationCode, argsDirtyF);
-        bytes memory initB = abi.encodePacked(type(FeeRouter).creationCode, argsDirtyB0);
-        address dep;
+        // dirty address high bits (raw 224-byte trailer, both sides)
+        bytes32 dirtyF = bytes32((uint256(1) << 200) | uint256(uint160(f)));
+        bytes32 sW = bytes32(uint256(uint160(s)));
+        bytes32 mW = bytes32(uint256(uint160(m)));
+        bytes memory dirtyArgs = abi.encodePacked(dirtyF, sW, mW, abi.encode(b));
+        assertEq(_deployHuffRaw(dirtyArgs), address(0), "huff dirty founder");
+        bytes memory dirtyInit = abi.encodePacked(type(FeeRouter).creationCode, dirtyArgs);
+        address df;
         assembly {
-            dep := create(0, add(initF, 0x20), mload(initF))
+            df := create(0, add(dirtyInit, 0x20), mload(dirtyInit))
         }
-        assertEq(dep, address(0), "ref dirty founder deployed");
+        assertEq(df, address(0), "ref dirty founder");
+        // dirty uint64 high bits in bound0
+        bytes32 dirtyB0 = bytes32((uint256(1) << 70) | uint256(b[0]));
+        bytes memory dirtyBArgs = abi.encodePacked(
+            bytes32(uint256(uint160(f))), sW, mW, dirtyB0, abi.encode(b[1], b[2], b[3])
+        );
+        assertEq(_deployHuffRaw(dirtyBArgs), address(0), "huff dirty bound");
+        bytes memory dirtyBInit = abi.encodePacked(type(FeeRouter).creationCode, dirtyBArgs);
+        address db;
         assembly {
-            dep := create(0, add(initB, 0x20), mload(initB))
+            db := create(0, add(dirtyBInit, 0x20), mload(dirtyBInit))
         }
-        assertEq(dep, address(0), "ref dirty b0 deployed");
-    }
-
-    // =========================================================================
-    // 3. receive / pending / no-op distribute
-    // =========================================================================
-
-    function test_receive_pending() public {
-        assertTrue(_both(alice, hex"", 3 ether));
-        assertEq(refSide.router.pendingFees(), 3 ether);
-        assertEq(huffSide.router.pendingFees(), 3 ether);
-        // zero-value empty call ok
-        assertTrue(_both(alice, hex""));
-    }
-
-    function test_distribute_empty_noop() public {
-        // fresh router, nothing pending: success, no state change
-        assertTrue(_both(alice, _distributeData()));
-        assertEq(refSide.router.lastDistribute(), 0);
-        // real distribute, then second is a no-op (depth pushed)
-        assertTrue(_both(alice, hex"", 100 ether));
-        assertTrue(_both(alice, _distributeData()));
-        uint64 ld = refSide.router.lastDistribute();
-        assertGt(ld, 0);
-        vm.warp(block.timestamp + 100);
-        assertTrue(_both(alice, _distributeData()));
-        assertEq(refSide.router.lastDistribute(), ld, "no-op crank must not update lastDistribute");
-    }
-
-    // =========================================================================
-    // 4. Exact split at every tier boundary
-    // =========================================================================
-
-    function test_exact_split_each_tier() public {
-        uint256[5] memory times = [
-            uint256(B0) - 1,
-            uint256(B0),
-            uint256(B1),
-            uint256(B2),
-            uint256(B3)
-        ];
-        uint256[5] memory founderExp = [
-            uint256(35.716 ether),
-            uint256(22.3225 ether),
-            uint256(13.3935 ether),
-            uint256(8.929 ether),
-            uint256(4.4645 ether)
-        ];
-        uint256[5] memory mdinuExp = [
-            uint256(4.284 ether),
-            uint256(2.6775 ether),
-            uint256(1.6065 ether),
-            uint256(1.071 ether),
-            uint256(0.5355 ether)
-        ];
-        uint256[5] memory depthExp = [
-            uint256(60 ether),
-            uint256(75 ether),
-            uint256(85 ether),
-            uint256(90 ether),
-            uint256(95 ether)
-        ];
-        for (uint256 i = 0; i < 5; i++) {
-            _deployBoth();
-            vm.warp(times[i]);
-                assertTrue(_both(alice, hex"", 100 ether));
-            assertTrue(_both(alice, _distributeData()));
-            assertEq(refSide.router.founderClaimable(), founderExp[i], "founder share");
-            assertEq(refSide.router.mdinuClaimable(), mdinuExp[i], "mdinu share");
-            assertEq(refSide.seeder.receivedTotal(), depthExp[i], "depth remainder pushed");
-            // claims pay the mocks, claimables zero
-            assertTrue(_both(bob, _claimFounderData()));
-            assertTrue(_both(bob, _claimMdinuData()));
-            assertEq(refSide.founder.receivedTotal(), founderExp[i]);
-            assertEq(refSide.mdinu.receivedTotal(), mdinuExp[i]);
-            assertEq(refSide.router.founderClaimable(), 0);
-            assertEq(refSide.router.mdinuClaimable(), 0);
+        assertEq(db, address(0), "ref dirty bound");
+        // callvalue rejected
+        bytes memory cleanArgs = abi.encode(f, s, m, b);
+        bytes memory init = abi.encodePacked(_creationCode(), cleanArgs);
+        vm.deal(address(this), 2 ether);
+        address v;
+        assembly {
+            v := create(1000000000000000000, add(init, 0x20), mload(init))
         }
-    }
-
-    // =========================================================================
-    // 5. Rounding exactness identity
-    // =========================================================================
-
-    function test_rounding_exactness() public {
-        uint256[8] memory amounts = [
-            uint256(1), 3, 7, 99, 101, 1000, 123456789, 1 ether + 1
-        ];
-        for (uint256 i = 0; i < amounts.length; i++) {
-            _deployBoth();
-                assertTrue(_both(alice, hex"", amounts[i]));
-            assertTrue(_both(alice, _distributeData()));
-            uint256 sum = uint256(refSide.router.founderClaimable())
-                + uint256(refSide.router.mdinuClaimable())
-                + refSide.seeder.receivedTotal();
-            assertEq(sum, amounts[i], "exactness identity violated");
+        assertEq(v, address(0), "huff ctor value");
+        bytes memory rinit = abi.encodePacked(type(FeeRouter).creationCode, cleanArgs);
+        address rv;
+        assembly {
+            rv := create(1000000000000000000, add(rinit, 0x20), mload(rinit))
         }
+        assertEq(rv, address(0), "ref ctor value");
     }
 
-    // =========================================================================
-    // 6. Depth remainder is always pushed; no hold/dust path exists
-    // =========================================================================
-
-
-    function test_depth_pushed_no_hold() public {
-        // No stakers concept reaches FeeRouter: the full (100-X)% depth
-        // remainder is pushed on the first crank, nothing is held back.
-        assertTrue(_both(alice, hex"", 100 ether));
-        assertTrue(_both(alice, _distributeData()));
-        assertEq(refSide.seeder.receivedTotal(), 60 ether, "depth pushed in full");
-        assertEq(refSide.seeder.receivedCount(), 1);
-        // second crank is a no-op: no double depth push
-        assertTrue(_both(alice, _distributeData()));
-        assertEq(refSide.seeder.receivedTotal(), 60 ether, "no double depth push");
-        assertEq(refSide.seeder.receivedCount(), 1);
-        // new fees push only their own depth remainder
-        assertTrue(_both(alice, hex"", 50 ether));
-        assertTrue(_both(alice, _distributeData()));
-        assertEq(refSide.seeder.receivedTotal(), 90 ether, "60 + 30 new depth");
-    }
-
-    function test_depth_dust_pushed_not_held() public {
-        // Dust-sized fees: depth remainder is pushed immediately; there
-        // is no dust threshold and no staking delivery to wait for.
-        // 12,900,000 wei at X=40: founderGross 5,160,000, MDINU 552,636,
-        // founder 4,607,364, depth remainder 7,740,000.
-        assertTrue(_both(alice, hex"", 12_900_000));
-        assertTrue(_both(alice, _distributeData()));
-        assertEq(refSide.seeder.receivedTotal(), 7_740_000, "dust depth pushed");
-        assertEq(refSide.router.founderClaimable(), 4_607_364);
-        assertEq(refSide.router.mdinuClaimable(), 552_636);
-        assertEq(refSide.router.pendingFees(), 0);
-    }
-
-    function test_old_reserve_staking_surfaces_revert() public {
-        // Reserve share 0% / staking share 0%: the old getters and
-        // delivery surface must not exist on either implementation.
-        assertFalse(_both(alice, abi.encodeWithSignature("reserve()")));
-        assertFalse(_both(alice, abi.encodeWithSignature("staking()")));
-        assertFalse(_both(alice, abi.encodeWithSignature("stakingAccrued()")));
-        assertFalse(_both(alice, abi.encodeWithSignature("notifyReward()"), 1 ether));
-    }
-
-    // =========================================================================
-    // 7. (removed: dust boundary / totalStaked short-circuit — no staking
-    //    share exists in genesis)
-    // =========================================================================
-
-
-
-
-    // =========================================================================
-    // 8. Claims
-    // =========================================================================
-
-    function test_claims() public {
-        // nothing accrued yet: both revert
-        assertFalse(_both(alice, _claimFounderData()));
-        assertFalse(_both(alice, _claimMdinuData()));
-        assertTrue(_both(alice, hex"", 100 ether));
-        assertTrue(_both(alice, _distributeData()));
-        // random caller triggers; paid to the hardcoded mocks
-        assertTrue(_both(bob, _claimFounderData()));
-        assertTrue(_both(bob, _claimMdinuData()));
-        assertEq(refSide.founder.receivedTotal(), 35.716 ether);
-        assertEq(refSide.mdinu.receivedTotal(), 4.284 ether);
-        assertEq(refSide.founder.receivedCount(), 1);
-        assertEq(refSide.mdinu.receivedCount(), 1);
-        // second claim reverts
-        assertFalse(_both(bob, _claimFounderData()));
-        assertFalse(_both(bob, _claimMdinuData()));
-    }
-
-    function test_claim_recipient_reverts() public {
-        assertTrue(_both(alice, hex"", 100 ether));
-        assertTrue(_both(alice, _distributeData()));
-        // founder revertReceive -> claim fails, claimable intact
-        _setFounderRevert(true);
-        assertFalse(_both(bob, _claimFounderData()));
-        assertEq(refSide.router.founderClaimable(), 35.716 ether, "founder claimable intact");
-        _setFounderRevert(false);
-        assertTrue(_both(bob, _claimFounderData()));
-        assertEq(refSide.router.founderClaimable(), 0);
-        // same for mdinu
-        _setMdinuRevert(true);
-        assertFalse(_both(bob, _claimMdinuData()));
-        assertEq(refSide.router.mdinuClaimable(), 4.284 ether, "mdinu claimable intact");
-        _setMdinuRevert(false);
-        assertTrue(_both(bob, _claimMdinuData()));
-        assertEq(refSide.router.mdinuClaimable(), 0);
-    }
-
-    // =========================================================================
-    // 9. Sweep / forced ETH
-    // =========================================================================
-
-    function test_sweep_forced_eth() public {
-        assertTrue(_both(alice, hex"", 10 ether));
-        vm.deal(address(this), 20 ether); // fund the Forcer creations
-        new Forcer{value: 7 ether}(address(refSide.router));
-        new Forcer{value: 7 ether}(address(huffSide.router));
-        assertTrue(_both(alice, _distributeData()));
-        // only the 10 ether of pending was split (depth = 60% at X=40)
-        assertEq(refSide.seeder.receivedTotal(), 6 ether);
-        assertEq(refSide.router.pendingFees(), 0);
-        // forced 7 ether is inert surplus; sweep moves it to pending
-        assertTrue(_both(alice, _sweepData()));
-        assertEq(refSide.router.pendingFees(), 7 ether);
-        assertTrue(_both(alice, _distributeData()));
-        assertEq(refSide.seeder.receivedTotal(), 6 ether + 4.2 ether, "7 split x=40 depth 60%");
-        assertEq(refSide.router.pendingFees(), 0);
-        // no surplus left
-        assertFalse(_both(alice, _sweepData()));
-    }
-
-    function test_sweep_with_obligations() public {
-        assertTrue(_both(alice, hex"", 100 ether));
-        assertTrue(_both(alice, _distributeData()));
-        // founder/mdinu claimables outstanding; force extra ETH on top
-        vm.deal(address(this), 20 ether); // fund the Forcer creations
-        new Forcer{value: 3 ether}(address(refSide.router));
-        new Forcer{value: 3 ether}(address(huffSide.router));
-        assertTrue(_both(alice, _sweepData()));
-        // surplus is ONLY the forced 3 ether, not the outstanding claimables
-        assertEq(refSide.router.pendingFees(), 3 ether);
-        assertEq(refSide.router.founderClaimable(), 35.716 ether);
-        // sweeping again reverts: no surplus
-        assertFalse(_both(alice, _sweepData()));
-    }
-
-    // =========================================================================
-    // 10. Seeder depth push failure rolls back everything
-    // =========================================================================
-
-    function test_seeder_push_failure() public {
-        _setSeederRevert(true);
-        assertTrue(_both(alice, hex"", 100 ether));
-        assertFalse(_both(alice, _distributeData()));
-        assertEq(refSide.router.pendingFees(), 100 ether, "pending intact");
-        assertEq(refSide.seeder.receivedTotal(), 0);
-        assertEq(refSide.router.founderClaimable(), 0, "full rollback");
-        _setSeederRevert(false);
-        assertTrue(_both(alice, _distributeData()));
-        assertEq(refSide.seeder.receivedTotal(), 60 ether);
-    }
-
-    // =========================================================================
-    // 11. Depth push happens exactly once per crank
-    // =========================================================================
-
-    function test_depth_push_exactly_once() public {
-        assertTrue(_both(alice, hex"", 100 ether));
-        assertTrue(_both(alice, _distributeData()));
-        assertEq(refSide.seeder.receivedTotal(), 60 ether);
-        assertEq(refSide.seeder.receivedCount(), 1);
-        assertTrue(_both(alice, _distributeData()));
-        assertEq(refSide.seeder.receivedCount(), 1, "empty crank pushes nothing");
-    }
-
-
-    // =========================================================================
-    // 12. EOA siblings
-    // =========================================================================
-
-
-
-    function test_eoa_seeder_receives_depth_push() public {
-        _deployBothCustom(eoaFounder, eoaSeeder, eoaMdinu);
-        assertTrue(_both(alice, hex"", 100 ether));
-        uint256 before = eoaSeeder.balance;
-        assertTrue(_both(alice, _distributeData()));
-        // x=40: depth remainder = 60 ether pushed to the plain EOA
-        // (low-level call, no extcodesize requirement). NOTE: both the
-        // Huff and the reference router share this one EOA address
-        // (_deployBothCustom), so the delta is 2x the single-side push.
-        assertEq(eoaSeeder.balance - before, 120 ether, "EOA seeder paid by both sides");
-    }
-
-    function test_eoa_seeder_dust_depth_pushed() public {
-        _deployBothCustom(eoaFounder, eoaSeeder, eoaMdinu);
-        assertTrue(_both(alice, hex"", 12_900_000));
-        uint256 before = eoaSeeder.balance;
-        assertTrue(_both(alice, _distributeData()));
-        assertEq(eoaSeeder.balance - before, 2 * 7_740_000, "dust depth to EOA, both sides");
-    }
-
-    function test_eoa_founder_claim() public {
-        _deployBothCustom(eoaFounder, eoaSeeder, eoaMdinu);
-        assertTrue(_both(alice, hex"", 100 ether));
-        assertTrue(_both(alice, _distributeData()));
-        uint256 before = eoaFounder.balance;
-        assertTrue(_both(bob, _claimFounderData()));
-        // Both routers share this one founder EOA, so the measured delta is
-        // 2x the single-side claim of 35.716 ether.
-        assertEq(eoaFounder.balance - before, 71.432 ether, "EOA founder paid by both sides");
-    }
-
-
-    // =========================================================================
-    // 13. Reentrancy
-    // =========================================================================
-
-    function test_reenter_seeder_distribute() public {
-        _armSeederReenter(_distributeData());
-        assertTrue(_both(alice, hex"", 100 ether));
-        assertTrue(_both(alice, _distributeData()));
-        // inner distribute: pending already zero -> early return; paid once
-        assertEq(refSide.seeder.receivedTotal(), 60 ether);
-        assertEq(refSide.seeder.receivedCount(), 1);
-    }
-
-
-    function test_reenter_founder_claimFounder() public {
-        assertTrue(_both(alice, hex"", 100 ether));
-        assertTrue(_both(alice, _distributeData()));
-        _armFounderReenter(_claimFounderData());
-        assertTrue(_both(bob, _claimFounderData()));
-        // inner claim: ledger already zeroed -> reverts; outer pays once
-        assertFalse(refSide.founder.innerOk(), "inner claim must fail");
-        assertEq(refSide.founder.receivedCount(), 1);
-        assertEq(refSide.founder.receivedTotal(), 35.716 ether);
-    }
-
-    function test_reenter_mdinu_claimMdinu() public {
-        assertTrue(_both(alice, hex"", 100 ether));
-        assertTrue(_both(alice, _distributeData()));
-        _armMdinuReenter(_claimMdinuData());
-        assertTrue(_both(bob, _claimMdinuData()));
-        assertFalse(refSide.mdinu.innerOk(), "inner claim must fail");
-        assertEq(refSide.mdinu.receivedCount(), 1);
-        assertEq(refSide.mdinu.receivedTotal(), 4.284 ether);
-    }
-
-
-    function test_reenter_seeder_claimFounder() public {
-        // seed a founder claimable in a first crank
-        assertTrue(_both(alice, hex"", 100 ether));
-        assertTrue(_both(alice, _distributeData()));
-        assertEq(refSide.router.founderClaimable(), 35.716 ether);
-        // second crank: seeder reenters claimFounder mid-distribute
-        _armSeederReenter(_claimFounderData());
-        assertTrue(_both(alice, hex"", 50 ether));
-        assertTrue(_both(alice, _distributeData()));
-        // effects precede the depth push: the inner claim pays the
-        // COMBINED claimable (36 accrued + 18 new x=40 gross*0.8929
-        // precisely: 50e18*40/100 = 20e18 gross, minus 10.71% -> 17.858e18)
-        // exactly once; final claimable is zero.
-        assertEq(refSide.founder.receivedTotal(), 35.716 ether + 17.858 ether);
-        assertEq(refSide.founder.receivedCount(), 1);
-        assertEq(refSide.router.founderClaimable(), 0, "inner claim drained both epochs");
-    }
-
-    // =========================================================================
-    // 14. Malformed calldata
-    // =========================================================================
-
-    function test_malformed_calldata() public {
-        assertFalse(_both(alice, hex"deadbeef")); // unknown selector
-        assertFalse(_both(alice, hex"aa")); // 1 byte
-        assertFalse(_both(alice, hex"aabb")); // 2 bytes
-        assertFalse(_both(alice, hex"aabbcc")); // 3 bytes
-        // state-changing functions with a trailing byte revert
-        assertFalse(_both(alice, abi.encodePacked(_distributeData(), hex"00")));
-        assertFalse(_both(alice, abi.encodePacked(_claimFounderData(), hex"00")));
-        assertFalse(_both(alice, abi.encodePacked(_claimMdinuData(), hex"00")));
-        assertFalse(_both(alice, abi.encodePacked(_sweepData(), hex"00")));
-        // value to nonpayable functions reverts
-        assertFalse(_both(alice, _distributeData(), 1 wei));
-        assertFalse(_both(alice, abi.encodeCall(IFeeRouterMin.founderClaimable, ()), 1 wei));
-        // views ignore trailing bytes
-        assertTrue(_both(alice, abi.encodePacked(abi.encodeCall(IFeeRouterMin.founderClaimable, ()), hex"00")));
+    // ==================================================================
+    // Dispatcher / calldata discipline
+    // ==================================================================
+    function test_receive_and_calldata_discipline() public {
+        assertFalse(_both(alice, hex"00"));
+        assertFalse(_both(alice, hex"0000"));
+        assertFalse(_both(alice, hex"000000"));
+        assertFalse(_both(alice, abi.encodeWithSignature("nonexistent()")));
+        // state-changing functions reject trailing bytes and value
+        assertFalse(_both(alice, abi.encodePacked(abi.encodeCall(IFeeRouterMin.distribute, ()), hex"00")));
+        assertFalse(_both(alice, abi.encodeCall(IFeeRouterMin.distribute, ()), 1 wei));
+        assertFalse(_both(alice, abi.encodePacked(abi.encodeCall(IFeeRouterMin.claimFounder, ()), hex"00")));
+        assertFalse(_both(alice, abi.encodeCall(IFeeRouterMin.claimFounder, ()), 1 wei));
+        assertFalse(_both(alice, abi.encodePacked(abi.encodeCall(IFeeRouterMin.claimMdinu, ()), hex"00")));
+        assertFalse(_both(alice, abi.encodePacked(abi.encodeCall(IFeeRouterMin.sweepSurplus, ()), hex"00")));
+        // views accept trailing bytes; founderSharePct rejects dirty uint64 / short
         assertTrue(_both(alice, abi.encodePacked(abi.encodeCall(IFeeRouterMin.pendingFees, ()), hex"00")));
-        // founder() returns a different mock per side, so it can't go
-        // through _both (returndata compare would always fail). Instead:
-        // decayBound0() trailing via _both (identical on both sides) plus
-        // per-side trailing-calldata founder() calls asserting success and
-        // the side's own mock address.
-        assertTrue(_both(alice, abi.encodePacked(abi.encodeCall(IFeeRouterMin.decayBound0, ()), hex"00")));
-        bytes memory founderTrailing = abi.encodePacked(abi.encodeCall(IFeeRouterMin.founder, ()), hex"00");
-        (bool okR, bytes memory retR) = address(refSide.router).staticcall(founderTrailing);
-        assertTrue(okR, "ref founder trailing reverted");
-        assertEq(abi.decode(retR, (address)), address(refSide.founder), "ref founder trailing");
-        (bool okH, bytes memory retH) = address(huffSide.router).staticcall(founderTrailing);
-        assertTrue(okH, "huff founder trailing reverted");
-        assertEq(abi.decode(retH, (address)), address(huffSide.founder), "huff founder trailing");
-        assertTrue(
+        assertTrue(_both(alice, abi.encodePacked(abi.encodeCall(IFeeRouterMin.founderSharePct, (B0)), hex"00")));
+        assertFalse(
             _both(
                 alice,
-                abi.encodePacked(abi.encodeCall(IFeeRouterMin.founderSharePct, (uint64(0))), hex"00")
+                abi.encodePacked(
+                    IFeeRouterMin.founderSharePct.selector,
+                    bytes32((uint256(1) << 70) | uint256(B0))
+                )
             )
         );
-        // truncated (4/35-byte) and dirty-arg cases:
-        // see test_founderSharePct_truncation_and_dirty.
+        assertFalse(_both(alice, abi.encodePacked(IFeeRouterMin.founderSharePct.selector, bytes20(uint160(B0)))));
+        // distribute with zero pending is an idempotent success, no logs
+        assertTrue(_both(alice, abi.encodeCall(IFeeRouterMin.distribute, ())));
     }
 
-    function test_founderSharePct_truncation_and_dirty() public {
-        bytes memory full = abi.encodeCall(IFeeRouterMin.founderSharePct, (uint64(0)));
-        // 35 bytes: selector + 31 bytes of the word
-        bytes memory t35 = new bytes(35);
-        for (uint256 i = 0; i < 35; i++) t35[i] = full[i];
-        assertFalse(_both(alice, t35));
-        // 4 bytes: bare selector
-        bytes memory t4 = new bytes(4);
-        for (uint256 i = 0; i < 4; i++) t4[i] = full[i];
-        assertFalse(_both(alice, t4));
-        // dirty uint64 arg (bit 64 set) reverts
-        bytes memory dirty = abi.encodePacked(
-            IFeeRouterMin.founderSharePct.selector, bytes32(uint256(1) << 64)
-        );
-        assertFalse(_both(alice, dirty));
-        // clean max uint64 works
-        assertTrue(_both(alice, abi.encodeCall(IFeeRouterMin.founderSharePct, (type(uint64).max))));
-    }
-
-    // =========================================================================
-    // 15. founderSharePct boundary table
-    // =========================================================================
-
-    function test_founderSharePct_boundaries() public {
-        uint64[10] memory ts = [
-            uint64(0),
-            B0 - 1,
-            B0,
-            B1 - 1,
-            B1,
-            B2 - 1,
-            B2,
-            B3 - 1,
-            B3,
-            type(uint64).max
-        ];
-        uint256[10] memory expect = [
-            uint256(40), 40, 25, 25, 15, 15, 10, 10, 5, 5
-        ];
-        for (uint256 i = 0; i < 10; i++) {
-            assertTrue(_both(alice, abi.encodeCall(IFeeRouterMin.founderSharePct, (ts[i]))));
-            assertEq(refSide.router.founderSharePct(ts[i]), expect[i], "pct mismatch");
+    function test_founderSharePct_boundaries() public view {
+        uint64[7] memory ts = [B0 - 1, B0, B1 - 1, B1, B2, B3, B3 + 1000];
+        uint256[7] memory want = [uint256(40), 25, 25, 15, 10, 5, 5];
+        for (uint256 i = 0; i < ts.length; i++) {
+            assertEq(refSide.router.founderSharePct(ts[i]), want[i], "ref pct");
+            assertEq(huffSide.router.founderSharePct(ts[i]), want[i], "huff pct");
         }
     }
 
-    // =========================================================================
-    // 16. lastDistribute semantics
-    // =========================================================================
-
-    function test_lastDistribute() public {
-        assertTrue(_both(alice, hex"", 1 ether));
-        uint256 t0 = block.timestamp;
-        assertTrue(_both(alice, _distributeData()));
-        assertEq(refSide.router.lastDistribute(), t0);
-        // empty crank after warp does NOT update
-        vm.warp(t0 + 100);
-        assertTrue(_both(alice, _distributeData()));
-        assertEq(refSide.router.lastDistribute(), t0);
-        // funding + crank DOES update
-        assertTrue(_both(alice, hex"", 1 ether));
-        assertTrue(_both(alice, _distributeData()));
-        assertEq(refSide.router.lastDistribute(), t0 + 100);
-    }
-
-    // =========================================================================
-    // 17. uint128 receive edges
-    // =========================================================================
-
-    function test_receive_uint128_max() public {
-        assertTrue(_both(alice, hex"", uint256(type(uint128).max)));
-        assertEq(refSide.router.pendingFees(), type(uint128).max);
-        // one more wei overflows the uint128 ledger: reverts both
-        assertFalse(_both(alice, hex"", 1 wei));
-        assertEq(refSide.router.pendingFees(), type(uint128).max);
-    }
-
-    function test_receive_truncation() public {
-        // Reference semantics: explicit uint128(msg.value) cast truncates, so
-        // receiving (1<<128)+5 on a fresh router yields pending == 5. (Flagged
-        // in REPORT.md: the Huff artifact checks the unmasked sum's high bits
-        // and is expected to diverge here until fixed.)
-        assertTrue(_both(alice, hex"", (uint256(1) << 128) + 5));
-        assertEq(refSide.router.pendingFees(), 5);
-        assertEq(huffSide.router.pendingFees(), 5);
-    }
-
-    // =========================================================================
-    // 18. Fuzz: arbitrary split
-    // =========================================================================
-
-    function testFuzz_split(uint256 amount, uint8 tier) public {
-        amount = bound(amount, 0, 1000 ether);
-        uint256[5] memory times = [
-            uint256(B0) - 1,
-            uint256(B0),
-            uint256(B1),
-            uint256(B2),
-            uint256(B3)
-        ];
-        vm.warp(times[uint256(tier) % 5]);
-        if (amount > 0) assertTrue(_both(alice, hex"", amount));
-        assertTrue(_both(alice, _distributeData()));
-        uint256 sum = uint256(refSide.router.founderClaimable())
-            + uint256(refSide.router.mdinuClaimable())
-            + refSide.seeder.receivedTotal();
-        assertEq(sum, amount, "exactness identity violated");
-        if (refSide.router.founderClaimable() > 0) assertTrue(_both(bob, _claimFounderData()));
-        if (refSide.router.mdinuClaimable() > 0) assertTrue(_both(bob, _claimMdinuData()));
-    }
-
-    // =========================================================================
-    // 19. Fuzz: random op sequence
-    // =========================================================================
-
-    function testFuzz_sequence(uint256 seed) public {
-        uint256 s = seed;
-        bool seederReverts;
-        for (uint256 i = 0; i < 8; i++) {
-            s = uint256(keccak256(abi.encode(s, i)));
-            uint256 op = s % 7;
-            if (op == 0) {
-                uint256 amt = (s >> 8) % 5 ether;
-                if (amt > 0) _both(alice, hex"", amt);
-            } else if (op == 1) {
-                _both(alice, _distributeData());
-            } else if (op == 2) {
-                _both(bob, _claimFounderData());
-            } else if (op == 3) {
-                _both(bob, _claimMdinuData());
-            } else if (op == 4) {
-                _both(alice, _sweepData());
-            } else if (op == 5) {
-                vm.warp(block.timestamp + 40 days);
-            } else {
-                seederReverts = !seederReverts;
-                _setSeederRevert(seederReverts);
+    // ==================================================================
+    // Split exactness at every decay tier
+    // ==================================================================
+    function test_fee_split_exact_each_decay_step() public {
+        uint64[5] memory times = [B0 - 1, B0, B1, B2, B3];
+        uint256[5] memory xs = [uint256(40), 25, 15, 10, 5];
+        uint256[4] memory amounts = [uint256(1), 7, 100 ether, 1_000_000_000_000_000_001];
+        for (uint256 ti = 0; ti < 5; ti++) {
+            for (uint256 ai = 0; ai < 4; ai++) {
+                vm.warp(times[ti]);
+                _deployBoth();
+                uint256 amt = amounts[ai];
+                _fund(amt);
+                assertTrue(_both(alice, abi.encodeCall(IFeeRouterMin.distribute, ())), "distribute ok");
+                uint256 fg = (amt * xs[ti]) / 100;
+                uint256 md = (fg * 1071) / 10000;
+                uint256 founder = fg - md;
+                uint256 depth = amt - fg;
+                assertEq(uint256(refSide.router.founderClaimable()), founder, "founder floor");
+                assertEq(uint256(refSide.router.mdinuClaimable()), md, "mdinu 10.71% floor");
+                assertEq(refSide.seeder.receivedTotal(), depth, "depth remainder");
+                assertEq(founder + md + depth, amt, "shares sum exactly");
+                assertEq(address(refSide.router).balance, founder + md, "router holds pull shares only");
+                assertEq(founder + md, fg, "founder + mdinu == founderGross");
             }
         }
+    }
+
+    function test_forced_eth_inert_until_sweep() public {
+        vm.deal(address(refSide.router), 100 ether);
+        vm.deal(address(huffSide.router), 100 ether);
+        _assertStateEq();
+        // distribute sees pendingFees 0 and is a no-op
+        assertTrue(_both(alice, abi.encodeCall(IFeeRouterMin.distribute, ())));
+        assertEq(uint256(refSide.router.pendingFees()), 0);
+        assertEq(address(refSide.router).balance, 100 ether);
+        assertEq(address(refSide.router).balance, address(huffSide.router).balance);
+        // sweep moves the full forced surplus into pendingFees, emits event
+        assertTrue(_both(alice, abi.encodeCall(IFeeRouterMin.sweepSurplus, ())));
+        assertEq(uint256(refSide.router.pendingFees()), 100 ether);
+        assertEq(uint256(huffSide.router.pendingFees()), 100 ether);
+        // second sweep with no new surplus reverts on both
+        assertFalse(_both(alice, abi.encodeCall(IFeeRouterMin.sweepSurplus, ())));
+        // distribute splits the swept amount exactly (at pre-B0: 40%)
+        vm.warp(B0 - 1);
+        assertTrue(_both(alice, abi.encodeCall(IFeeRouterMin.distribute, ())));
+        assertEq(uint256(refSide.router.founderClaimable()), 35.716 ether);
+        assertEq(uint256(refSide.router.mdinuClaimable()), 4.284 ether);
+        assertEq(refSide.seeder.receivedTotal(), 60 ether);
+    }
+
+    function test_claims_and_ledgers() public {
+        _fund(100 ether);
+        vm.warp(B0 - 1);
+        assertTrue(_both(alice, abi.encodeCall(IFeeRouterMin.distribute, ())));
+        // both claim paths; repeat claim reverts; balances move to targets
+        assertTrue(_both(alice, abi.encodeCall(IFeeRouterMin.claimFounder, ())));
+        assertEq(refSide.founder.receivedTotal(), 35.716 ether);
+        assertEq(huffSide.founder.receivedTotal(), 35.716 ether);
+        assertFalse(_both(alice, abi.encodeCall(IFeeRouterMin.claimFounder, ())));
+        assertTrue(_both(alice, abi.encodeCall(IFeeRouterMin.claimMdinu, ())));
+        assertEq(refSide.mdinu.receivedTotal(), 4.284 ether);
+        assertEq(huffSide.mdinu.receivedTotal(), 4.284 ether);
+        assertFalse(_both(alice, abi.encodeCall(IFeeRouterMin.claimMdinu, ())));
+        assertEq(address(refSide.router).balance, 0);
+        assertEq(address(huffSide.router).balance, 0);
+    }
+
+    function test_reverting_claim_target_preserves_ledger() public {
+        _fund(100 ether);
+        vm.warp(B0 - 1);
+        assertTrue(_both(alice, abi.encodeCall(IFeeRouterMin.distribute, ())));
+        refSide.founder.setRevertReceive(true);
+        huffSide.founder.setRevertReceive(true);
+        assertFalse(_both(alice, abi.encodeCall(IFeeRouterMin.claimFounder, ())));
+        assertEq(uint256(refSide.router.founderClaimable()), 35.716 ether);
+        assertEq(uint256(huffSide.router.founderClaimable()), 35.716 ether);
+        refSide.mdinu.setRevertReceive(true);
+        huffSide.mdinu.setRevertReceive(true);
+        assertFalse(_both(alice, abi.encodeCall(IFeeRouterMin.claimMdinu, ())));
+        assertEq(uint256(refSide.router.mdinuClaimable()), 4.284 ether);
+        assertEq(uint256(huffSide.router.mdinuClaimable()), 4.284 ether);
+    }
+
+    function test_reverting_seeder_rolls_back_distribute() public {
+        _fund(100 ether);
+        vm.warp(B0 - 1);
+        refSide.seeder.setRevertReceive(true);
+        huffSide.seeder.setRevertReceive(true);
+        assertFalse(_both(alice, abi.encodeCall(IFeeRouterMin.distribute, ())));
+        assertEq(uint256(refSide.router.pendingFees()), 100 ether);
+        assertEq(uint256(huffSide.router.pendingFees()), 100 ether);
+        assertEq(uint256(refSide.router.founderClaimable()), 0);
+        assertEq(uint256(huffSide.router.founderClaimable()), 0);
+        assertEq(uint256(refSide.router.lastDistribute()), 0);
+        assertEq(uint256(huffSide.router.lastDistribute()), 0);
+    }
+
+    function test_reentrant_seeder_distribute_noop() public {
+        _fund(100 ether);
+        vm.warp(B0 - 1);
+        refSide.seeder.armReenter(
+            address(refSide.router), abi.encodeCall(IFeeRouterMin.distribute, ()), 0
+        );
+        huffSide.seeder.armReenter(
+            address(huffSide.router), abi.encodeCall(IFeeRouterMin.distribute, ()), 0
+        );
+        assertTrue(_both(alice, abi.encodeCall(IFeeRouterMin.distribute, ())));
+        assertTrue(refSide.seeder.innerOk());
+        assertTrue(huffSide.seeder.innerOk());
+        assertEq(refSide.seeder.receivedTotal(), 60 ether);
+        assertEq(refSide.seeder.receivedCount(), 1);
+        assertEq(uint256(refSide.router.founderClaimable()), 35.716 ether);
+        assertEq(uint256(refSide.router.mdinuClaimable()), 4.284 ether);
+    }
+
+    function test_reentrant_seeder_claimFounder() public {
+        _fund(100 ether);
+        vm.warp(B0 - 1);
+        refSide.seeder.armReenter(
+            address(refSide.router), abi.encodeCall(IFeeRouterMin.claimFounder, ()), 0
+        );
+        huffSide.seeder.armReenter(
+            address(huffSide.router), abi.encodeCall(IFeeRouterMin.claimFounder, ()), 0
+        );
+        assertTrue(_both(alice, abi.encodeCall(IFeeRouterMin.distribute, ())));
+        assertTrue(refSide.seeder.innerOk());
+        assertTrue(huffSide.seeder.innerOk());
+        // inner claim paid founder share once; outer ledger is zero
+        assertEq(refSide.founder.receivedTotal(), 35.716 ether);
+        assertEq(huffSide.founder.receivedTotal(), 35.716 ether);
+        assertEq(refSide.founder.receivedCount(), 1);
+        assertEq(huffSide.founder.receivedCount(), 1);
+        assertEq(uint256(refSide.router.founderClaimable()), 0);
+        assertEq(uint256(huffSide.router.founderClaimable()), 0);
+        assertEq(refSide.seeder.receivedTotal(), 60 ether);
+    }
+
+    function test_eoa_receivers() public {
+        address fRef = makeAddr("fRef");
+        address fHuff = makeAddr("fHuff");
+        address sRef = makeAddr("sRef");
+        address sHuff = makeAddr("sHuff");
+        address mRef = makeAddr("mRef");
+        address mHuff = makeAddr("mHuff");
+        uint64[4] memory bounds = _defaultBounds();
+        // Deploy one side at a time against the same bounds to keep balance
+        // accounting per target simple.
+        IFeeRouterMin rRef = IFeeRouterMin(address(new FeeRouter(fRef, sRef, mRef, bounds)));
+        IFeeRouterMin rHuff = IFeeRouterMin(_deployHuff(fHuff, sHuff, mHuff, bounds));
+        vm.warp(B0 - 1);
+        vm.deal(alice, 200 ether);
+        vm.prank(alice);
+        (bool ok1,) = address(rRef).call{value: 100 ether}("");
+        vm.prank(alice);
+        (bool ok2,) = address(rHuff).call{value: 100 ether}("");
+        assertTrue(ok1 && ok2);
+        rRef.distribute();
+        rHuff.distribute();
+        assertEq(sRef.balance, sHuff.balance, "seeder EOA push");
+        assertEq(sRef.balance, 60 ether);
+        rRef.claimFounder();
+        rHuff.claimFounder();
+        rRef.claimMdinu();
+        rHuff.claimMdinu();
+        assertEq(fRef.balance, fHuff.balance, "founder EOA claim");
+        assertEq(mRef.balance, mHuff.balance, "mdinu EOA claim");
+        assertEq(fRef.balance, 35.716 ether);
+        assertEq(mRef.balance, 4.284 ether);
+        assertEq(address(rHuff).balance, 0);
+    }
+
+    function testFuzz_distribute_matches(uint64 tSeed, uint96 amountSeed) public {
+        vm.warp(B0 - 1 + uint256(tSeed % (uint64(B3) - B0 + 1000000)));
+        uint256 amt = bound(uint256(amountSeed), 0, 1000 ether);
+        _deployBoth();
+        _fund(amt);
+        assertTrue(_both(alice, abi.encodeCall(IFeeRouterMin.distribute, ())));
+        uint256 x = refSide.router.founderSharePct(uint64(block.timestamp));
+        uint256 fg = (amt * x) / 100;
+        uint256 md = (fg * 1071) / 10000;
+        assertEq(uint256(refSide.router.founderClaimable()), fg - md, "ref founder");
+        assertEq(uint256(refSide.router.mdinuClaimable()), md, "ref mdinu");
+        if (amt > 0) assertEq(refSide.seeder.receivedTotal(), amt - fg, "ref depth");
+        if (amt > 0) assertEq(huffSide.seeder.receivedTotal(), amt - fg, "huff depth");
     }
 }

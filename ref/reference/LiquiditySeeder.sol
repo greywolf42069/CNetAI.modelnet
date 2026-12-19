@@ -56,9 +56,12 @@ pragma solidity ^0.8.26;
 ///     MAX_DEVIATION_WAD (5%). Both the band and min-out must hold;
 ///   - ledger is debited before the router call (CEI / reentrancy-safe);
 ///   - missing pair or zero reserves revert cleanly with the ledger intact.
-///   Adversarial simulations in ref/test/Attacks2Seeder.t.sol bound a
-///   sandwich to <=6.73% of the call's ETH input (<=0.071% of pool ETH
-///   reserve at the 1% cap) while the pool is inside the band.
+///   If the pool was already inside the band, a same-block sandwich is
+///   bounded to <=~8.2% of the call's ETH input (<=~0.082% of pool WETH
+///   reserve at the 1% cap). The band check does not prevent an attacker
+///   from first moving an out-of-band pool into the band; per-call spend
+///   is still capped at 1% of the current WETH reserve and min-out at 5%
+///   below the in-contract reserve quote (see Attacks2Seeder buyback tests).
 ///
 /// The symmetric residue is NOT swept and is bounded: if the ETH leg runs
 /// dry with seats left (sales stall, or sellout at a pool price where the
@@ -161,10 +164,10 @@ contract LiquiditySeeder {
     IWETH9 public immutable weth;
 
     /// @dev Per-call buyback cap: 1% of the pair's WETH reserve. Chosen so
-    /// a call moves pool price by <=~0.6% (before arbs) and the bounded
-    /// sandwich extraction stays under ~6.8% of the call input while the
-    /// pool sits inside the +/-5% reference band. A constant (not a setter)
-    /// so nobody can widen the release rule.
+    /// a call moves pool price by <=~0.6% (before arbs) and an in-band
+    /// same-block sandwich stays <=~8.2% of the call input. A constant
+    /// (not a setter) so nobody can widen the release rule; an out-of-band
+    /// pool moved into the band is still bounded by this 1% spend cap.
     uint256 public constant BUYBACK_CAP_BPS_OF_WETH = 100; // 1% = 100 bps
 
     // -----------------------------------------------------------------------
@@ -511,8 +514,10 @@ contract LiquiditySeeder {
     ///      rules rather than trading at a manipulated/stale price.
     ///   3. spend = min(pendingEth, rWeth * 100 / 10000) = at most 1% of the
     ///      WETH reserve. A 1% buy moves spot <=~0.6% before arbitrage, and
-    ///      with the +/-5% band worst-case sandwich extraction is <=~6.73%
-    ///      of the call input (measured in Attacks2Seeder).
+    ///      for a pool already inside the +/-5% band a same-block sandwich
+    ///      is bounded to <=~8.2% of the call input; an out-of-band pool
+    ///      moved into the band can still lose most of that call's input,
+    ///      so read this as a spend cap, not a general MEV bound.
     ///   4. minOut = Uniswap V2 getAmountOut(spend, rWeth, rSeat) * 95%,
     ///      i.e. no looser than the 5% MAX_DEVIATION doctrine, computed from
     ///      pair reserves in-contract and enforced by the router.

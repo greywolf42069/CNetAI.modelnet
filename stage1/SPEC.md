@@ -104,7 +104,7 @@ Wolf lock. Spec text is not a lock.
    challengeable. If a function needs a trusted operator, the design is
    wrong, not the operator.
 5. **Solvency by construction.** No epoch may promise more than escrow
-   actually held (the immutable reserve has no release path); caps are
+   actually held; caps are
    checked against balances, not projections. The settlement contract's
    ledger obligations never exceed its ETH holdings (CONTRACT_SPEC
    invariant 10, inherited).
@@ -865,8 +865,7 @@ Options, none free — this is a named gate, not a detail:
    record fee totals incrementally from… still needs log access it
    doesn't have. Does not solve it alone.
 3. **Bound by observable quantities**: cap payouts by escrow and
-   settlement balance (both observable; the immutable reserve has no
-   release path) and treat alpha as an accounting rule
+   settlement balance (both observable) and treat alpha as an accounting rule
    enforced by challengers recomputing from logs off-chain, with fraud
    proof type (e) implemented as (1) or deferred. Weaker on-chain
    guarantee, honest about it.

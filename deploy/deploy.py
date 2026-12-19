@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ModelNet Stage 0 deploy ceremony — 8 contracts, CREATE nonce-map doctrine.
+"""ModelNet Stage 0 deploy ceremony: 7 contracts, CREATE nonce-map doctrine.
 
 Doctrine (lanes/SEPOLIA_REHEARSAL.md): CREATE2 pre-announcement is circular
 (ctor args embed sibling addresses), so addresses are predicted from a fresh
@@ -23,9 +23,9 @@ Modes (exactly one; default = deploy):
   --plan             offline: nonce map, ctor args, init hashes, PLAN_HASH.
                      No network, no key. --canonical-out writes the
                      PRE-DEPLOY CANONICAL.md commitment.
-  --estimate         eth_estimateGas for all 8 against --rpc-url; sends
+  --estimate         eth_estimateGas for all 7 against --rpc-url; sends
                      nothing. Ext-address code/cross-checks run.
-  --fork-simulation  estimate + eth_call creation simulation for all 8
+  --fork-simulation  estimate + eth_call creation simulation for all 7
                      (returns would-be runtime code; compared byte-exact
                      for Huff, captured for the Solidity seeder). Sends
                      nothing. Point --rpc-url at a mainnet fork for the
@@ -1175,9 +1175,9 @@ def main(argv=None):
     mode.add_argument("--plan", action="store_true",
                       help="offline plan + PLAN_HASH, no network")
     mode.add_argument("--estimate", action="store_true",
-                      help="eth_estimateGas all 8, sends nothing")
+                      help="eth_estimateGas all 7, sends nothing")
     mode.add_argument("--fork-simulation", action="store_true",
-                      help="estimate + eth_call creation sim all 8, "
+                      help="estimate + eth_call creation sim all 7, "
                            "sends nothing")
     ap.add_argument("--mainnet", action="store_true",
                     help="mainnet deploy gate flag (chain 1 + env + typed "
@@ -1445,7 +1445,7 @@ def main(argv=None):
                   f"hash {runtime_hashes[name]}"
                   + ("  (byte-exact vs template)" if exp is not None
                      else "  (seeder, captured)"))
-        print("FORK SIMULATION OK — all 8 creations simulate; nothing sent")
+        print("FORK SIMULATION OK: all 7 creations simulate; nothing sent")
         if args.canonical_out:
             write_canonical(args.canonical_out, plan, "PRE-DEPLOY",
                             runtime_hashes, config_hash=args.config_hash)

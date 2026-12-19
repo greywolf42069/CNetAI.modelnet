@@ -7,7 +7,7 @@ no external contact. Inputs in `inputs/` are authoritative data.
 
 **UPDATE 2026-12-19 (genesis splits ruling; supersedes the 2026-12-18
 endowment step): NO voting at all, and BountyReserve is deleted from
-genesis entirely — reserve share 0%, no reserve contract, nothing
+genesis entirely: reserve share 0%, no reserve contract, nothing
 stranded. Staking reward share is 0%: SeatStaking is 2-arg
 `(seatToken, minStakeWad)`, plain custody stake/unstake with no
 reward accumulator, drip, claim, or ETH path; a staked seat is forum
@@ -29,8 +29,10 @@ balance-delta custody, returndata bomb, dirty-calldata lengths, decay
 bounds order. A144 first-staker backlog quantified in ADVERSARY_SUITE.**
 
 **UPDATE 2026-12-12 (Dec 12 lane): Foundry 1.10.1 installed locally
-(~/workspace/tools/foundry), all 8 contracts + harness COMPILE, Gate0
-8/8 PASS, invariants 12/12 PASS (128k calls), attack tests A121-A130
+(~/workspace/tools/foundry), the then-live 8 contracts + harness COMPILE
+(historical draft set; BountyReserve since deleted, genesis set is 6 Huff
++ Solidity seeder), Gate0 8/8 PASS, invariants 12/12 PASS (128k calls),
+attack tests A121-A130
 10/10 PASS.** Compile fixes: seeder interfaces hoisted out of contract,
 duplicate interface renames, mulDiv corrupted line restored to OZ form,
 FeeRouter decayBounds array-immutable -> 4 immutables. INV3/INV7 first
@@ -57,7 +59,7 @@ fabrication; none are made.
 | 7 | SeatStaking.sol (§3.6 custody-only, 0% staking share) | DONE | reference/SeatStaking.sol |
 | 8 | BountyReserve.sol | DELETED 2026-12-19 (reserve share 0%, no voting) | — |
 | 9 | LiquiditySeeder.sol (§3.8) | DONE | reference/LiquiditySeeder.sol — 400 |
-| 10 | test harness skeleton (Gate0 + Invariants) | DONE (skeleton; NOT compiled — forge absent) | test/Gate0.t.sol — 461, test/Invariants.t.sol — 401 |
+| 10 | test harness (Gate0 + Invariants + Dec 19 regressions) | DONE: compiled and passing (see final test run) | test/Gate0.t.sol, test/Invariants.t.sol |
 | 11 | tools/check_integral.py + run | DONE — **OVERALL: PASS**, exit 0, 268/268 checks | tools/check_integral.py — 181 |
 
 ## What the python verification actually proved
@@ -130,8 +132,8 @@ precomputed CREATE/CREATE2 addresses in the ceremony script.
 | BountyReserve | Deleted from genesis; reserve share 0%, no voting at all (Wolf rulings 2026-12-18/19) | test/Successor.t.sol (absence regressions) |
 | Registry | hash floor Stage 0 (spec §5.5), full registry post-launch | — |
 | Founder multisig address | FeeRouter/FounderVesting ctor — pinned at deploy | 0xF00D in tests |
-| Decay boundary timestamps | FeeRouter ctor `uint64[4]` — pinned at deploy | 1861315200/1955923200/2113776000/2587075200 |
-| Launch timestamp | SeatAuction/FounderVesting ctor `startTime` | 1798156800 (2026-12-25 00:00 UTC) |
+| Decay boundary timestamps | FeeRouter ctor `uint64[4]`, pinned at deploy | 1861380000/1955988000/2113840800/2587140000 (Dec-25 18:00 UTC anniversaries 2028/2031/2036/2051) |
+| Launch timestamp | SeatAuction/FounderVesting ctor `startTime` | 1798221600 (2026-12-25 18:00 UTC / 12:00 CST) |
 
 ## Design decisions/deviations documented in code (pointers)
 
@@ -141,6 +143,14 @@ precomputed CREATE/CREATE2 addresses in the ceremony script.
   5% deviation check applies on `addLiquidity` only while the auction has
   inventory (post-sellout the pool price IS the market); seed ratio free
   by construction (no pool exists yet) and set from the marginal price.
+  After the 222-seat carve is exhausted (`pendingSeat == 0`, terminal),
+  permissionless `buybackBurn()` spends only the `pendingEth` ledger
+  (1% of pair WETH reserve per call, pool spot within +/-5% of
+  `referencePrice`, minOut >= 95% of the in-contract reserve quote, MNST
+  sent to 0x...dEaD, ledger debited before the router call). Forced ETH
+  stays inert; no sweep-to-FeeRouter loop exists. While the carve lasts,
+  depth ETH pairs into burned LP; after it is exhausted, depth ETH buys
+  back and burns MNST. Pre-seed ETH joins `pendingEth` as before.
 - FeeRouter: founder decay slice is pull-claimable (MDINU 10.71% of
   that slice likewise); the (100 - X)% depth remainder is pushed to
   LiquiditySeeder on distribute; reserve and staking shares are 0%;

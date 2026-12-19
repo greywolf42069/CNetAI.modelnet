@@ -108,7 +108,6 @@ def scores(slices, **kw):
 def alloc(slices, **kw):
     kw.setdefault("operator_components", components_for(slices))
     kw.setdefault("net_fees_wei", 10 * ETH)
-    kw.setdefault("reserve_wei", 1000 * ETH)
     kw.setdefault("escrow_wei", 1000 * ETH)
     kw.setdefault("settlement_balance_wei", 1000 * ETH)
     return epoch.allocate(slices, **kw)
@@ -273,14 +272,22 @@ class TestCaps(unittest.TestCase):
         with self.assertRaises(ValueError):
             alloc([slice_(A, 7)], alpha_bps=1501)
 
-    def test_reserve_draw_cap(self):
-        # No escrow: pool cannot exceed 2% of reserve however large fees are.
+    def test_no_reserve_funding_or_parameter(self):
+        # No reserve contract exists in genesis (Wolf ruling 2026-12-19):
+        # allocate has no reserve input, and zero escrow means zero pool
+        # however large net fees are.
+        with self.assertRaises(TypeError):
+            alloc([slice_(A, 7)], reserve_wei=100 * ETH)
         r = alloc([slice_(A, 7)], net_fees_wei=10_000 * ETH,
-                  reserve_wei=100 * ETH, escrow_wei=0)
-        self.assertEqual(r.reserve_cap_wei, 2 * ETH)
-        self.assertLessEqual(r.pool_wei, 2 * ETH)
-        self.assertEqual(r.reserve_sourced_wei, r.pool_wei)
+                  escrow_wei=0)
+        self.assertEqual(r.pool_wei, 0)
+        self.assertEqual(r.payouts, {})
         self.assertEqual(r.escrow_sourced_wei, 0)
+        # Escrow alone funds the pool (alpha cap still binds first).
+        r2 = alloc([slice_(A, 7)], net_fees_wei=ETH, escrow_wei=ETH // 100)
+        self.assertEqual(r2.pool_wei, ETH // 100)
+        self.assertEqual(r2.escrow_sourced_wei, r2.pool_wei)
+        self.assertLessEqual(r2.pool_wei, r2.alpha_cap_wei)
 
     def test_settlement_balance_cap_and_zero_fees(self):
         r = alloc([slice_(A, 7)], settlement_balance_wei=ETH // 1000)
@@ -427,8 +434,7 @@ class TestScoring(unittest.TestCase):
                 operator_components={A: "op-a"})
         with self.assertRaises(TypeError):
             epoch.allocate([slice_(A, 7)], net_fees_wei=ETH,
-                           reserve_wei=ETH, escrow_wei=ETH,
-                           settlement_balance_wei=ETH)
+                           escrow_wei=ETH, settlement_balance_wei=ETH)
         # Case-variant duplicate component keys must not silently
         # last-win after normalization (LOW) — even agreeing values.
         addr = "0x" + "ab" * 20

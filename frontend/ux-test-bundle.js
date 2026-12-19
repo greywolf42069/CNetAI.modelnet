@@ -1029,7 +1029,7 @@ afBasePrices[afQAddr[2]] = "3000";
 afBasePrices[afQAddr[3]] = "0.5123";
 afBasePrices[afQAddr[4]] = "0.00000123";
 afBasePrices[afQAddr[5]] = "0.0456";
-assert("configVersion bumped to 6", window.MODELNET_CONFIG.configVersion === 6, "v=" + window.MODELNET_CONFIG.configVersion);
+assert("configVersion bumped to 7", window.MODELNET_CONFIG.configVersion === 7, "v=" + window.MODELNET_CONFIG.configVersion);
 assert("all six quotes pin a 20- or 32-byte chartPool",
   afPools.length === 6 && afPools.every(p => /^0x[0-9a-f]{40}$/.test(p) || /^0x[0-9a-f]{64}$/.test(p)),
   afPools.join(","));

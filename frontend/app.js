@@ -21,8 +21,8 @@
   var ZERO = "0x0000000000000000000000000000000000000000";
   // Terminal shell version. config.js minAppVersion is the handshake:
   // shell < minAppVersion browses but refuses to send (F6). Keep in
-  // step with sw.js VERSION (modelnet-v5) on shell-changing deploys.
-  var APP_VERSION = 5;
+  // step with sw.js VERSION (modelnet-v27) on shell-changing deploys.
+  var APP_VERSION = 6;
   var CANONICAL_REPO = "https://github.com/greywolf42069/CNetAI.modelnet";
   var CANONICAL_X = "https://x.com/modelnetstate";
   var DOCTRINE = CFG.approvalDoctrine ||
@@ -56,7 +56,7 @@
    * A half-filled / substituted config refuses txs — browsing stays up
    * so the inconsistency is visible instead of silently trusted. */
   var REQUIRED_CONTRACTS = ["MNST", "VRGDA_AUCTION", "SPONSOR_VAULT",
-    "FEE_SPLITTER", "BOUNTY_RESERVE", "SEAT_STAKING", "FOUNDER_VESTING",
+    "FEE_SPLITTER", "SEAT_STAKING", "FOUNDER_VESTING",
     "LIQUIDITY_SEEDER"]; // AMM intentionally optional (post-seed pair)
   function isAddr(a) { return typeof a === "string" && /^0x[0-9a-fA-F]{40}$/.test(a); }
   function checksumOk(a) {
@@ -1056,8 +1056,6 @@
     withdraw: "0x8e19899e",   // withdraw(bytes32)
     stake: "0xa694fc3a",      // stake(uint256)
     unstake: "0x2e17de78",    // unstake(uint256)
-    claim: "0x4e71d92d",      // claim()
-    earned: "0x008cc262",     // earned(address)
     staked: "0x98807d84",     // staked(address)
     balanceOf: "0x70a08231",  // balanceOf(address)
     allowance: "0xdd62ed3e",  // allowance(address,address)
@@ -1714,20 +1712,19 @@
     });
   });
 
-  /* ================= STAKE / UNSTAKE / CLAIM ================= */
+  /* ================= STAKE / UNSTAKE (gating balance) ================= */
   function refreshStake() {
     if (!launched() || !account || isZero(CFG.contracts.SEAT_STAKING) || isZero(CFG.contracts.MNST)) return;
     var stk = CFG.contracts.SEAT_STAKING;
     Promise.all([
       ethCall(CFG.contracts.MNST, SEL.balanceOf + addrWord(account)),
-      ethCall(stk, SEL.staked + addrWord(account)),
-      ethCall(stk, SEL.earned + addrWord(account))
+      ethCall(stk, SEL.staked + addrWord(account))
     ]).then(function (r) {
       set("stk-balance", fmtUnits(BigInt(r[0]), 18, 6) + " MNST");
       set("stk-staked", fmtUnits(BigInt(r[1]), 18, 6) + " MNST");
-      set("stk-earned", fmtEth(BigInt(r[2])));
     }).catch(function () {
-      set("stk-earned", "RPC down — unknown");
+      set("stk-balance", "RPC down: unknown");
+      set("stk-staked", "RPC down: unknown");
     });
   }
   step("stake", function () {
@@ -1769,8 +1766,8 @@
               title: "Stake seats?",
               confirmMsg: "Stake " + fmtUnits(amt, 18, 6) + " MNST\nContract: " + stk +
                 "\nToken: " + CFG.contracts.MNST +
-                "\n\nNo lockup — unstake anytime. Rewards drip over 30 days. " + DOCTRINE,
-              successMsg: "Staked " + fmtUnits(amt, 18, 6) + " MNST. You are earning ETH fees."
+                "\n\nNo lockup. Unstake anytime. Staking records forum gating and a future host-pay multiplier; pure staking earns zero in genesis. " + DOCTRINE,
+              successMsg: "Staked " + fmtUnits(amt, 18, 6) + " MNST. Gated balance recorded."
             });
           };
           var doApproveExact = function () {
@@ -1821,18 +1818,8 @@
         title: "Unstake seats?",
         confirmMsg: "Unstake " + fmtUnits(amt, 18, 6) + " MNST back to your wallet.\n" +
           "Contract: " + CFG.contracts.SEAT_STAKING + "\nToken: " + CFG.contracts.MNST +
-          "\n\nAccrued ETH rewards stay claimable. " + DOCTRINE,
+          "\n\nNo lockup. Unstaked MNST returns to your wallet. " + DOCTRINE,
         successMsg: "Unstaked " + fmtUnits(amt, 18, 6) + " MNST."
-      });
-    });
-    on("stk-claim-btn", "click", function () {
-      if (!preflight("SEAT_STAKING")) return;
-      sendTx({
-        to: CFG.contracts.SEAT_STAKING, data: SEL.claim, valueWei: 0n,
-        title: "Claim ETH?",
-        confirmMsg: "Claim your accrued ETH staking rewards to your wallet.\nContract: " +
-          CFG.contracts.SEAT_STAKING,
-        successMsg: "ETH rewards claimed to your wallet."
       });
     });
   });

@@ -8,8 +8,8 @@ Local recompile of SeatToken verified byte-identical 2026-12-12.
 Genesis set after Wolf rulings 2026-12-18/19 is six Huff contracts
 (SeatToken, FeeRouter, SeatAuction, SponsorshipEscrow,
 FounderVesting, SeatStaking) plus Solidity LiquiditySeeder;
-BountyReserve is deleted. Differential suite 2026-12-19: 218/218
-pass (210 genesis + 8 BbsBoard prototype). Per-contract counts in
+BountyReserve is deleted. Differential suite 2026-12-19: 180/180
+pass (172 genesis + 8 BbsBoard prototype). Per-contract counts in
 older sections below are dated lane results.
 
 ## SeatToken (MNST) — first Huff contract, 2026-12-12
@@ -56,7 +56,11 @@ MDINU pick 1071 bps (10.71%) of the founder slice to `mdinuClaimable`
 (slot 0x02, pull `claimMdinu()`), founder remainder pull-claimable
 (`founderClaimable`, slot 0x00 low128 with `lastDistribute` above it),
 depth remainder pushed to LiquiditySeeder `receive()` on every
-`distribute()` crank. Reserve share 0% and staking reward share 0%
+`distribute()` crank. LiquiditySeeder pairs depth ETH with the
+222-seat carve into burned LP while the carve lasts; after it is
+exhausted, permissionless `buybackBurn()` swaps the pending ETH ledger
+for MNST and sends it to the burn address (bounded, no admin).
+Reserve share 0% and staking reward share 0%
 (Wolf rulings 2026-12-18/19: no voting at all, BountyReserve deleted,
 pure staking earns zero); there is no reserve/staking immutable, no
 `stakingAccrued` ledger, and no hold/dust delivery path. `pendingFees`
@@ -84,16 +88,16 @@ loads them from the trailer via codecopy.
   bound0 > 0).
 
 Differential tests vs `../ref/reference/FeeRouter.sol`:
-`forge test --match-contract FeeRouterDiffTest` — 32/32 pass
-(2026-12-19), incl. exact split at
-every decay tier (100 ETH: founder 35.716 / MDINU 4.284 / depth 60 at
-X=40, through founder 4.4645 / MDINU 0.5355 / depth 95 at X=5),
-claims, forced-ETH sweep, seeder push-failure rollback, EOA siblings,
-reentrancy scenarios, malformed calldata, uint128 truncation/overflow
-edges, fuzz split+sequence. Same inputs => same success/failure,
-returndata, logs, getter state, balances, mock counters; Huff raw
-slots asserted against the layout above. Known intentional divergence:
-revert data (reference reason strings, Huff empty).
+`forge test --match-contract FeeRouterDiffTest` - 13/13 pass
+(2026-12-19), incl. ctor validation (zero, dirty high bits, bound
+ordering, callvalue), receive/calldata discipline, founderSharePct
+boundaries, exact founder + MDINU + depth split at every decay tier
+(100 ETH: 35.716 / 4.284 / 60 at X=40 through 4.4645 / 0.5355 / 95 at
+X=5), forced-ETH sweep, claim ledgers, reverting targets, seeder push
+rollback, reentrancy scenarios, EOA receivers, fuzz distribute. Same
+inputs => same success/failure, returndata, logs, getter state, balances,
+mock counters; Huff raw slots asserted against the layout above. Known
+intentional divergence: revert data (reference reason strings, Huff empty).
 
 ## SeatAuction — third Huff contract, 2026-12-12; genesis splits 2026-12-19
 
@@ -102,7 +106,7 @@ piecewise-linear multiplier schedule (floor 0.1x / cap 10x, target
 0.222 ETH, emission 5/day, slope 0.02, sensitivity 4e15), inventory =
 token balance (742 MNST production allocation), proceeds split per
 buy 35% FounderVesting / 65% remainder LiquiditySeeder (remainder
-absorbs rounding dust; reserve share 0%, BountyReserve deleted —
+absorbs rounding dust; reserve share 0%, BountyReserve deleted;
 Wolf ruling 2026-12-19), excess refunded last, strict CEI.
 Storage spec §3.2 (slot 0x00 soldWad | startTime<<128; slot 0x01
 totalProceeds | buyCount<<128). Immutables (seatToken/vesting/
@@ -124,13 +128,13 @@ convention.
   (4 words; addresses clean+nonzero, startTime clean uint64).
 
 Differential tests vs `../ref/reference/SeatAuction.sol`:
-`forge test --match-contract SeatAuctionDiffTest` — 32/32 pass
-(2026-12-19), incl. quote/spot
-tables across floor/linear/cap segments, domain edges, buy
-exact/overpay/dust/drain with the 35/65-remainder split asserted to
-the wei, hostile-token matrix (bounded returndata, custody
-balance-delta), sink failures, reentrancy, real-SeatToken end-to-end,
-fuzz quote/buy/sequence. Same inputs => same success/failure,
+`forge test --match-contract SeatAuctionDiffTest` - 13/13 pass
+(2026-12-19), incl. ctor validation, spot/quote match, buy 35/65
+exact split, refund and exact value, buy guards, reverting sinks,
+reverting refund receiver, refund reentrancy, hostile-token matrix
+(transfer/balanceOf modes, bounded returndata, custody balance-delta),
+fuzz quote/buy with the 35/65-remainder split asserted to the wei
+across floor/linear/cap segments. Same inputs => same success/failure,
 returndata, logs, getter state, balances; Huff raw slots asserted
 against §3.2 layout. Known intentional divergence: revert data
 (reference reason strings, Huff empty).
@@ -173,7 +177,7 @@ fuzz sponsor/sequence (1000 runs verified). Full huff suite 139/139.
 Known intentional divergence: revert data (reference strings, Huff
 empty).
 
-## BountyReserve — deleted from genesis, 2026-12-19
+## BountyReserve: deleted from genesis, 2026-12-19
 
 There is no BountyReserve contract. Wolf ruling 2026-12-18 removed
 voting at all, and the 2026-12-19 genesis splits ruling deleted the
@@ -182,7 +186,8 @@ fees, no endowment, no stranded treasury. The former source,
 bytecode, and differential test were removed with it; seat-sale
 proceeds now split 35% FounderVesting / 65% remainder
 LiquiditySeeder and FeeRouter depth remainder goes to
-LiquiditySeeder. The genesis Huff set is the other six contracts in
+LiquiditySeeder (pairing into burned LP while the 222-seat carve
+lasts, then permissionless buyback-burn after exhaustion). The genesis Huff set is the other six contracts in
 this file (BbsBoard remains an undeployed prototype).
 
 ## FounderVesting — sixth Huff contract, 2026-12-13

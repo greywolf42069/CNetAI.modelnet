@@ -40,8 +40,8 @@ contract FeeRouter {
     address public immutable seeder;
 
     /// @dev Decay boundary timestamps, pinned at deploy (constructor-pinned
-    ///      convention; defaults in lane notes: 1861315200 / 1955923200 /
-    ///      2113776000 / 2587075200 = the Dec-25 anniversaries 2028/2031/
+    ///      convention; canonical deploy bounds: 1861380000 / 1955988000 /
+    ///      2113840800 / 2587140000 = Dec-25 18:00 UTC anniversaries 2028/2031/
     ///      2036/2051). Schedule: x = 40 while t < bound[0],
     ///      25 while t < bound[1], 15 while t < bound[2], 10 while t < bound[3],
     ///      5 thereafter. X is monotone non-increasing, X <= 40 forever (§8.11).

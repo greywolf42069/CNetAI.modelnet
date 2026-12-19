@@ -49,7 +49,7 @@ contract FounderVesting {
     ISeatToken public immutable seatToken;
 
     /// @dev Vesting start = auction launch timestamp (pinned at deploy,
-    ///      default 1798156800 = 2026-12-25 00:00 UTC).
+    ///      canonical deploy 1798221600 = 2026-12-25 18:00 UTC / 12:00 CST).
     uint64 public immutable startTime;
 
     /// @dev Vesting duration, calendar-exact LOCKED (Wolf 2026-12-12):

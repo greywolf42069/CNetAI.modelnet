@@ -197,17 +197,17 @@
       P(1060, "Dinu", "HOW TO READ THIS BOARD", "Stage 0: boards are seeded and read-only; your posts save locally on your device and are labeled LOCAL. Stage 1: signed posts relayed over Gossipsub — design is public in the repo lanes.\n\nAnonymous by default. Seat holders may show a badge. Report button on every post; moderation is board-level, never protocol-level.", null, [], "SYSOP")
     ],
     gov: [
-      P(2048, "Anonymous", "SUCCESSOR ELECTIONS — HOW THEY WORK", "The BountyReserve can migrate to a successor contract only by staked-seat election:\n\n• Quorum floor: 53.55 MNST (5% of supply) minimum, or 20% of snapshot if higher\n• Vote-lock: voting locks your stake until finalize (28 days) — flash-borrowed weight cannot exit\n• Proposal bond: 0.222 ETH, doubling per junk election, slashed to the reserve\n• 90-day timelock, then max 2%/30d release\n\nCapture always costs real seats. Migration never becomes impossible. Discuss proposals here; the vote itself is onchain.", null, [
-        R(2049, "Anonymous", "quorum floor is the whole game. quiet period capture was the attack, now it needs 5% of all seats staked and locked."),
-        R(2050, "Anonymous", "bond doubling means griefing the replacement slot costs 3.5 ETH by the fifth junk proposal. good.")
+      P(2048, "Anonymous", "NO VOTING IN STAGE 0: WHAT /gov/ IS FOR", "Stage 0 has no on-chain voting. There is no successor election, quorum, proposal bond, or timelock. BountyReserve was deleted from genesis (2026-12-19): reserve share is 0%, there is no reserve contract, and no reserve or staking fee share exists.\n\nThis board stays seat-gated discussion only. A successor state means new contracts and voluntary citizen migration, not a vote inside this one.", null, [
+        R(2049, "Anonymous", "so proposals here are persuasion, not protocol. a successor state means new contracts and voluntary migration."),
+        R(2050, "Anonymous", "no reserve contract at all now. fees go founder plus market depth; staking is gating only.")
       ]),
-      P(2031, "Anonymous", "PROPOSAL TEMPLATE", "Title / motivation / exact successor address or parameter / risks / what happens if we do nothing.\n\nProposals without a do-nothing section get ignored. The treasury cannot be stranded — that is a DAO event — but it also cannot be rushed.", null, [])
+      P(2031, "Anonymous", "DISCUSSION TEMPLATE", "Title / motivation / what you want changed / risks / what happens if we do nothing.\n\nStage 0 has no on-chain voting and no successor election; /gov/ is seat-gated discussion only. There is no reserve contract (deleted 2026-12-19). Posts without a do-nothing section get ignored.", null, [])
     ],
     cit: [
       P(3001, "Anonymous", "citizen check-in", "No seats exist yet and I'm already posting like I live here. Dec 25 can't come fast enough.", null, [
         R(3002, "Anonymous", "territory is a registry and i am simply early to my own country")
       ]),
-      P(2990, "Anonymous", "what does a seat actually do", "Fee share when staked (20% of protocol fees), reward multiplier, job priority, succession vote. Posting and sponsoring stay permissionless — citizenship is a stake, not a gate.", null, [])
+      P(2990, "Anonymous", "what does a seat actually do", "Forum gating now and a future host-pay multiplier when the audited Stage 1 seeding-pay stage ships. Pure staking earns zero in genesis: no fee share. Posting and sponsoring stay permissionless. Stage 0 has no on-chain governance vote.", null, [])
     ],
     wanted: [
       P(4001, "Dinu", "SIGHTINGS THREAD — RULES", "Report mirrors/replicas of MOST WANTED models here: artifact hash, where seen, replica count. IN CUSTODY (OF THE PUBLIC) stamp at 7 replicas.\n\nNo direct download links in-thread. Hashes and evidence only.", null, [
@@ -515,10 +515,11 @@
   }
   function govBox() {
     if (state.board !== "gov") return "";
-    return '<div class="bbs-gov"><b>Governance, plainly:</b> successor elections need ' +
-      "<b>53.55 MNST quorum floor</b> (5% of supply) or 20% of snapshot, voting <b>locks stake 28d</b> " +
-      "through finalize, proposals post a <b>0.222 ETH bond</b> (doubles on junk, slashed to reserve), " +
-      "90-day timelock, 2%/30d max release. Discussion here; votes onchain. " +
+    return '<div class="bbs-gov"><b>Governance, plainly:</b> Stage 0 has <b>no on-chain voting</b>. ' +
+      "/gov/ is seat-gated discussion only: no successor election, quorum, proposal bond, " +
+      "or timelock exists. BountyReserve was deleted from genesis (2026-12-19): reserve share 0%, " +
+      "no reserve contract, and no staking fee share. A successor state " +
+      "means new contracts and voluntary citizen migration. " +
       (state.seat ? "Your seat: <b>" + esc(state.seat.bal) + " MNST</b>."
         : "Connect a wallet to show your seat badge.") + "</div>";
   }

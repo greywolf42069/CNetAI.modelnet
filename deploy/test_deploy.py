@@ -77,9 +77,34 @@ class TestConstantsAndCtor(unittest.TestCase):
         args = dep.ctor_args("FeeRouter", addr, ext)
         words = [int.from_bytes(args[i:i + 32], "big")
                  for i in range(0, len(args), 32)]
-        self.assertEqual(words[4:], dep.DECAY_BOUNDS)
+        self.assertEqual(len(words), 7)
+        self.assertEqual(words[0], int(ANVIL1.lower(), 16))
+        self.assertEqual(words[1], int(addr["LiquiditySeeder"], 16))
+        self.assertEqual(words[2], int(ANVIL2.lower(), 16))
+        self.assertEqual(words[3:], dep.DECAY_BOUNDS)
         auction = dep.ctor_args("SeatAuction", addr, ext)
+        self.assertEqual(len(auction), 4 * 32)
         self.assertEqual(int.from_bytes(auction[-32:], "big"), dep.LAUNCH_TS)
+        self.assertEqual(int.from_bytes(auction[64:96], "big"),
+                         int(addr["LiquiditySeeder"], 16))
+
+    def test_genesis_wiring_deletes_bounty_reserve(self):
+        self.assertNotIn("BountyReserve", dep.ORDER)
+        self.assertEqual(dep.ORDER, [
+            "SeatToken", "SeatAuction", "SponsorshipVault", "FeeRouter",
+            "FounderVesting", "LiquiditySeeder", "SeatStaking"])
+        addr = dep.predict_addresses(ANVIL0.lower(), 0)
+        ext = {"multisig": ANVIL1.lower(), "mdinu_treasury": ANVIL2.lower(),
+               "factory": dep.UNISWAP_FACTORY.lower(),
+               "router": dep.UNISWAP_ROUTER.lower(),
+               "weth": dep.WETH.lower()}
+        staking = dep.ctor_args("SeatStaking", addr, ext)
+        self.assertEqual(len(staking), 2 * 32)
+        self.assertEqual(int.from_bytes(staking[:32], "big"),
+                         int(addr["SeatToken"], 16))
+        self.assertEqual(int.from_bytes(staking[32:], "big"), dep.MIN_STAKE)
+        seeder = dep.ctor_args("LiquiditySeeder", addr, ext)
+        self.assertEqual(len(seeder), 5 * 32)
 
 
 class TestCreatePrediction(unittest.TestCase):

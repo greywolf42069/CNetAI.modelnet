@@ -1,5 +1,10 @@
 # Independent-rebuild rehearsal — evidence
 
+> Historical record: entries below are dated evidence for superseded
+> contract sets. The current genesis set is the final 2026-12-19 section:
+> 6 Huff contracts (no BountyReserve) plus Solidity LiquiditySeeder.
+> BountyReserve is deleted; no reserve contract exists in genesis.
+
 Requirement: a stranger with only the publication pack + the pinned
 toolchain fetch reproduces every landed Huff contract byte-identical in
 <15 minutes. Rehearsed 2026-12-13 by the lane that built the pack
@@ -78,7 +83,7 @@ runs produced identical tarball sha256 (deterministic tar).
   Sepolia rehearsal deploys exist.
 - Per-platform compiler pins (point 1) unresolved.
 
-## Re-run 2026-12-13 (7/7)
+## Re-run 2026-12-13 (7/7; superseded)
 
 Fresh-clone stranger rehearsal found the manifest stale after
 SeatStaking landed + BountyReserve hardening (gate would FAIL on
@@ -89,7 +94,7 @@ regenerated for 7 contracts; gate re-run locally:
 (rev: 2fe1d0c9), -e cancun` in ~1.2s. LiquiditySeeder remains the
 only PENDING note (Solidity, by design).
 
-## Re-run 2026-12-18 (NO VOTING ruling)
+## Re-run 2026-12-18 (NO VOTING ruling; superseded)
 
 BountyReserve became an immutable endowment (`constructor(address
 feeRouter)` only, no successor/quorum/bond/timelock/release path) and

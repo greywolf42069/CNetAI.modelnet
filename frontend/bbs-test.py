@@ -26,7 +26,7 @@ with sync_playwright() as pw:
         pg.click('[data-bbs-board="gov"]'); pg.wait_for_timeout(300)
         check(label+' gov postbar visible', pg.is_visible('.bbs-postbar [data-bbs-act="new"]'))
         txt=pg.inner_text('#bbs-body')
-        check(label+' gov quorum', '53.55' in txt and '0.222' in txt and 'locks stake 28d' in txt)
+        check(label+' gov no-voting copy', 'no on-chain voting' in txt and 'no reserve contract' in txt and '0%' in txt)
         pg.click('[data-bbs-act="catalog"]'); pg.wait_for_timeout(300)
         check(label+' catalog', pg.is_visible('.bbs-catalog'))
         pg.click('.bbs-cat'); pg.wait_for_timeout(300)

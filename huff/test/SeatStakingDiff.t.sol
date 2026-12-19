@@ -75,22 +75,6 @@ contract HostileToken {
     mapping(address => uint256) internal _bal;
     mapping(address => mapping(address => uint256)) public allowance;
 
-    function balanceOf(address who) external view returns (uint256) {
-        if (mode == 7) {
-            assembly {
-                mstore(0, 0xdeadbeef00000000000000000000000000000000000000000000000000000000)
-                revert(0, 32)
-            }
-        }
-        if (mode == 8) {
-            assembly {
-                mstore(0, 1)
-                return(0, 16)
-            }
-        }
-        return _bal[who];
-    }
-
     constructor(uint256 m) {
         mode = m;
     }
@@ -101,6 +85,23 @@ contract HostileToken {
 
     function mint(address to, uint256 amount) external {
         _bal[to] += amount;
+    }
+
+    function balanceOf(address who) external view returns (uint256) {
+        uint256 m = mode;
+        if (m == 7) {
+            assembly {
+                mstore(0, 0xdeadbeef00000000000000000000000000000000000000000000000000000000)
+                revert(0, 32)
+            }
+        }
+        if (m == 8) {
+            assembly {
+                mstore(0, 1)
+                return(0, 16)
+            }
+        }
+        return _bal[who];
     }
 
     function approve(address sp, uint256 amount) external returns (bool) {
@@ -162,32 +163,6 @@ contract HostileToken {
         _bal[to] += amount;
         return true;
     }
-
-    fallback() external {
-        // balanceOf(address) 0x70a08231: hostile variants by mode
-        if (msg.sig == 0x70a08231) {
-            uint256 m = mode;
-            if (m == 7) {
-                assembly {
-                    mstore(0, 0xdeadbeef00000000000000000000000000000000000000000000000000000000)
-                    revert(0, 32)
-                }
-            }
-            if (m == 8) {
-                assembly {
-                    mstore(0, 1)
-                    return(0, 16)
-                }
-            }
-            (address who) = abi.decode(msg.data[4:], (address));
-            uint256 b = _bal[who];
-            assembly {
-                mstore(0, b)
-                return(0, 32)
-            }
-        }
-        revert("nope");
-    }
 }
 
 contract SeatStakingDiffTest is Test {
@@ -203,9 +178,6 @@ contract SeatStakingDiffTest is Test {
 
     address internal alice = makeAddr("alice");
     address internal bob = makeAddr("bob");
-
-    event Staked(address indexed who, uint256 amount);
-    event Unstaked(address indexed who, uint256 amount);
 
     function setUp() public {
         refSide.token = new MockToken();
@@ -267,8 +239,8 @@ contract SeatStakingDiffTest is Test {
 
     // ------------------------------------------------------------------
     // Differential core: same call both sides, compare outcome + logs
-    // (emitter normalized; indexed topics are user addresses, identical
-    // on both sides by construction) + state.
+    // (emitter ignored; indexed topics are user addresses, identical on
+    // both sides by construction) + state.
     // ------------------------------------------------------------------
     function _both(address sender, bytes memory data) internal returns (bool ok) {
         return _both(sender, data, 0);
@@ -300,21 +272,9 @@ contract SeatStakingDiffTest is Test {
     }
 
     function _assertStateEq() internal view {
-        assertEq(
-            uint256(huffSide.staking.totalStaked()),
-            uint256(refSide.staking.totalStaked()),
-            "totalStaked"
-        );
-        assertEq(
-            uint256(huffSide.staking.staked(alice)),
-            uint256(refSide.staking.staked(alice)),
-            "staked alice"
-        );
-        assertEq(
-            uint256(huffSide.staking.staked(bob)),
-            uint256(refSide.staking.staked(bob)),
-            "staked bob"
-        );
+        assertEq(uint256(huffSide.staking.totalStaked()), uint256(refSide.staking.totalStaked()), "totalStaked");
+        assertEq(uint256(huffSide.staking.staked(alice)), uint256(refSide.staking.staked(alice)), "staked alice");
+        assertEq(uint256(huffSide.staking.staked(bob)), uint256(refSide.staking.staked(bob)), "staked bob");
         // custody: staking token balance == totalStaked on both sides
         assertEq(
             huffSide.token.balanceOf(address(huffSide.staking)),
@@ -326,9 +286,7 @@ contract SeatStakingDiffTest is Test {
             uint256(refSide.staking.totalStaked()),
             "ref custody"
         );
-        assertEq(
-            huffSide.token.balanceOf(alice), refSide.token.balanceOf(alice), "alice token bal"
-        );
+        assertEq(huffSide.token.balanceOf(alice), refSide.token.balanceOf(alice), "alice token bal");
         assertEq(huffSide.token.balanceOf(bob), refSide.token.balanceOf(bob), "bob token bal");
         // no ETH ever enters or leaves staking
         assertEq(address(huffSide.staking).balance, 0, "huff eth balance");
@@ -376,12 +334,7 @@ contract SeatStakingDiffTest is Test {
         assertEq(refSide.staking.seatToken(), address(refSide.token));
         assertEq(uint256(huffSide.staking.totalStaked()), 0);
         assertEq(uint256(huffSide.staking.staked(alice)), 0);
-        // deployed code = runtime template + 64-byte immutable trailer
-        assertEq(
-            address(huffSide.staking).code.length,
-            _runtimeTemplate().length + 64,
-            "huff deployed codesize"
-        );
+        assertEq(address(huffSide.staking).code.length, _runtimeTemplate().length + 64, "huff deployed codesize");
     }
 
     function test_ctor_minStake_exact_equality() public {
@@ -474,12 +427,11 @@ contract SeatStakingDiffTest is Test {
             "lockedWeight(address)"
         ];
         for (uint256 i = 0; i < sigs.length; i++) {
-            bytes memory data = bytes(sigs[i]).length > 7
-                && keccak256(bytes(sigs[i])) != keccak256(bytes("claim()"))
-                ? abi.encodeWithSignature(sigs[i], alice)
-                : abi.encodeWithSignature(sigs[i]);
-            // address-arg sigs get an arg word; no-arg sigs get none.
-            // Either way the selector is unknown to both dispatchers.
+            bytes memory data = keccak256(bytes(sigs[i])) == keccak256(bytes("claim()"))
+                ? abi.encodeWithSignature(sigs[i])
+                : abi.encodeWithSignature(sigs[i], alice);
+            // Address-arg sigs get an arg word. Unknown selectors revert
+            // on both dispatchers regardless of argument shape.
             assertFalse(_both(alice, data), sigs[i]);
         }
         assertFalse(_both(alice, abi.encodeWithSignature("notifyReward()"), 1 ether));
@@ -504,9 +456,7 @@ contract SeatStakingDiffTest is Test {
         assertTrue(_both(alice, abi.encodePacked(abi.encodeCall(IStakingMin.totalStaked, ()), hex"00")));
         assertTrue(_both(alice, abi.encodePacked(abi.encodeCall(IStakingMin.minStake, ()), hex"00")));
         assertTrue(_both(alice, abi.encodePacked(abi.encodeCall(IStakingMin.MIN_STAKE, ()), hex"00")));
-        assertTrue(
-            _both(alice, abi.encodePacked(abi.encodeCall(IStakingMin.staked, (alice)), hex"00"))
-        );
+        assertTrue(_both(alice, abi.encodePacked(abi.encodeCall(IStakingMin.staked, (alice)), hex"00")));
         // seatToken() differs per side; check success + own token per side
         bytes memory data = abi.encodePacked(abi.encodeCall(IStakingMin.seatToken, ()), hex"00");
         (bool okR, bytes memory retR) = address(refSide.staking).staticcall(data);
@@ -578,9 +528,7 @@ contract SeatStakingDiffTest is Test {
     }
 
     function test_stake_without_balance_or_allowance_reverts() public {
-        // alice funded on neither side
         assertFalse(_both(alice, _stakeData(1 ether)));
-        // balance but no allowance
         refSide.token.mint(alice, 5 ether);
         huffSide.token.mint(alice, 5 ether);
         assertFalse(_both(alice, _stakeData(1 ether)));
@@ -588,8 +536,6 @@ contract SeatStakingDiffTest is Test {
     }
 
     function test_no_rewards_accrue_over_time() public {
-        // Pure staking earns zero: warp far forward, unstake returns
-        // exactly the principal, contract holds no ETH to distribute.
         _fund(alice, 10 ether);
         assertTrue(_both(alice, _stakeData(4 ether)));
         vm.warp(block.timestamp + 3650 days);
@@ -689,8 +635,7 @@ contract SeatStakingDiffTest is Test {
     function test_hostile_unstake_modes() public {
         // stake well-behaved, then flip the token hostile for unstake
         for (uint256 mode = 1; mode <= 6; mode++) {
-            (IStakingMin sr, IStakingMin sh, HostileToken tr, HostileToken th) =
-                _deployHostilePair(0);
+            (IStakingMin sr, IStakingMin sh, HostileToken tr, HostileToken th) = _deployHostilePair(0);
             vm.prank(alice);
             sr.stake(2 ether);
             vm.prank(alice);

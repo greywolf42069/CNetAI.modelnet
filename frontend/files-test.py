@@ -76,6 +76,8 @@ with sync_playwright() as p:
     errors = []
     pg.on('pageerror', lambda e: errors.append(str(e)))
     pg.goto(URL); pg.wait_for_timeout(700)
+    # FOUNDING.TXT auto-opens at boot and covers the mobile desktop.
+    pg.tap('#win-manifesto .tb-close'); pg.wait_for_timeout(200)
     pg.tap('.desktop-icon[data-open="win-explorer"]'); pg.wait_for_timeout(400)
     check('mobile explorer opens on tap', vis(pg, '#win-explorer'))
     overflow = pg.evaluate("document.documentElement.scrollWidth <= 376")

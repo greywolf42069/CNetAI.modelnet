@@ -10,9 +10,10 @@ reference calculation (design: ../EPOCH.md):
   * Alpha cap denominator is net FEES only, never procurement principal.
     Counting paid-away principal in the denominator would let a wash
     sponsor pay themselves and extract alpha of it — see EPOCH.md §5.
-  * Pool <= alpha * netFees(e), alpha <= 0.15 (LOCKED), and the
-    reserve-sourced portion <= 2% of reserve / epoch (LOCKED), and
-    pool <= escrow + reserve cap and <= settlement balance.
+  * Pool <= alpha * netFees(e), alpha <= 0.15 (LOCKED), and
+    pool <= escrow and <= settlement balance. There is no reserve
+    contract in genesis (reserve share 0%, Wolf ruling 2026-12-19),
+    so there is no reserve input or reserve-sourced portion.
   * Score is rarity-weighted verified bytes, concave per OPERATOR
     COMPONENT past the 7 GiB slice tier, seat multiplier applied to
     the rarity-weighted score only — never to raw capacity. Identity
@@ -52,7 +53,6 @@ WEI_PER_ETH = 10 ** 18
 GIB = 1024 ** 3
 SLICE_TIER_BYTES = 7 * GIB          # SPEC §5.7 entry tier, LOCKED shape
 ALPHA_MAX_BPS = 1500                # alpha <= 0.15, LOCKED §5.4
-RESERVE_DRAW_MAX_BPS = 200          # <= 2% of reserve / epoch, LOCKED §5.4
 SEAT_MULTIPLIER_MAX_BPS = 15000     # PROPOSED cap 1.5x, sim/Wolf-lock pending
 BPS = 10000
 MAX_LIVE_REPLICAS = 1_000_000       # sanity bound on asserted census count
@@ -629,13 +629,11 @@ class Allocation:
     payouts: dict          # payout_address -> wei (positive amounts only)
     pool_wei: int          # total actually allocated (<= every cap)
     alpha_cap_wei: int
-    reserve_cap_wei: int
-    reserve_sourced_wei: int
     escrow_sourced_wei: int
     unallocated_wei: int   # floor-division dust; stays in pool, never swept
 
 
-def allocate(slices, *, net_fees_wei, reserve_wei, escrow_wei,
+def allocate(slices, *, net_fees_wei, escrow_wei,
              settlement_balance_wei, operator_components,
              alpha_bps=ALPHA_MAX_BPS,
              identity_cost_bps=DEFAULT_IDENTITY_COST_BPS):
@@ -645,25 +643,26 @@ def allocate(slices, *, net_fees_wei, reserve_wei, escrow_wei,
     there is no per-payout default curve here either.
 
       pool <= alpha * netFees        (alpha <= 0.15 LOCKED)
-      reserve portion <= 2% reserve  (LOCKED)
-      pool <= reserve cap + escrow   (per-artifact escrow is the caller's
+      pool <= escrow                 (per-artifact escrow is the caller's
                                       aggregate; see EPOCH.md §3)
       pool <= settlement balance     (solvency by construction)
 
-    Floor at every division; remainder is unallocated dust.
+    There is no reserve input: reserve share is 0% and BountyReserve is
+    deleted from genesis (Wolf ruling 2026-12-19). Every allocated wei
+    is escrow-sourced. Floor at every division; remainder is unallocated
+    dust.
     """
     if not isinstance(alpha_bps, int) or isinstance(alpha_bps, bool) \
             or not (0 <= alpha_bps <= ALPHA_MAX_BPS):
         raise ValueError(f"alpha_bps must be in [0, {ALPHA_MAX_BPS}] "
                          f"(alpha <= 0.15 LOCKED), got {alpha_bps}")
-    for name, v in (("net_fees_wei", net_fees_wei), ("reserve_wei", reserve_wei),
+    for name, v in (("net_fees_wei", net_fees_wei),
                     ("escrow_wei", escrow_wei),
                     ("settlement_balance_wei", settlement_balance_wei)):
         _check_amount(name, v)
 
     alpha_cap = net_fees_wei * alpha_bps // BPS
-    reserve_cap = reserve_wei * RESERVE_DRAW_MAX_BPS // BPS
-    pool_cap = min(alpha_cap, reserve_cap + escrow_wei, settlement_balance_wei)
+    pool_cap = min(alpha_cap, escrow_wei, settlement_balance_wei)
 
     scores = provider_scores(
         slices, identity_cost_bps=identity_cost_bps,
@@ -676,14 +675,11 @@ def allocate(slices, *, net_fees_wei, reserve_wei, escrow_wei,
             if amount > 0:
                 payouts[addr] = amount
     pool = sum(payouts.values())
-    reserve_sourced = min(pool, reserve_cap)
     return Allocation(
         payouts=payouts,
         pool_wei=pool,
         alpha_cap_wei=alpha_cap,
-        reserve_cap_wei=reserve_cap,
-        reserve_sourced_wei=reserve_sourced,
-        escrow_sourced_wei=pool - reserve_sourced,
+        escrow_sourced_wei=pool,
         unallocated_wei=pool_cap - pool,
     )
 

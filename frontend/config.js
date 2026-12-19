@@ -16,8 +16,8 @@ window.MODELNET_CONFIG = {
   // config — an older shell may still browse, but txs refuse with
   // "terminal outdated — restart". Bump minAppVersion whenever a config
   // change needs newer shell behavior (selectors, confirm copy, guards).
-  configVersion: 6, // bumped 2026-12-17: dex.quoteCanonical — canonical quote-token addresses for the address-only DexScreener pair allowlist
-  minAppVersion: 5, // unchanged for config v5: chartPool is additive; older shells ignore it
+  configVersion: 7, // bumped 2026-12-19: reserve deleted, 35/65 seat split, founder+depth fee split, no staking claim
+  minAppVersion: 6, // bumped for config v7: staking UI no longer calls removed claim/earned selectors
   // Approval doctrine (F3) — precise form, shown in the wallet note.
   // Buy/sponsor: no approval, ever. Staking: exactly one approval, exact
   // amount, to the staking contract in CANONICAL.md. DEX: exact-amount
@@ -73,16 +73,16 @@ window.MODELNET_CONFIG = {
     SPONSOR_VAULT:   "0x0000000000000000000000000000000000000000",
     FEE_SPLITTER:    "0x0000000000000000000000000000000000000000",
     AMM:             "0x0000000000000000000000000000000000000000",
-    BOUNTY_RESERVE:  "0x0000000000000000000000000000000000000000",
     SEAT_STAKING:    "0x0000000000000000000000000000000000000000",
     FOUNDER_VESTING: "0x0000000000000000000000000000000000000000",
     LIQUIDITY_SEEDER:"0x0000000000000000000000000000000000000000"
   },
   // key -> deployed contract: MNST=SeatToken, VRGDA_AUCTION=SeatAuction,
   // SPONSOR_VAULT=SponsorshipEscrow, FEE_SPLITTER=FeeRouter,
-  // AMM=Uniswap V2 pair (post-seed), BOUNTY_RESERVE, SEAT_STAKING,
-  // FOUNDER_VESTING, LIQUIDITY_SEEDER. The frontend reads addresses ONLY
-  // from this object — no contract address is hardcoded anywhere else.
+  // AMM=Uniswap V2 pair (post-seed), SEAT_STAKING, FOUNDER_VESTING,
+  // LIQUIDITY_SEEDER. BountyReserve was deleted from genesis (2026-12-19)
+  // and has no address or key. The frontend reads addresses ONLY from this
+  // object; no contract address is hardcoded anywhere else.
 
   // ---- BBS boards ----
   // /ann/ is sysop-only: only this address (founder/multisig) may post.
@@ -156,9 +156,10 @@ window.MODELNET_CONFIG = {
 
   // ---- economics disclosure ----
   fees: {
-    founder: 0.40,       // disclosed, vested, decays on the schedule below
-    bountyReserve: 0.40,
-    seatHolders: 0.20,
+    founder: 0.40,       // initial disclosed founder share, decays on the schedule below
+    marketDepth: 0.60,   // (100 - founder)% remainder to LiquiditySeeder; absorbs rounding dust
+    seatHolders: 0.00,   // staking fee share removed 2026-12-19; pure staking earns zero
+    // Reserve share: 0% (BountyReserve deleted from genesis, 2026-12-19).
     // Founder fee decay schedule (locked, launch anniversaries).
     // 40% until Dec 25 2028, 25% until Dec 25 2031, 15% until Dec 25 2036,
     // 10% until Dec 25 2051, 5% after. Exact timestamps are pinned at deploy
@@ -169,11 +170,11 @@ window.MODELNET_CONFIG = {
     mdinuShareOfFounderSlice: 0.1071
   },
   proceeds: {
-    founderVesting: 0.35,  // linear vest, no discretionary release
+    founderVesting: 0.35,  // linear 30-month vest, no discretionary release
     vestingDurationSeconds: 78883200, // calendar-exact LOCKED 2026-12-12
-    vestingFullyVestedUtc: "2029-06-25T00:00:00Z",
-    bountyReserve: 0.35,
-    ammLiquidityBurned: 0.30 // LP tokens burned, immutable
+    vestingFullyVestedUtc: "2029-06-25T18:00:00Z",
+    liquiditySeeder: 0.65 // (1 - founderVesting) remainder; burned LP while carve lasts, then buyback-burn
+    // Reserve share: 0% (BountyReserve deleted from genesis, 2026-12-19).
   },
   founderSeatAllocation: 0.10,  // 10% of seat supply, same 30-month vest
   sponsorship: {
@@ -183,18 +184,12 @@ window.MODELNET_CONFIG = {
     escrowCapEthPerVault: 500 // LOCKED 2026-12-12; aggregate TVL unlimited
   },
   staking: {
-    minStakeMnst: 0.1 // LOCKED 2026-12-12
+    minStakeMnst: 0.1 // LOCKED 2026-12-12; forum gating + future host-pay multiplier only, zero yield
   },
-  // BountyReserve successor: capped staked-vote migration — mechanism
-  // AND numbers LOCKED 2026-12-12 (Wolf: "do what's best").
-  bountyReserveSuccessor: {
-    mechanism: "capped-staked-vote",
-    timelockDays: 90, // LOCKED
-    quorumPct: 20, // of propose-time snapshot — LOCKED
-    voteWindowDays: 14, // LOCKED
-    finalizeWindowDays: 14, // LOCKED; tally = staked-at-finalize
-    releaseCapPctPer30Days: 2 // of window-start balance — LOCKED
-  },
+  // BountyReserve deleted from genesis (Wolf ruling 2026-12-19): reserve share
+  // is 0% of seat proceeds and protocol fees, no reserve contract exists, and
+  // no voting or successor path exists (2026-12-18 ruling). A successor state
+  // means new contracts and voluntary citizen migration.
   registry: {
     stage0: "hash-floor", // artifactId = manifest hash; LOCKED 2026-12-12
     fullRegistry: "post-launch"

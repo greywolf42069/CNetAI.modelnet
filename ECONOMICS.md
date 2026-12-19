@@ -49,30 +49,45 @@ A fixed supply of transferable seats. Each seat carries:
   multiplies that pay. Pure staking by itself earns zero: there is
   no staking fee share, no drip, and no ETH distribution to seat
   holders in genesis.
-- Priority in replication-job allocation.
+- Priority in replication-job allocation (Stage 1 design, not in genesis).
 
 Seats are sold by **VRGDA** (variable-rate gradual Dutch auction) on a
-target emission schedule (e.g. ~10/day until supply exhausts):
+target emission schedule (5/day until supply exhausts):
 
 - Price decays continuously while unsold.
 - Every purchase pushes the price up along the curve.
 - Ahead of schedule = expensive. Behind schedule = cheap. The market
   paces itself; there is no presale, no allocation list, no launch sniping.
 
-This is a perpetual reverse Dutch auction for the right to earn from the
-network. Early believers fund the build because the seat is a tradeable
-asset, not a donation.
+This is a perpetual reverse Dutch auction for transferable citizenship.
+Early believers fund the build because the seat is a tradeable asset,
+not a donation.
 
 **Seat-sale proceeds split (immutable constants):**
 
 | Destination | Share | Mechanics |
 |---|---|---|
-| Founder / development | 35% | To FounderVesting, linear time-vesting, no discretionary release |
+| Founder / development | 35% | To FounderVesting, 30-month linear time-vesting, no discretionary release |
 | LiquiditySeeder | 65% remainder | Remainder after the founder slice (absorbs rounding dust); pairs with the 222-seat carve into the ETH/seat pool, LP tokens burned; after the carve is exhausted, buyback-burns MNST |
-| Bounty reserve | 0% | Deleted from genesis (Wolf ruling 2026-12-19). No reserve contract, no endowment, nothing stranded |
+| Bounty reserve | 0% | Deleted from genesis (Wolf ruling 2026-12-19). No reserve contract exists, so no reserve funds can strand |
+
+**Depth mechanism.** Seat-sale proceeds (65% remainder) and protocol-fee
+depth shares ((100 - X)% remainder) both flow to LiquiditySeeder via its
+pendingEth ledger. While the 222-seat carve lasts, they pair with it into
+burned LP through seed() and addLiquidity(). After the carve is exhausted
+(pendingSeat == 0, terminal), those incoming ETH buy back and burn MNST
+instead of pairing into LP. buybackBurn() is permissionless, spends at
+most 1% of the pair WETH reserve per call, requires the pool spot to sit
+within +/-5% of referencePrice, sets minOut at 95% of the in-contract
+reserve quote, debits only the pendingEth ledger before the swap, sends
+the bought MNST to 0x...dEaD, and reverts cleanly when unseeded, while
+pendingSeat > 0, when the pendingEth ledger is empty, or when the pool
+is missing, empty, or outside the band. Forced ETH is inert. Founder no
+longer skims swept residue (the 35% founder seat-sale share and the fee
+decay schedule are unchanged).
 
 **Founder seat allocation:** 10% of seat supply, vested on the same
-24-month linear schedule. Skin in the game, visible on-chain, no dump.
+30-month linear schedule. Skin in the game, visible on-chain, no dump.
 
 ### 3.2 Sponsorship vaults — attention funds replication
 
@@ -85,8 +100,9 @@ is simultaneously:
 
 People pay to move their model up the board the same way they pay to move
 a ticker. The deposit is the marketing. The leaderboard is the attention
-surface, and it works before the P2P layer exists — escrow plus magnet
-links is enough for v0.
+surface, and it works before the P2P layer exists. Stage 0 holds the
+escrow only; provider payouts and host seeding pay are audited Stage 1
+stages, not genesis.
 
 ### 3.3 Censorship insurance — panic pays the premium
 
@@ -108,8 +124,9 @@ sponsorship escrow funds replication bounties. Bounties replicate more
 models. More models, more attention, more volume, more fees.
 
 The flywheel runs on other people's speculation, not on emissions. There
-is no proprietary token: the seat is a claim on ETH cashflow, and all
-accounting is in wei, per the founding thesis.
+is no proprietary token: the seat is transferable citizenship, protocol
+fees split between hardcoded founder decay and LiquiditySeeder market
+depth, and all accounting is in wei, per the founding thesis.
 
 ## 4. Two clocks, and we sit in the middle
 
@@ -152,8 +169,8 @@ and not something a future committee can vote away:
 |---|---|
 | Founder fee address (hardcoded at deploy) | X%, decaying 40 / 25 / 15 / 10 / 5 on pinned Dec-25 anniversary bounds, never raisable. 10.71% of this founder slice is diverted at source to the MDINU treasury accumulator; the founder keeps the rest |
 | LiquiditySeeder (market depth) | (100 - X)% remainder, pushed on every distribute crank; pairs into burned LP while the seat carve lasts, then buyback-burns MNST |
-| Bounty reserve | 0% — BountyReserve is deleted from genesis; there is no reserve contract and no stranded endowment |
-| Seat holders / staking | 0% — pure staking earns zero. A staked seat is forum gating plus a future multiplier on host seeding pay (Stage 1, audited, not genesis) |
+| Bounty reserve | 0% - BountyReserve is deleted from genesis; there is no reserve contract, so no reserve funds can strand |
+| Seat holders / staking | 0% - pure staking earns zero. A staked seat is forum gating plus a future multiplier on host seeding pay (Stage 1, audited, not genesis) |
 
 **No voting at all (Wolf ruling 2026-12-18).** There is no successor
 election, quorum, proposal bond, timelock, vote-lock, or treasury
@@ -235,19 +252,20 @@ touch funds locked in an earlier one.
   wash-demand cost analysis, and insurance-vault solvency under correlated
   takedowns (many models delisted at once is the stress case).
 - New hypothesis **H9:** Speculative seat demand can fund development and
-  initial market depth (65% remainder to LiquiditySeeder, LP burned)
-  without a proprietary token or external capital.
+  initial market depth (65% remainder to LiquiditySeeder; pairs into burned
+  LP while the 222-seat carve lasts, then buyback-burns MNST) without a
+  proprietary token or external capital.
 - New hypothesis **H10:** Censorship-insurance premiums are a sustainable
   revenue surface — communities will pay recurring ETH to guarantee
   persistence of models they depend on.
 
 ## 9. Open parameters for Wolf
 
-1. Seat supply and emission rate (e.g. 1,071 seats at ~10/day? or larger).
+1. ~~Seat supply and emission rate~~ - **Decided 2026-12-10/12:** 1,071 seats at 5/day (VRGDA target anchor 0.222 ETH).
 2. ~~Founder fee share~~ — **Decided 2026-12-19:** founder decay
    40/25/15/10/5 with the (100 - X)% remainder to LiquiditySeeder depth;
    reserve share 0% and staking reward share 0%.
-3. Vesting length for founder allocation/seats (24 months proposed).
+3. ~~Vesting length for founder allocation/seats~~: **Decided 2026-12-12, 30-month calendar-exact linear vest** (78,883,200 s).
 4. ~~L1 vs L2~~ — **Decided 2026-12-10: Ethereum L1 is canonical for
    everything value-bearing** (seat auction, vaults, insurance, fee
    routing, AMM). Rationale in §10.

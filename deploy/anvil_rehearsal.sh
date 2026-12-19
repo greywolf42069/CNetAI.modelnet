@@ -9,7 +9,7 @@
 #                                          # full ext cross-checks, no flag
 #
 # Exercises the real ceremony shape: --plan -> PLAN_HASH -> fork-simulation
-# -> deploy 8/8 at predicted addresses with --expect-plan-hash -> full
+# -> deploy 7/7 at predicted addresses with --expect-plan-hash -> full
 # readbacks -> CANONICAL.md (PRE-DEPLOY + DEPLOYED forms) -> negative
 # gates (bad checksum, profile mismatch, mdinu silent-default, mainnet
 # flag on wrong chain). Mainnet gates themselves are unit-tested in
@@ -55,7 +55,7 @@ PLAN_HASH=$(echo "$PLAN_OUT" | awk '/^PLAN_HASH/{print $2}')
 test -n "$PLAN_HASH"
 grep -q "PRE-DEPLOY COMMITMENT" "$OUT/CANONICAL.predeploy.md"
 
-echo "== fork-simulation (eth_call creation, all 8)"
+echo "== fork-simulation (eth_call creation, all 7)"
 deploy/deploy.py --fork-simulation --rpc-url "$RPC" --profile mainnet \
   --deployer "$DEPLOYER" --start-nonce 0 "${COMMON[@]}" \
   "${EXT_FLAGS[@]}" --expect-plan-hash "$PLAN_HASH"
@@ -86,7 +86,7 @@ expect_refuse deploy/deploy.py --fork-simulation --rpc-url "$RPC" \
   "${EXT_FLAGS[@]}" \
   --expect-plan-hash 0x0000000000000000000000000000000000000000000000000000000000000000
 
-echo "== deploy 8/8 (anvil account 0, explicit nonce map, plan-hash bound)"
+echo "== deploy 7/7 (anvil account 0, explicit nonce map, plan-hash bound)"
 deploy/deploy.py --rpc-url "$RPC" --rpc-url-2 "$RPC" --profile mainnet \
   --anvil-default-key --start-nonce 0 "${COMMON[@]}" \
   "${EXT_FLAGS[@]}" --allow-dirty-tree --yes \

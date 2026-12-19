@@ -100,7 +100,7 @@ a datacenter to take part: serve a 7GB slice of the network from
 ordinary hardware and earn for keeping models available.</p>
 <p>Genesis is December 25, 2026 at noon CST: the founding seat auction,
 sponsorship escrow, and the leaderboard of endangered models open at
-modelnet.one. Seats are citizenship — a share of the State and its fees.</p>
+modelnet.one. Seats are transferable citizenship: forum gating now and a future host-pay multiplier when that audited Stage 1 stage ships. Pure staking earns zero in genesis.</p>
 <p><strong>Anti-impersonator warning:</strong> nothing is deployed yet and
 no ModelNet token is trading. Anything claiming to trade before
 December 25, 2026 is fake. Canonical addresses will be published first
@@ -284,8 +284,8 @@ Pick your model. Hold your slice. The bytes stay up.</pre>
         <table class="win-table">
           <tr><th>Destination</th><th>Share</th><th>Mechanics</th></tr>
           <tr><td>Founder / development</td><td>35%</td><td>30-month linear vesting, no discretionary release</td></tr>
-          <tr><td>Bounty reserve</td><td>35%</td><td>Reserved to fund Stage 1 replication jobs</td></tr>
-          <tr><td>AMM liquidity</td><td>30%</td><td>Seeded into ETH/MNST pool, LP tokens burned</td></tr>
+          <tr><td>LiquiditySeeder</td><td>65%</td><td>Pairs into burned LP while the 222-seat carve lasts, then buyback-burn</td></tr>
+          <tr><td>Reserve</td><td>0%</td><td>No reserve contract; BountyReserve deleted from genesis 2026-12-19</td></tr>
         </table>
       </div>
     </div>
@@ -318,7 +318,7 @@ Pick your model. Hold your slice. The bytes stay up.</pre>
         <div class="hint" id="sp-magnet-note" style="word-break:break-all"></div>
         <div class="hint">Paste a <b>magnet link</b> and the artifact id is derived from its infohash (v2 = SHA-256 infohash itself; v1 = keccak256 of domain + SHA-1 infohash). Sponsorship terms (immutable): <b>111-day lock</b>, <b>3% fee</b> at deposit,
           <b>0.005 ETH minimum</b>.
-          The deposit escrows a future replication bounty and is a vote — the deposit is the marketing. Stage 0 pays no providers yet; the mesh is Stage 1.
+          The deposit escrows a future replication bounty and is a demand signal: the deposit is the marketing. Stage 0 pays no providers yet; the mesh is Stage 1. There is no reserve contract (reserve share 0%, deleted 2026-12-19) and Stage 0 has no on-chain voting.
           Sponsoring never requests a token approval, message signature, or permit. Topping up re-locks the whole position for 111 days.</div>
       </div>
     </div>
@@ -335,9 +335,10 @@ Pick your model. Hold your slice. The bytes stay up.</pre>
         <div class="panel-title">PROTOCOL FEE SPLIT (immutable, capped forever)</div>
         <table class="win-table">
           <tr><th>Destination</th><th>Share</th><th>Notes</th></tr>
-          <tr><td>Founder</td><td>40%</td><td><b>Disclosed founder tax.</b> Capped forever at 40%, vested, no discretion</td></tr>
-          <tr><td>Bounty reserve</td><td>40%</td><td>Stage 1 replication bounties (reserved)</td></tr>
-          <tr><td>Seat holders</td><td>20%</td><td>ETH distributions to MNST seat holders</td></tr>
+          <tr><td>Founder</td><td>40%</td><td><b>Disclosed founder tax.</b> Never above 40%; starts at 40% and decays on the schedule below. No discretion</td></tr>
+          <tr><td>Market depth</td><td>60%</td><td>Remainder (100 - founder)% to LiquiditySeeder; absorbs rounding dust; buyback-burn after the 222-seat carve</td></tr>
+          <tr><td>Reserve</td><td>0%</td><td>BountyReserve deleted from genesis 2026-12-19</td></tr>
+          <tr><td>Seat holders</td><td>0%</td><td>Staking fee share removed 2026-12-19; pure staking earns zero</td></tr>
         </table>
         <div class="hint">The founder tax is disclosed here, on-chain, and in the constitution.
           It cannot be raised. No admin key exists to raise it.
@@ -347,16 +348,18 @@ Pick your model. Hold your slice. The bytes stay up.</pre>
         <table class="win-table">
           <tr><th>Epoch</th><th>1</th><th>2</th><th>3</th><th>4</th><th>5</th></tr>
           <tr><td><b>Founder fee</b></td><td>40%</td><td>25%</td><td>15%</td><td>10%</td><td>5%</td></tr>
+          <tr><td><b>Depth share</b></td><td>60%</td><td>75%</td><td>85%</td><td>90%</td><td>95%</td></tr>
         </table>
-        <div class="hint">Decays on launch anniversaries: 40% until Dec 25 2028, 25% to 2031,
-          15% to 2036, 10% to 2051, 5% after — fixed in the immutable contract at genesis.</div>
+        <div class="hint">Founder decays on launch anniversaries: 40% until Dec 25 2028, 25% to 2031,
+          15% to 2036, 10% to 2051, 5% after. Depth takes the remainder and absorbs rounding dust.
+          Fixed in the immutable contract at genesis.</div>
       </div>
       <div class="panel">
         <div class="panel-title">SEAT-SALE PROCEEDS SPLIT</div>
         <table class="win-table">
           <tr><td>Founder / development vesting</td><td>35%</td></tr>
-          <tr><td>Bounty reserve</td><td>35%</td></tr>
-          <tr><td>AMM liquidity — LP tokens burned</td><td>30%</td></tr>
+          <tr><td>LiquiditySeeder: burned LP while the 222-seat carve lasts, then buyback-burn</td><td>65%</td></tr>
+          <tr><td>Reserve (deleted from genesis 2026-12-19)</td><td>0%</td></tr>
         </table>
       </div>
       <div class="panel">
@@ -364,24 +367,19 @@ Pick your model. Hold your slice. The bytes stay up.</pre>
         <div class="prelaunch-note" id="treasury-live">PRE-LAUNCH — treasury contracts not deployed. No balances exist.</div>
       </div>
       <div class="panel">
-        <div class="panel-title">STAKE SEATS — EARN ETH (20% of protocol fees)</div>
+        <div class="panel-title">STAKE SEATS: FORUM GATING (ZERO YIELD)</div>
         <div class="row"><span>Your MNST balance:</span><span id="stk-balance">—</span></div>
         <div class="row"><span>Your staked MNST:</span><span id="stk-staked">—</span></div>
-        <div class="row"><span>Claimable ETH:</span><span class="big-num" id="stk-earned">—</span></div>
         <div class="row">
           <label for="stk-amt">MNST amount:</label>
           <input class="win-input" id="stk-amt" type="number" min="0" step="any" placeholder="0.1 min" size="8">
           <button class="win95-btn" id="stk-stake-btn">Stake</button>
           <button class="win95-btn" id="stk-unstake-btn">Unstake</button>
-          <button class="win95-btn win95-btn-primary" id="stk-claim-btn">Claim ETH</button>
         </div>
-        <div class="hint">No lockup — unstake anytime. Rewards drip over 30 days.
-          Staking is the ONE action that needs a token approval: this page asks for
-          exactly the amount you stake, to the staking contract in config.js — never unlimited.
-          Buy and sponsor never request approvals.</div>
+        <div class="hint">No lockup. Unstake anytime. Staking records forum gating now and a future host-pay multiplier when the audited Stage 1 seeding-pay stage ships; pure staking earns zero in genesis. Staking is the ONE action that needs a token approval: this page asks for exactly the amount you stake, to the staking contract in config.js, never unlimited. Buy and sponsor never request approvals.</div>
       </div>
     </div>
-    <div class="statusbar"><span>Treasury transparency</span><span class="status-right">40 / 40 / 20</span></div>
+    <div class="statusbar"><span>Treasury transparency</span><span class="status-right">40 / 0 / 60</span></div>
   </div>
 
   <!-- ============ WINDOW: CANONICAL ADDRESSES ============ -->
@@ -439,9 +437,14 @@ NATION-STATE MAPPING
   Territory     — the replicated artifacts themselves,
                   wherever independent operators host them
   Citizens      — MNST seat holders and replication providers
-  Treasury      — the fee splitter and bounty reserve,
-                  immutably allocated 40/40/20
-  Constitution  — the deployed bytecode; it cannot be amended
+  Treasury      - the fee splitter and liquidity seeder, allocated
+                  founder 40% (decays 40/25/15/10/5) and market
+                  depth 60% (rises to 95%); reserve and staking 0%
+  Constitution  - the deployed bytecode; it cannot be amended
+  Governance    - Stage 0 has no on-chain voting. /gov/ is
+                  seat-gated discussion only; no successor election,
+                  quorum, bond, or timelock exists. A successor state
+                  means new contracts and voluntary citizen migration.
   Defense       — funded replication redundancy (Stage 1
                   design, not live at Stage 0 founding)
   Militia       — slice servers (Stage 1 design): DON'T HAVE
@@ -462,8 +465,10 @@ HONEST LIMITS
     The freeze on Dec 23 2026 is the last line of defense.
   - The protocol cannot judge legality, licensing, or safety
     of artifacts. It coordinates availability, nothing more.
-  - Seats are a claim on future ETH cashflow, not a promise
-    of profit. The market paces itself; nobody is owed demand.
+  - Seats are transferable citizenship: forum gating now and a
+    future host-pay multiplier when that audited stage ships.
+    Pure staking earns zero in genesis. Not a promise of profit.
+    The market paces itself; nobody is owed demand.
   - "if" is a big conditional.</pre>
     </div>
     <div class="statusbar"><span>Constitution v0 — frozen Dec 23 2026</span><span class="status-right">IMMUTABLE</span></div>

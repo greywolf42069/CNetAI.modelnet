@@ -98,7 +98,7 @@ contract SeatAuction {
     /// @param _vesting    FounderVesting sink for the 35% founder share.
     /// @param _seeder     LiquiditySeeder sink for the 65% remainder share.
     /// @param _startTime  Auction opening timestamp; default convention
-    ///        1798156800 = 2026-12-25 00:00 UTC (launch, spec §11.1). Passed
+    ///        1798221600 = 2026-12-25 18:00 UTC / 12:00 CST (launch). Passed
     ///        as a constructor argument per the reference-lane pinned-at-
     ///        deploy convention.
     constructor(address _seatToken, address _vesting, address _seeder, uint64 _startTime) {

@@ -228,7 +228,7 @@ throughout, dust unallocated (stays in pool, never swept to an operator):
 
 ```
 pool ≤ alpha × netFees(e)              alpha ≤ 0.15   LOCKED
-reserve-sourced portion = 0            no release path (2026-12-18) LOCKED
+no reserve funding                     reserve share 0%, no reserve contract (2026-12-19) LOCKED
 pool ≤ escrowAvailable
 pool ≤ settlement contract balance     solvency by construction
 payout(p) = floor(poolCap × score(p) / Σ score)
@@ -238,7 +238,8 @@ Two honest prototype limits: escrow is taken as an aggregate input, where
 production must enforce per-artifact escrow balances and per-job ceilings
 (SPEC §6.3 caps 2) before aggregation; and `netFees(e)` is taken as an
 input, where production must *prove* it — §8. The caps arithmetic itself,
-including alpha > 0.15 rejection, is tested.
+including alpha > 0.15 rejection and the absence of any reserve input,
+is tested.
 
 Note the tension the caps create: alpha binds on *total* payout, so early
 epochs with small fees have small pools; genesis routes fee flow to
@@ -444,8 +445,7 @@ in Stage 0 event logs. The settlement contract cannot read historical
 logs, and Stage 0 exposes no cumulative fee view (`pendingFees()` only).
 Seat multipliers need `SeatStaking` balances at a snapshot block; EVM
 cannot read historical `balanceOf`. Everything else in §3's caps —
-escrow and settlement balance — is observable storage (the immutable
-reserve has no release path).
+escrow and settlement balance are observable storage.
 Until this is solved, alpha is enforced by honest computation + optimistic
 challenge, **not** by the contract, and claiming otherwise would be the
 kind of false agreement this project exists to refuse.
@@ -467,8 +467,7 @@ kind of false agreement this project exists to refuse.
    an amount no one can bound on-chain. It produces a lower bound, not
    `netFees(e)`. Rejected as a proof; usable only as a sanity floor.
 3. **Observable-bound + optimistic alpha.** Contract enforces escrow /
-   balance caps (the immutable reserve cannot release); alpha is an
-   accounting rule checked by
+   balance caps; alpha is an accounting rule checked by
    challengers recomputing from logs, with fraud proof deferred to (1).
    Honest but weaker: a dishonest proposer who overstates netFees pays
    out up to the observable caps if no challenger acts in the window.
@@ -490,9 +489,10 @@ kind of false agreement this project exists to refuse.
    who don't lock earn the 1.0× base. (Checkpointing `balanceOf` at
    epoch start and end and taking the min is **not** sound: the same
    stake can be moved between identities between checkpoints and counted
-   twice. Interaction with existing `SeatStaking` lock/drip semantics is
-   `OPEN` and must be checked against the real contract before this is
-   more than a sketch.)
+   twice. `SeatStaking` in genesis is custody-only: no lockup, no drip,
+   no oracle, and unstake is immediate. An epoch stake-lock wrapper would
+   be a separate opt-in contract; it is `OPEN` and does not exist in
+   genesis.)
 
 **Recommendation: 5 + 3 now, 1 as the fraud-proof upgrade, 4 as the
 end-state.** Launch epoch settlement with alpha denominated in
@@ -516,7 +516,7 @@ source so the transition is a params version, not a format break.
 - Census Sybil discounting (SPEC §5.5): rarity weights are only as
   honest as the census; scoring fraud proofs cannot re-run the census
   on-chain.
-- Stake-lock wrapper vs `SeatStaking` semantics; seat curve/cap values.
+- Stake-lock wrapper design (separate opt-in contract; `SeatStaking` in genesis is custody-only); seat curve/cap values.
 - prevrandao bias bound (§6) holds while epoch rewards ≪ block reward;
   the crossover needs a stated trigger to revisit.
 - Per-artifact escrow / per-job ceiling enforcement in allocation
