@@ -2,30 +2,26 @@
 pragma solidity ^0.8.26;
 
 /// @title FeeRouter — ModelNet Stage 0 reference implementation
-/// @notice Spec §6.1. Receives all fee flow (sponsorship 3%, donations,
-///         swept surplus), splits on a permissionless crank by the hardcoded
-///         decay schedule 40/25/15/10/5:
-///           founder  X%   — stays as founderClaimable (PULL)
-///           reserve  (80-X)% — PUSHED to BountyReserve
-///           staking  remainder (20% modulo rounding) — PUSHED to
-///                    SeatStaking.notifyReward, or held in stakingAccrued
-///                    when totalStaked == 0 (§9.7 / DEC12 omission-4).
+/// @notice Spec §6.1, amended by Wolf ruling 2026-12-19. Receives all fee
+///         flow (sponsorship 3%, donations, swept surplus), splits on a
+///         permissionless crank by the hardcoded decay schedule
+///         40/25/15/10/5:
+///           founder  X%         — founderGross, PULL as founderClaimable
+///                                 (10.71% of this slice goes to MDINU)
+///           depth    (100-X)%   — REMAINDER, PUSHED to LiquiditySeeder
+///                                 receive(). Never loops back into fees.
+///         Reserve share = 0%, staking reward share = 0% (ruling
+///         2026-12-19). Depth ETH pairs into burned LP while the 222-seat
+///         carve lasts, then buyback-burns MNST inside LiquiditySeeder.
 ///
-/// HUFF STORAGE LAYOUT (§3.4, normative for Huff; Solidity approximates):
-///   slot 0x00: founderClaimable uint128 (LSB) | reserveClaimable uint128
-///              [reserveClaimable unused in the push design — reserved]
-///   slot 0x01: stakingAccrued   uint128 (LSB) | lastDistribute uint64
-///   slot 0x02: pendingFees      uint128 (DEC12 omission-1 allocation —
-///              internal ledger, NEVER address(this).balance, §9.6)
-///   Slot 0xF0 reserved reentrancy guard; unused — all functions CEI-clean.
+/// STORAGE LAYOUT (normative; Solidity and Huff match exactly):
+///   slot 0x00: founderClaimable uint128 (LSB) | lastDistribute uint64
+///   slot 0x01: pendingFees      uint128 (internal ledger, NEVER
+///              address(this).balance, §9.6)
+///   slot 0x02: mdinuClaimable   uint128
 ///
-/// Exactness invariant (A111): founder + reserve + staking == bal exactly;
-/// the staking share is the REMAINDER and absorbs all rounding dust.
-
-interface ISeatStaking {
-    function notifyReward() external payable;
-    function totalStaked() external view returns (uint128);
-}
+/// Exactness invariant (A111): founderGross + depth == bal exactly; the
+/// depth share is the REMAINDER and absorbs all rounding dust.
 
 contract FeeRouter {
     // ------------------------------------------------------------------
@@ -38,12 +34,10 @@ contract FeeRouter {
     ///      operational risk with no contract fix (§9.10).
     address public immutable founder;
 
-    /// @dev BountyReserve sibling — receives pushed reserve share.
-    address public immutable reserve;
-
-    /// @dev SeatStaking sibling — receives pushed staking share via
-    ///      notifyReward{value}() which starts/refreshes the 30-day drip.
-    address public immutable staking;
+    /// @dev LiquiditySeeder sibling — receives the pushed depth share via
+    ///      its receive() ledger. It pairs into burned LP while the
+    ///      222-seat carve lasts, then buyback-burns MNST.
+    address public immutable seeder;
 
     /// @dev Decay boundary timestamps, pinned at deploy (constructor-pinned
     ///      convention; defaults in lane notes: 1861315200 / 1955923200 /
@@ -66,52 +60,45 @@ contract FeeRouter {
     uint256 public constant MDINU_BPS_OF_FOUNDER = 1071; // 10.71%
 
     // ------------------------------------------------------------------
-    // Storage — mirrors §3.4.
+    // Storage — packed exactly as in the Huff build.
     // ------------------------------------------------------------------
 
     /// @dev slot 0x00 low: founder share accumulated, pull-claimable.
     uint128 public founderClaimable;
 
-    /// @dev slot 0x01 low: staking share held back while totalStaked == 0.
-    ///      Retried on every later distribute() crank (DEC12 omission-4:
-    ///      FeeRouter-held queue, one ledger, no new staking-slot needed).
-    uint128 public stakingAccrued;
-
-    /// @dev slot 0x01 high: last distribute crank timestamp (informational).
+    /// @dev slot 0x00 high: last distribute crank timestamp (informational).
     uint64 public lastDistribute;
 
-    /// @dev slot 0x02: internal fee ledger. Incremented in receive() by
+    /// @dev slot 0x01: internal fee ledger. Incremented in receive() by
     ///      msg.value — NEVER derived from address(this).balance (§9.6:
     ///      forced ETH must stay inert). Century bound: total fee flow is
     ///      bounded by supply-scale economics, far under 2^128.
     uint128 public pendingFees;
 
-    /// @dev slot 0x03 low: MDINU treasury share accumulated, pull-claimable.
+    /// @dev slot 0x02: MDINU treasury share accumulated, pull-claimable.
     uint128 public mdinuClaimable;
 
     // ------------------------------------------------------------------
     // Events (§7 surface)
     // ------------------------------------------------------------------
-    event Distributed(uint256 founder, uint256 reserve, uint256 staking);
+    event Distributed(uint256 founder, uint256 depth);
     event FounderClaimed(uint256 amount);
     event MdinuAccrued(uint256 amount);
     event MdinuClaimed(uint256 amount);
     event SurplusSwept(uint256 amount);
 
     /// @param _founder      founder multisig address (pinned at deploy).
-    /// @param _reserve      BountyReserve sibling.
-    /// @param _staking      SeatStaking sibling.
+    /// @param _seeder       LiquiditySeeder sibling (depth share sink).
+    /// @param _mdinuTreasury MDINU treasury accumulator.
     /// @param _decayBounds  four boundary timestamps (see decayBounds above).
     constructor(
         address _founder,
-        address _reserve,
-        address _staking,
+        address _seeder,
         address _mdinuTreasury,
         uint64[4] memory _decayBounds
     ) {
         require(_founder != address(0), "zero founder");
-        require(_reserve != address(0), "zero reserve");
-        require(_staking != address(0), "zero staking");
+        require(_seeder != address(0), "zero seeder");
         require(_mdinuTreasury != address(0), "zero mdinu treasury");
         // Decay bounds must be strictly ascending (A157, BUG-8): misordered
         // bounds silently delay/accelerate decay. Correct config unaffected.
@@ -122,8 +109,7 @@ contract FeeRouter {
             "decay bounds order"
         );
         founder = _founder;
-        reserve = _reserve;
-        staking = _staking;
+        seeder = _seeder;
         mdinuTreasury = _mdinuTreasury;
         decayBound0 = _decayBounds[0];
         decayBound1 = _decayBounds[1];
@@ -149,70 +135,41 @@ contract FeeRouter {
         return 5;
     }
 
-    /// @notice Permissionless crank. Splits the entire pending ledger plus
-    ///         any previously accrued-but-undeliverable staking share.
+    /// @notice Permissionless crank. Splits the entire pending ledger.
     ///         distribute() spam is griefing-free: caller pays gas, the
     ///         function is idempotent (§9.13).
     function distribute() external {
         require(msg.data.length == 4, "calldata length"); // A158 canonical
         uint256 bal = uint256(pendingFees);
-        uint256 accrued = uint256(stakingAccrued);
-        if (bal == 0 && accrued == 0) return; // nothing to do; idempotent
+        if (bal == 0) return; // nothing to do; idempotent
 
         uint256 x = founderSharePct(uint64(block.timestamp));
 
-        // Split of NEW pending fees. Exactness (A111): the staking share is
-        // the remainder, so founder + reserveShare + stakingShare == bal
-        // exactly. Rounding is round-down on the two computed shares — dust
-        // lands in the staking share, protocol-favorable.
+        // Split. Exactness (A111): the depth share is the remainder, so
+        // founderGross + depthShare == bal exactly. Rounding is round-down
+        // on the founder slice — dust lands in the depth share, matching
+        // the old remainder doctrine.
         uint256 founderGross = (bal * x) / 100;
         // MDINU pick: 10.71% of founder slice, floor; founder keeps rest.
-        // Reserve/staking untouched (funded by founder, §6.1).
+        // Funded only by the founder slice (§6.1).
         uint256 mdinuShare = (founderGross * MDINU_BPS_OF_FOUNDER) / 10000;
         uint256 founderShare = founderGross - mdinuShare;
-        uint256 reserveShare = (bal * (80 - x)) / 100; // freed share → reserve
-        uint256 stakingShare = bal - founderGross - reserveShare;
-
-        // The accrued backlog joins this period's staking share. It does NOT
-        // get re-split — it was already split in a prior crank.
-        uint256 stakingOut = stakingShare + accrued;
+        uint256 depthShare = bal - founderGross;
 
         // --- Effects BEFORE interactions (CEI) ---
         pendingFees = 0;
-        stakingAccrued = 0;
         founderClaimable += uint128(founderShare);
         mdinuClaimable += uint128(mdinuShare);
         lastDistribute = uint64(block.timestamp);
 
-        // §9.7 / DEC12 omission-4: if nobody is staked, do NOT notify —
-        // notifyReward would divide a rate across zero stakers (and the
-        // rewards would either brick or be stolen by the first dust staker).
-        // Hold the share in stakingAccrued; a later crank retries delivery.
-        // Dust hold (A145, BUG-1): notifyReward reverts when the drip rate
-        // would truncate to zero (stakingOut < 30 days in wei = 2,592,000).
-        // Delivering dust therefore bricked the WHOLE distribute (founder
-        // and reserve shares included) until more fees arrived. Hold dust
-        // in stakingAccrued like the no-stakers case; it joins the next
-        // crank. No economics change: same split, later delivery.
-        bool deliverStaking = stakingOut >= 30 days &&
-            ISeatStaking(staking).totalStaked() > 0;
-
-        if (!deliverStaking) {
-            stakingAccrued = uint128(stakingOut);
-        }
-
-        emit Distributed(founderShare, reserveShare, deliverStaking ? stakingOut : 0);
+        emit Distributed(founderShare, depthShare);
         if (mdinuShare > 0) emit MdinuAccrued(mdinuShare);
 
-        // --- Interactions last. Both targets are hardcoded sibling
-        //     contracts, never user-controlled; reentrancy is nevertheless
-        //     moot because all ledger state is already final. ---
-        if (reserveShare > 0) {
-            (bool ok, ) = reserve.call{value: reserveShare}("");
-            require(ok, "reserve push failed");
-        }
-        if (deliverStaking) {
-            ISeatStaking(staking).notifyReward{value: stakingOut}();
+        // --- Interaction last. Seeder is a hardcoded sibling; all ledger
+        //     state is already final, so reentrancy is moot. ---
+        if (depthShare > 0) {
+            (bool ok, ) = seeder.call{value: depthShare}("");
+            require(ok, "depth push failed");
         }
     }
 
@@ -236,15 +193,14 @@ contract FeeRouter {
 
     /// @notice §9.6 sweep adapted to the router itself: surplus = balance
     ///         minus ALL ledger obligations (pending fees + founder pull +
-    ///         staking backlog). Since this IS the FeeRouter, "sweeping"
-    ///         means moving the surplus into pendingFees — it joins the
-    ///         normal split on the next crank. Permissionless.
+    ///         MDINU pull). Since this IS the FeeRouter, "sweeping" means
+    ///         moving the surplus into pendingFees — it joins the normal
+    ///         split on the next crank. Permissionless.
     function sweepSurplus() external {
         require(msg.data.length == 4, "calldata length"); // A158 canonical
         uint256 obligations = uint256(pendingFees) +
             uint256(founderClaimable) +
-            uint256(mdinuClaimable) +
-            uint256(stakingAccrued);
+            uint256(mdinuClaimable);
         uint256 bal = address(this).balance;
         require(bal > obligations, "no surplus");
         uint256 surplus = bal - obligations;

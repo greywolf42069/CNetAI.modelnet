@@ -82,6 +82,21 @@ Real (implemented + tested):
   `OK/NOT_HAVE/BUSY/BAD_REQUEST`, chunk/manifest codecs pinned to
   Python vectors; manifest decode enforces `SHA-256(bytes) ==
   artifactId` internally so callers can't forget.
+- **Possession challenge** (`/modelnet/challenge/1.0.0`,
+  `internal/transport/challenge.go`, 0.9 prep lane A) — seed-bound
+  sample (indices derived from the seed, never on the wire), short
+  signed window (≤60s), `(seed, nonce)` answered at most once
+  (`REPLAY` status), holder signature over the census
+  `possession_holder_payload`. Sample/seed/digest/payload are
+  byte-identical to `protocol/census.py` (pinned vectors; a Go
+  response mints a Python census transcript that
+  `transcript_valid` accepts — verified 2026-12-18).
+  `Node.ChallengePeer` + `transport.VerifyChallengeResponse` are
+  the challenger primitives; seed lifecycle, simultaneous rounds,
+  and transcript/census integration remain `observer.py` territory,
+  and there is no per-peer challenge byte-rate window yet (egress
+  bounded by in-flight shedding, the 64-leaf count cap, and the
+  optional serve bucket) — see challenge.go header limits.
 - **Verify-before-store hook** — `transport.AdmitChunk` touches the
   `VerifiedStore` only after Merkle proof verification against the
   manifest root (`LeafVerifier` interface for the slice-store lane
@@ -136,7 +151,7 @@ Real (implemented + tested):
   reconstruction byte-identical.
 - **libp2p host** — TCP + QUIC, Noise XX (`/noise`), yamux
   (`/yamux/1.0.0`), identify + ping (stock), stream handlers for
-  the three application protocols (uvarint length-prefixed frames,
+  the four application protocols (uvarint length-prefixed frames,
   request size caps, mandatory BUSY load shedding: 64 global / 8
   per-peer across all protocols, zero value = default, never
   unlimited). Every stream read/write is deadline-bound and
@@ -203,6 +218,9 @@ Real (implemented + tested):
 
 Stub / not yet / honest gaps:
 
+- **No export/reconstruct command.** `-fetch` fills the slice store;
+  nothing materializes the original file back out (manual leaf
+  concatenation in numeric order works — see Build / run).
 - **Fetch is single-bootstrap-peer.** `-fetch` pulls from the first
   `-bootstrap` peer only; discovery-driven multi-peer piece
   selection (find providers, parallel ranges, peer scoring) is not
@@ -292,31 +310,44 @@ Stub / not yet / honest gaps:
 
 ## Build / run
 
-Requires Go ≥ the version in `go.mod` (1.26.12; deps: go-libp2p
-v0.53.0, go-libp2p-kad-dht v0.43.1, go-libp2p-pubsub v0.19.0 —
-fetched from proxy.golang.org; first build downloads ~500 MB of
-modules and is slow on this VM). In this workspace the toolchain
-lives off-PATH at `~/workspace/tools/go-sdk` (go1.25.0; with the
-default `GOTOOLCHAIN=auto` it fetches the `go.mod` toolchain —
-verified 2026-12-16: `go build`, `go vet`, `go test ./...` all
-pass, plus a binary smoke run):
+Requires Go ≥ the version in `go.mod` (1.26.12 at v0.6; install
+from https://go.dev/dl/ — an older Go with the default
+`GOTOOLCHAIN=auto` downloads the `go.mod` toolchain on first use).
+Deps: go-libp2p v0.53.0, go-libp2p-kad-dht v0.43.1,
+go-libp2p-pubsub v0.19.0, fetched from proxy.golang.org; the first
+build downloads ~500 MB of modules and takes a while. Later builds
+use the module cache and are fast.
 
 ```sh
-export PATH=$HOME/workspace/tools/go-sdk/bin:$PATH
-cd stage1/node-go
+cd stage1/node-go   # from the repo root
 go build ./...
 go vet ./...
-go test ./...          # unit + two-node loopback; DHT test retries ~20s max
-go run ./cmd/modelnet-node -help
-go run ./cmd/modelnet-node \
+go test ./...          # 102 tests at v0.6: unit + two-node loopback, ~15 s warm
+go build -o modelnet-node ./cmd/modelnet-node
+./modelnet-node -help
+# first node: ingest a file and keep serving it (Ctrl-C to stop).
+# It prints `ingested artifactId: <hex>` and `peer id: 12D3KooW...`,
+# plus copy-pasteable listen multiaddrs ending in /p2p/<peerId>.
+./modelnet-node \
   -listen /ip4/127.0.0.1/tcp/4001,/ip4/127.0.0.1/udp/4001/quic-v1 \
-  -ingest /path/to/model.bin        # publish; prints artifactId
-# second node (own identity/store), fetch from the first:
-go run ./cmd/modelnet-node -listen /ip4/127.0.0.1/tcp/4002 \
+  -ingest /path/to/model.bin
+# second node (own identity/store), fetch from the first.
+# -oneshot exits after the fetch; without it the node keeps serving.
+./modelnet-node -listen /ip4/127.0.0.1/tcp/4002 \
   -identity ~/.modelnet2/identity.seed -store ~/.modelnet2/store \
   -bootstrap /ip4/127.0.0.1/tcp/4001/p2p/<peerId-from-first-node> \
-  -fetch <artifactIdHex-from-first-node>
+  -fetch <artifactIdHex-from-first-node> -oneshot
 ```
+
+A successful fetch prints `fetch <artifactId>: N leaves fetched,
+... bytes` and the bytes land in the slice store
+(`<store>/<artifactId>/files/0/leaves/<i>.leaf`), **not** as a
+reconstructed file: there is no export/reconstruct command yet.
+Leaves concatenate in numeric index order (0, 1, 2, ... — a plain
+shell glob sorts 0, 1, 10, 11, 2 and silently corrupts the result),
+truncated to the file size in the manifest. Re-ingesting the same
+file mints a different artifactId (the manifest carries a creation
+timestamp), so always copy the id the ingest actually printed.
 
 Identity seed defaults to `~/.modelnet/identity.seed` (created
 0600 in a 0700 dir; an existing loose-perm parent is refused —

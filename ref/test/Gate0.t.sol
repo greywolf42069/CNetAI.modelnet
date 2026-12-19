@@ -11,14 +11,12 @@ pragma solidity ^0.8.26;
 // resolve once the fuzz lane installs Foundry. Constructor wiring follows the
 // shared cross-contract convention exactly:
 //   SeatToken(address auction, address vesting, address seeder, uint256 carve)
-//   SeatAuction(address seatToken, address vesting, address reserve,
-//               address seeder, uint64 startTime)
+//   SeatAuction(address seatToken, address vesting, address seeder, uint64 startTime)
 //   SponsorshipVault(address feeRouter, uint256 escrowCapWei)
-//   FeeRouter(address founder, address reserve, address staking, uint64[4])
+//   FeeRouter(address founder, address seeder, address mdinuTreasury, uint64[4])
 //   FounderVesting(address beneficiary, address seatToken, uint64 durationSec)
-//   SeatStaking(address seatToken, address feeRouter, uint256 minStakeWad)
-//   BountyReserve(address seatStaking)
-//   LiquiditySeeder(address seatToken, address seatAuction, address factory)
+//   SeatStaking(address seatToken, uint256 minStakeWad)
+//   LiquiditySeeder(address seatToken, address seatAuction, address factory, router, weth)
 //
 // Circular deploy dependency (SeatToken needs auction address; SeatAuction
 // needs seatToken address) is broken the standard way: precompute the auction
@@ -34,7 +32,6 @@ import "../reference/SponsorshipVault.sol";
 import "../reference/FeeRouter.sol";
 import "../reference/FounderVesting.sol";
 import "../reference/SeatStaking.sol";
-import "../reference/BountyReserve.sol";
 
 contract Gate0Test is Test {
     // ---- locked constants (Wolf 2026-12-10) --------------------------------
@@ -63,26 +60,20 @@ contract Gate0Test is Test {
     FeeRouter router;
     FounderVesting vesting;
     SeatStaking staking;
-    BountyReserve reserve;
+    address constant DEPTH = address(0x5EED);
 
     uint64[4] decayBounds = [uint64(1861315200), uint64(1955923200), uint64(2113776000), uint64(2587075200)];
 
     function deployAll() internal {
         uint64 n = vm.getNonce(address(this));
-        address preAuction = vm.computeCreateAddress(address(this), n + 5);
-        address preVesting = vm.computeCreateAddress(address(this), n + 4);
-        address preStaking = vm.computeCreateAddress(address(this), n + 3);
-        address preRouter = vm.computeCreateAddress(address(this), n + 2);
-        address preSeeder = address(0x5EED);
-        token = new SeatToken(preAuction, preVesting, preSeeder, SEEDER_CARVE);
-        reserve = new BountyReserve(preStaking, preRouter);
-        router = new FeeRouter(founder, address(reserve), preStaking, address(0x1071), decayBounds);
-        require(address(router) == preRouter, "wiring: router");
-        staking = new SeatStaking(address(token), address(router), MIN_STAKE, address(reserve));
-        require(address(staking) == preStaking, "wiring: staking");
+        address preAuction = vm.computeCreateAddress(address(this), n + 4);
+        address preVesting = vm.computeCreateAddress(address(this), n + 3);
+        token = new SeatToken(preAuction, preVesting, DEPTH, SEEDER_CARVE);
+        router = new FeeRouter(founder, DEPTH, address(0x1071), decayBounds);
+        staking = new SeatStaking(address(token), MIN_STAKE);
         vesting = new FounderVesting(founder, address(token), LAUNCH, VESTING_SECONDS);
         require(address(vesting) == preVesting, "wiring: vesting");
-        auction = new SeatAuction(address(token), address(vesting), address(reserve), preSeeder, LAUNCH);
+        auction = new SeatAuction(address(token), address(vesting), DEPTH, LAUNCH);
         require(address(auction) == preAuction, "wiring: auction");
         vault = new SponsorshipVault(address(router), ESCROW_CAP);
     }
@@ -200,39 +191,31 @@ contract Gate0Test is Test {
     }
 
     // ========================================================================
-    // A005 — flash-stake drip. Rewards drip over 30 days: a stake that exists
-    // for one block after notifyReward earns ~one block of drip, NOT the
-    // whole reward.
+    // A005 — locking MNST alone earns nothing (Wolf ruling 2026-12-19).
+    // Fee depth goes to LiquiditySeeder; no drip, accumulator, or ETH path.
     // ========================================================================
-    function testA005_flashStakeDrip() public {
-        // buyer needs seats: fast-forward and buy via auction, or deal tokens.
+    function testA005_lockingEarnsNothing() public {
         vm.warp(LAUNCH + 1 days);
         address whale = address(0xBEEF);
         vm.deal(whale, 100 ether);
         vm.prank(whale);
         auction.buy{value: 10 ether}(10e18, type(uint256).max, block.timestamp + 1);
-        // stake
         vm.startPrank(whale);
         token.approve(address(staking), 10e18);
         staking.stake(10e18);
         vm.stopPrank();
-        // simulate a fee hitting the router then distributing to staking
+
+        uint256 depthBefore = DEPTH.balance;
         vm.deal(address(this), 30 ether);
         (bool ok,) = address(router).call{value: 30 ether}("");
         require(ok, "router receive failed");
-        router.distribute(); // pushes 20% = 6 ETH into staking drip (approx, decay-dependent)
-        uint256 earnedBefore = staking.earned(whale);
-        // warp exactly one block (12s) — earned must be ≈ rate*12, tiny
-        vm.warp(block.timestamp + 12);
-        vm.roll(block.number + 1);
-        uint256 earnedAfter = staking.earned(whale);
-        uint256 drip12s = earnedAfter - earnedBefore;
-        // total notified to staking ≈ 20% of 30 ETH = 6 ETH over 30 days.
-        // one block of drip ≈ 6e18 * 12 / (30*86400) ≈ 2.78e13 wei. Assert the
-        // drip is within 2x of that estimate and ORDERS below the whole reward.
-        uint256 wholeShare = 6 ether; // upper bound on what wh flash-stake would steal
-        assertLt(drip12s, wholeShare / 1000, "A005: one block of drip must be << whole reward");
-        assertGt(drip12s, 0, "A005: drip must be positive after 12s");
+        router.distribute(); // 40% founder gross, 60% depth at launch tier
+        assertEq(DEPTH.balance - depthBefore, 18 ether, "depth share 60%");
+        assertEq(address(staking).balance, 0, "staking holds no ETH");
+        (bool hasEarned,) = address(staking).call(
+            abi.encodeWithSignature("earned(address)", whale)
+        );
+        assertFalse(hasEarned, "staking has no earned() surface");
     }
 
     // ========================================================================
@@ -259,11 +242,11 @@ contract Gate0Test is Test {
         // must have been pushed same-tx (per-buy proceeds split).
         // vault ledger escrow ≤ actual balance (forced ETH is inert surplus)
         assertLe(vault.totalEscrow(), address(vault).balance, "A011: vault escrow exceeds balance");
-        // router: claimable + undistributed ledger ≤ balance
+        // router: claimable ledgers ≤ balance; all pending fees were split
         assertLe(router.founderClaimable(), address(router).balance, "A011: founder claimable exceeds router balance");
-        // staking: obligations (accrued rewards) ≤ balance
-        // reserve: totalReleased ≤ totalReceived
-        assertLe(reserve.totalReleased(), reserve.totalReceived(), "A011: reserve over-released");
+        assertLe(router.mdinuClaimable(), address(router).balance, "A011: mdinu claimable exceeds router balance");
+        assertEq(router.pendingFees(), 0, "A011: distribute left pending fees");
+        assertEq(address(staking).balance, 0, "A011: staking holds no ETH");
         // solvency master: every ETH-holding contract balance ≥ 0 trivially;
         // the point is ledger-vs-balance, asserted above. Huff lane extends
         // this with reentrant receivers.
@@ -399,57 +382,49 @@ contract Gate0Test is Test {
 
     // ========================================================================
     // A111 — rounding conservation: proceeds split sums EXACTLY to cost;
-    // fee split sums exactly; remainder absorbs rounding (spec A111/§4.3).
+    // fee split sums exactly; depth remainder absorbs rounding (spec A111).
     // ========================================================================
     function testA111_roundingConservation() public {
         vm.warp(LAUNCH + 1 days);
-        // fuzz over a spread of quantities; each buy's three pushed shares must
-        // sum to the exact cost (seeder takes remainder).
         uint256[5] memory qtys = [uint256(1), uint256(123456789), uint256(1e18), uint256(7.7e18), uint256(50e18)];
         uint256 proceedsBefore = auction.totalProceeds();
         uint256 vestingBalBefore = address(vesting).balance;
-        uint256 reserveBefore = reserve.totalReceived();
-        // seeder ETH ledger tracked by LiquiditySeeder (not deployed here);
-        // use auction proceeds conservation: sum of pushes == cost per buy.
+        uint256 depthBalBefore = DEPTH.balance;
         for (uint256 i = 0; i < qtys.length; i++) {
             uint256 cost = auction.quote(qtys[i]);
             vm.deal(address(this), cost + 1 ether);
             uint256 vestingD0 = address(vesting).balance;
-            uint256 reserveD0 = reserve.totalReceived();
+            uint256 depthD0 = DEPTH.balance;
             auction.buy{value: cost}(qtys[i], cost, block.timestamp + 100);
             uint256 vestingGot = address(vesting).balance - vestingD0;
-            uint256 reserveGot = reserve.totalReceived() - reserveD0;
-            // seeder share = cost - founder - reserve by construction (§4.3);
-            // conservation assertion: pushed vesting + reserve ≤ cost and the
-            // remainder (seeder) is cost - those two, with zero unaccounted dust:
-            assertEq(vestingGot + reserveGot + (cost - vestingGot - reserveGot), cost,
-                     "A111: proceeds split does not conserve");
-            // exact split check: founder == cost*35/100, reserve == cost*35/100
+            uint256 depthGot = DEPTH.balance - depthD0;
             assertEq(vestingGot, cost * 35 / 100, "A111: founder share != 35% floor");
-            assertEq(reserveGot, cost * 35 / 100, "A111: reserve share != 35% floor");
+            assertEq(depthGot, cost - vestingGot, "A111: seeder remainder != cost-founder");
+            assertEq(vestingGot + depthGot, cost, "A111: proceeds split does not conserve");
         }
-        // fee split conservation: donate odd-wei amounts, distribute, assert
-        // founder + reserve + staking shares sum exactly to input.
+        // fee split conservation: odd-wei amounts; founder + mdinu + depth
+        // sum exactly to the input, depth (60% at launch tier) is remainder.
         uint256[4] memory fees = [uint256(1), uint256(97), uint256(1 ether + 1), uint256(999999999999999999)];
         for (uint256 i = 0; i < fees.length; i++) {
             vm.deal(address(this), fees[i]);
             (bool ok,) = address(router).call{value: fees[i]}("");
             require(ok);
             uint256 f0 = router.founderClaimable();
-            uint256 r0 = reserve.totalReceived();
+            uint256 m0 = router.mdinuClaimable();
+            uint256 d0 = DEPTH.balance;
             router.distribute();
             uint256 founderGot = router.founderClaimable() - f0;
-            uint256 reserveGot = reserve.totalReceived() - r0;
-            // X%/(80-X)%/20% at current decay step; remainder → staking.
-            // conservation: all wei accounted — founder+reserve ≤ input and
-            // staking remainder = input - founder - reserve exactly (no dust).
-            uint256 stakingGot = fees[i] - founderGot - reserveGot;
-            assertEq(founderGot + reserveGot + stakingGot, fees[i],
+            uint256 mdinuGot = router.mdinuClaimable() - m0;
+            uint256 depthGot = DEPTH.balance - d0;
+            uint256 founderGross = founderGot + mdinuGot;
+            assertEq(founderGross, fees[i] * 40 / 100, "A111: founderGross != 40% floor");
+            assertEq(depthGot, fees[i] - founderGross, "A111: depth != remainder");
+            assertEq(founderGross + depthGot, fees[i],
                      "A111: fee split does not sum to input to the wei");
         }
         assertGe(auction.totalProceeds(), proceedsBefore, "A111: proceeds regressed");
         assertGe(address(vesting).balance, vestingBalBefore, "A111: vesting balance regressed");
-        assertGe(reserve.totalReceived(), reserveBefore, "A111: reserve regressed");
+        assertGe(DEPTH.balance, depthBalBefore, "A111: depth balance regressed");
     }
 
     // treasury receive so this contract can hold/send ETH in tests

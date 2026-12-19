@@ -195,7 +195,8 @@ def _parse_sponsored_log(log, chain_id):
 
 
 def read_sponsored_events(rpc_url=DEFAULT_RPC, from_block="0x0",
-                          timeout=15, chain_id=SEPOLIA_CHAIN_ID) -> dict:
+                          timeout=15, chain_id=SEPOLIA_CHAIN_ID,
+                          to_block=None) -> dict:
     """Returns {"ok": bool, "events": [record, ...], "note": str} where
     each record carries artifactId, sponsor, net_principal_wei,
     fee_wei, manifestURI, and provenance (txHash, logIndex,
@@ -216,11 +217,20 @@ def read_sponsored_events(rpc_url=DEFAULT_RPC, from_block="0x0",
             # public RPCs cap getLogs range (~50k blocks); scan recent window
             latest = int(_rpc(rpc_url, "eth_blockNumber", [], timeout=timeout), 16)
             from_block = hex(max(0, latest - 45000))
-        logs = _rpc(rpc_url, "eth_getLogs", [{
+        # Pin toBlock when the caller knows the range: an open-ended
+        # historical scan (fromBlock..latest) intermittently fails on
+        # public RPCs ("pruned history unavailable" / dropped
+        # connection, observed 2026-12-18 on publicnode), while a
+        # narrow pinned range is a small, cacheable query. Epoch
+        # accounting always knows its block range, so it should pin.
+        query = {
             "address": CONTRACT,
             "topics": [sponsored_topic()],
             "fromBlock": from_block,
-        }], timeout=timeout)
+        }
+        if to_block is not None:
+            query["toBlock"] = to_block
+        logs = _rpc(rpc_url, "eth_getLogs", [query], timeout=timeout)
     except Exception as e:  # noqa: BLE001 — intentionally fail-soft on anything
         return {"ok": False, "events": [], "note": f"registry read failed soft: {e}"}
     events, seen, dropped = [], set(), 0

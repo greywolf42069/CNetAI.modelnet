@@ -1,8 +1,11 @@
 # stage1/epoch — epoch accounting & Merkle settlement (SKELETON, no code)
 
 **Status:** stub only. No implementation exists, no contract is
-deployed, and BountyReserve has no Stage 1 successor. Design target:
-`../SPEC.md` §4 (demand), §6 (settlement), §6.7 (open fee-proof gate).
+deployed, and genesis has no reserve contract (reserve share 0%,
+BountyReserve deleted, Wolf ruling 2026-12-19), so Stage 1 cannot
+draw reserve funds.
+Design target: `../SPEC.md` §4 (demand), §6 (settlement), §6.7 (open
+fee-proof gate).
 
 ## Intended responsibility
 
@@ -17,10 +20,9 @@ Deterministic off-chain accounting + the on-chain settlement interface:
   (SPEC §5.3–§5.5, §6.3). Same public inputs → byte-identical payout
   set from any honest implementation.
 - Apply hard caps, most restrictive wins: alpha ≤ 0.15 × net fees
-  (LOCKED), reserve draw ≤ 2%/epoch (LOCKED), ≤ ETH actually released
-  via BountyReserve successor `release()` ≤ 2%/30d after 90d timelock
-  (LOCKED §6.3), per-artifact escrow balances, settlement balance.
-  No protocol bounty matching, ever (LOCKED).
+  (LOCKED), no reserve funding (no reserve contract in genesis,
+  reserve share 0% — ruling 2026-12-19), per-artifact escrow balances,
+  settlement balance. No protocol bounty matching, ever (LOCKED).
 - Build the epoch data bundle (content-addressed, gossiped, hash
   committed on-chain) and payout Merkle tree
   (`keccak256(abi.encode(epochId, payoutAddress, amountWei))` leaves —
@@ -29,8 +31,8 @@ Deterministic off-chain accounting + the on-chain settlement interface:
   Huff-first hot paths, ownerless, no proxy/pause/setters):
   `proposeEpoch` (bonded, permissionless) → challenge window with
   objective fraud proofs → `finalizeEpoch` → pull-`claim` with proof +
-  claimed-bitmap. Plus procurement escrow, provider bonds, and the
-  `releaseFromReserve` crank (SPEC §6.5, §6.8).
+  claimed-bitmap. Plus procurement escrow and provider bonds (SPEC
+  §6.5, §6.8); there is no reserve release crank.
 
 ## Explicit non-goals / rejected designs
 
@@ -49,8 +51,10 @@ epoch/
   bundle/     epoch bundle build/verify, payout tree, proof serving
   challenger/ independent recomputation + fraud-proof construction
   contracts/  settlement reference impl + Huff + differential tests
-              (only after SPEC §9 gates 1–4; successor election is a
-              separate later public process, never bundled)
+              (only after SPEC §9 gates 1–4; no successor election
+              exists and genesis has no reserve contract, so new
+              settlement contracts are separate deployments funded
+              only by their own escrow)
 ```
 
 ## Acceptance tests owed before any "works" claim
@@ -64,4 +68,4 @@ epoch/
 - Contract invariants (SPEC §6.8) under differential fuzz incl.
   malformed calldata; Sepolia rehearsal before any mainnet thought.
 
-Nothing here is implemented, deployed, elected, or committed.
+Nothing here is implemented, deployed, or committed.

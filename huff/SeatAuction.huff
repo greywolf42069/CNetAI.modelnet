@@ -33,13 +33,13 @@
 //     0x240=len 0x260=xa 0x280=timestamp
 //     0x2a0=q1 0x2c0=r1 0x2e0=q2 0x300=r2
 //   0x320 : push-amount stash for PUSHETH.
-// Constructor: validates the 160-byte trailer args, writes
-//   startTime << 128 into slot 0x00, then returns MAIN ++ args160 as the
+// Constructor: validates the 128-byte trailer args, writes
+//   startTime << 128 into slot 0x00, then returns MAIN ++ args128 as the
 //   deployed code. Runtime loads immutables from the trailer via codecopy.
 //
-// Immutables (bytecode trailer, 5 words = 160 bytes): in DEPLOYED code,
-//   word i (0=seatToken 1=vesting 2=reserve 3=seeder 4=startTime) sits at
-//   code offset (codesize - 160 + 32*i).
+// Immutables (bytecode trailer, 4 words = 128 bytes): in DEPLOYED code,
+//   word i (0=seatToken 1=vesting 2=seeder 3=startTime) sits at
+//   code offset (codesize - 128 + 32*i).
 
 // ---------- locked constants (DECISIONS.md; never adjustable) ----------
 #define constant P0        = 0x0314b3d2e4230000    // 0.222 ETH target price
@@ -74,9 +74,9 @@
     // rewritten after each LOAD_IMM use; buy-path uses 0x60 only for the
     // Bought event, written later).
     0x05 shl               // i*32
-    0x00a0                 // 160
-    codesize sub           // codesize - 160
-    add                    // codeOff = cs-160+32i
+    0x0080                 // 128
+    codesize sub           // codesize - 128
+    add                    // codeOff = cs-128+32i
     0x20 swap1
     0x60                   // memOff | codeOff | 0x20
     codecopy
@@ -193,7 +193,7 @@ balr_ok:
 
 
     // target = EMISSION * (t - startTime) / 86400, signed trunc toward zero
-    0x04 LOAD_IMM()          // startTime             | [st]
+    0x03 LOAD_IMM()          // startTime             | [st]
     0x280 mload sub          // t - startTime (a=t top)| [dt]
     [EMISSION] mul           // EMISSION * dt
     [SECDAY] swap1 sdiv      // product / 86400       | [target]
@@ -340,7 +340,7 @@ balr_ok:
 // ---------------------------------------------------------------------------
 #define macro SPOT() = takes(0) returns(1) {
     // target = EMISSION * (timestamp - startTime) / 86400
-    0x04 LOAD_IMM()          // startTime             | [st]
+    0x03 LOAD_IMM()          // startTime             | [st]
     timestamp sub            // ts - st               | [dt]
     [EMISSION] mul
     [SECDAY] swap1 sdiv      // target                | [target]
@@ -397,29 +397,29 @@ balr_ok:
 }
 
 // ---------------------------------------------------------------------------
-// Constructor. Args appended to CREATION CODE (last 160 bytes):
-// abi.encode(seatToken, vesting, reserve, seeder, startTime).
+// Constructor. Args appended to CREATION CODE (last 128 bytes):
+// abi.encode(seatToken, vesting, seeder, startTime).
 // Validates, writes startTime << 128 into slot 0x00, then RETURNS
-// MAIN ++ args160 as the deployed code.
-// Runtime offset of MAIN inside creation code: M = codesize - 160 - len(MAIN).
+// MAIN ++ args128 as the deployed code.
+// Runtime offset of MAIN inside creation code: M = codesize - 128 - len(MAIN).
 // ---------------------------------------------------------------------------
 #define macro CONSTRUCTOR() = takes(0) returns(0) {
     // revert empty if callvalue != 0
     callvalue
     ctor_bad jumpi
 
-    // M = codesize - 160 - len(MAIN)
-    0x00a0
-    codesize sub           // codesize - 160              | [cs160]
-    __codesize(MAIN)       // len                         | [len, cs160]
-    swap1 sub              // M = cs160 - len             | [M]
+    // M = codesize - 128 - len(MAIN)
+    0x0080
+    codesize sub           // codesize - 128              | [cs128]
+    __codesize(MAIN)       // len                         | [len, cs128]
+    swap1 sub              // M = cs128 - len             | [M]
 
-    // copy args (160 bytes at code offset M+len == codesize-160) to
-    // mem[len..len+160)
+    // copy args (128 bytes at code offset M+len == codesize-128) to
+    // mem[len..len+128)
     dup1                   // M                           | [M, M]
     __codesize(MAIN) add   // src = M + len               | [src, M]
-    0x00a0                 // size = 160                  | [0xa0, src, M]
-    swap1                  //                             | [src, 0xa0, M]
+    0x0080                 // size = 128                  | [0x80, src, M]
+    swap1                  //                             | [src, 0x80, M]
     __codesize(MAIN)       // memOff = len                | [len, src, 0xa0, M]
     codecopy               //                             | [M]
 
@@ -432,7 +432,7 @@ balr_ok:
     pop                    //                             | []
 
     // ---- validation (args now in memory at len+32*i) ----
-    // addresses (i=0..3): high 12 bytes zero AND nonzero
+    // addresses (i=0..2): high 12 bytes zero AND nonzero
     __codesize(MAIN) mload            // seatToken         | [w]
     dup1 0xa0 shr ctor_bad jumpi      // dirty high bits -> revert
     dup1 iszero ctor_bad jumpi        // zero -> revert
@@ -441,27 +441,23 @@ balr_ok:
     dup1 0xa0 shr ctor_bad jumpi
     dup1 iszero ctor_bad jumpi
     pop
-    0x40 __codesize(MAIN) add mload   // reserve
+    0x40 __codesize(MAIN) add mload   // seeder
     dup1 0xa0 shr ctor_bad jumpi
     dup1 iszero ctor_bad jumpi
     pop
-    0x60 __codesize(MAIN) add mload   // seeder
-    dup1 0xa0 shr ctor_bad jumpi
-    dup1 iszero ctor_bad jumpi
-    pop
-    // startTime (i=4): clean uint64 (zero ALLOWED)
-    0x80 __codesize(MAIN) add mload
+    // startTime (i=3): clean uint64 (zero ALLOWED)
+    0x60 __codesize(MAIN) add mload
     dup1 0x40 shr ctor_bad jumpi
     pop
 
     // ---- storage init: slot0 = startTime << 128 (soldWad = 0) ----
-    0x80 __codesize(MAIN) add mload   // startTime         | [st]
+    0x60 __codesize(MAIN) add mload   // startTime         | [st]
     0x80 shl                          // st << 128
     0x00 sstore                       // key 0x00, value st<<128
 
-    // ---- return(0, len(MAIN) + 160): deployed code = MAIN ++ args ----
-    0x00a0
-    __codesize(MAIN) add   // size = len + 160
+    // ---- return(0, len(MAIN) + 128): deployed code = MAIN ++ args ----
+    0x0080
+    __codesize(MAIN) add   // size = len + 128
     0x00                   // offset (top)
     return
 
@@ -494,7 +490,6 @@ balr_ok:
     dup1 0xca703075 eq fn_buycount jumpi
     dup1 0xed1bd76c eq fn_quote jumpi
     dup1 0x55234ec0 eq fn_remaining jumpi
-    dup1 0xcd3293de eq fn_reserve jumpi
     dup1 0x9a348d9b eq fn_seattoken jumpi
     dup1 0x684931ed eq fn_seeder jumpi
     dup1 0x44c63eec eq fn_vesting jumpi
@@ -517,12 +512,9 @@ fn_seattoken:
 fn_vesting:
     pop
     0x01 LOAD_IMM() ret40 jump
-fn_reserve:
-    pop
-    0x02 LOAD_IMM() ret40 jump
 fn_seeder:
     pop
-    0x03 LOAD_IMM() ret40 jump
+    0x02 LOAD_IMM() ret40 jump
 
 // startTime(): read the STORAGE slot (spec §3.2 normative; identical to
 // the trailer value — slot is authoritative for the getter).
@@ -599,7 +591,7 @@ fn_buy:
     0x44 calldataload 0xc0 mstore   // deadline
 
     // 2a. block.timestamp >= startTime
-    0x04 LOAD_IMM()             // startTime (b)       | [st]
+    0x03 LOAD_IMM()             // startTime (b)       | [st]
     timestamp                   // ts (a)              | [ts, st]
     lt                          // ts < startTime
     buy_bad jumpi
@@ -649,7 +641,7 @@ fn_buy:
     dup1 0x80 shr buy_bad jumpi // high bits nonzero -> overflow revert
     // slot0 = startTime<<128 | soldNew  (startTime sibling immutable,
     // written by ctor; reconstructing preserves the packing exactly)
-    0x04 LOAD_IMM()             // st                  | [st, soldNew]
+    0x03 LOAD_IMM()             // st                  | [st, soldNew]
     0x80 shl                    // st << 128           | [hi, soldNew]
     add                         // slot0 (disjoint bits)
     0x00 sstore                 //                     | []
@@ -719,27 +711,21 @@ fn_buy:
     xfer_bad jump               // unconditional (eq cond already consumed)
     xfer_custodyok:
 
-    // ---- 6. Pushes: founder 35% vesting, reserve 35%, seeder remainder ----
-    // founderShare = reserveShare = cost*35/100 (floor). cost < 2^83 in
-    // practice; cost*35 cannot wrap (cost is at most q2 <= q1*P0/1e18+1
-    // << 2^250 even adversarially).
+    // ---- 6. Pushes: founder 35% vesting, seeder remainder (65%+dust) ----
+    // founderShare = cost*35/100 (floor). cost < 2^83 in practice;
+    // cost*35 cannot wrap (cost is at most q2 <= q1*P0/1e18+1 << 2^250
+    // even adversarially).
     // vesting push (founder share)
     0xe0 mload 0x23 mul 0x64 swap1 div   // founderShare  | [fs]
     dup1 0x340 mstore         // mem[0x340] = fs       | [fs]
     0x01 LOAD_IMM()           // vesting               | [to, fs]
-    swap1                     //                       | [fs, to]  wait: PUSHETH wants [amount, to] top=to
+    swap1                     //                       | [fs, to]
     PUSHETH()
-    // reserve push (reserve share — identical value)
-    0xe0 mload 0x23 mul 0x64 swap1 div   // reserveShare  | [rs]
-    dup1 0x360 mstore         // mem[0x360] = rs       | [rs]
-    0x02 LOAD_IMM()           // reserve               | [to, rs]
-    swap1                     //                       | [rs, to]
-    PUSHETH()
-    // seeder push: remainder = cost - fs - rs (absorbs rounding dust)
-    0x340 mload 0x360 mload add  // fs + rs             | [frs]
-    0xe0 mload                // cost                  | [cost, frs]
-    sub                       // cost - (fs+rs)        | [ss]
-    0x03 LOAD_IMM()           // seeder                | [to, ss]
+    // seeder push: remainder = cost - fs (absorbs rounding dust)
+    0x340 mload               // fs                    | [fs]
+    0xe0 mload                // cost                  | [cost, fs]
+    sub                       // cost - fs             | [ss]
+    0x02 LOAD_IMM()           // seeder                | [to, ss]
     swap1                     //                       | [ss, to]
     PUSHETH()
 

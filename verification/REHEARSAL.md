@@ -88,3 +88,30 @@ regenerated for 7 contracts; gate re-run locally:
 `PASS: 7 contracts reproduce byte-identical under hnc 1.7.1
 (rev: 2fe1d0c9), -e cancun` in ~1.2s. LiquiditySeeder remains the
 only PENDING note (Solidity, by design).
+
+## Re-run 2026-12-18 (NO VOTING ruling)
+
+BountyReserve became an immutable endowment (`constructor(address
+feeRouter)` only, no successor/quorum/bond/timelock/release path) and
+SeatStaking dropped its reserve arg and vote-lock oracle. Manifest
+regenerated for the new hashes; `verification/build.py` re-run:
+`PASS: 7 contracts reproduce byte-identical under hnc 1.7.1
+(rev: 2fe1d0c9), -e cancun`. LiquiditySeeder remains the only PENDING
+note (Solidity, by design).
+
+## Re-run 2026-12-19 (genesis splits ruling; supersedes entries above)
+
+Wolf rulings 2026-12-18/19: no voting at all, BountyReserve deleted
+from genesis (reserve share 0%), staking reward share 0% (seat =
+forum gating + future host-pay multiplier), seat-sale proceeds 35%
+founder vesting / 65% remainder LiquiditySeeder, FeeRouter founder
+decay 40/25/15/10/5 with the (100 - X)% depth remainder pushed to
+LiquiditySeeder, MDINU 10.71% of the founder slice. The genesis Huff
+set is therefore 6 contracts (SeatToken, SeatAuction,
+SponsorshipEscrow, FeeRouter, FounderVesting, SeatStaking);
+LiquiditySeeder (Solidity) and BbsBoard (prototype, not deployed)
+remain PENDING notes. Manifest regenerated for the new hashes and
+`huff/README.md` updated to match; `verification/build.py` re-run
+2026-12-19: `PASS: 6 contracts reproduce byte-identical under
+hnc 1.7.1 (rev: 2fe1d0c9), -e cancun`. Earlier
+entries above are history and describe superseded contract sets.

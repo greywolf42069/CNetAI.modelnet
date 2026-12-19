@@ -7,7 +7,6 @@ import "../reference/SeatAuction.sol";
 import "../reference/FeeRouter.sol";
 import "../reference/FounderVesting.sol";
 import "../reference/SeatStaking.sol";
-import "../reference/BountyReserve.sol";
 import "../reference/LiquiditySeeder.sol";
 
 /// ===========================================================================
@@ -49,10 +48,15 @@ contract MockPair {
         balanceOf[to] += amt;
         totalSupply += amt;
     }
+    function transferToken(address tk, address to, uint256 amt) external {
+        require(tk == token0 || tk == token1, "token");
+        require(IMockERC20(tk).transfer(to, amt), "token transfer");
+    }
 }
 
 interface IMockERC20 {
     function transferFrom(address, address, uint256) external returns (bool);
+    function transfer(address, uint256) external returns (bool);
     function balanceOf(address) external view returns (uint256);
 }
 
@@ -84,10 +88,18 @@ contract MockRouter {
     bytes public cbData;
     bool public cbArmed;
     bool public cbOk;
+    // buyback swap capture
+    uint256 public lastSwapMinOut;
+    uint256 public lastSwapValue;
+    uint256 public lastSwapOut;
+    address public lastSwapTo;
+    uint256 public lastSwapDeadline;
+    bool public shortReturn; // hostile: report less than minOut
 
     constructor(MockFactory f, address w) { factory = f; weth = w; }
     function setNoPull(bool v) external { noPull = v; }
     function setLpToSeeder(bool v) external { lpToSeeder = v; }
+    function setShortReturn(bool v) external { shortReturn = v; }
     function armCallback(address t, bytes calldata d) external {
         cbTarget = t; cbData = d; cbArmed = true;
     }
@@ -148,6 +160,45 @@ contract MockRouter {
         }
     }
 
+    function swapExactETHForTokens(
+        uint256 amountOutMin,
+        address[] calldata path,
+        address to,
+        uint256 deadline
+    ) external payable returns (uint256[] memory amounts) {
+        require(block.timestamp <= deadline, "EXPIRED");
+        require(path.length == 2 && path[0] == weth, "path");
+        address pairAddr = factory.getPair(path[0], path[1]);
+        require(pairAddr != address(0), "pair=0");
+        MockPair pair = MockPair(pairAddr);
+        (uint256 rToken, uint256 rEth) = _reserves(pair, path[1]);
+        require(rToken != 0 && rEth != 0, "empty pool");
+        uint256 amountInWithFee = msg.value * 997;
+        uint256 out = (amountInWithFee * rToken) / (rEth * 1000 + amountInWithFee);
+        uint256 reported = out;
+        if (shortReturn) {
+            require(amountOutMin > 0, "no min");
+            reported = amountOutMin - 1;
+        } else {
+            require(out >= amountOutMin, "INSUFFICIENT_OUTPUT_AMOUNT");
+        }
+        _updateReserves(pair, path[1], rToken - out, rEth + msg.value);
+        if (!shortReturn) pair.transferToken(path[1], to, out);
+        lastSwapMinOut = amountOutMin;
+        lastSwapValue = msg.value;
+        lastSwapOut = out;
+        lastSwapTo = to;
+        lastSwapDeadline = deadline;
+        if (cbArmed) {
+            cbArmed = false;
+            (bool ok, ) = cbTarget.call(cbData);
+            cbOk = ok;
+        }
+        amounts = new uint256[](2);
+        amounts[0] = msg.value;
+        amounts[1] = reported;
+    }
+
     function _reserves(MockPair pair, address token)
         internal view returns (uint256 rToken, uint256 rEth)
     {
@@ -175,7 +226,6 @@ contract Attacks2SeederTest is Test {
     FeeRouter router;
     FounderVesting vesting;
     SeatStaking staking;
-    BountyReserve reserve;
     LiquiditySeeder seeder;
     MockFactory factory;
     MockRouter uniRouter;
@@ -188,24 +238,27 @@ contract Attacks2SeederTest is Test {
         weth = new MockWETH();
         uniRouter = new MockRouter(factory, address(weth));
         uint64 n = vm.getNonce(address(this));
-        // order: token, reserve, router, staking, vesting, seeder, auction
-        address preAuction = vm.computeCreateAddress(address(this), n + 6);
-        address preSeeder = vm.computeCreateAddress(address(this), n + 5);
-        address preVesting = vm.computeCreateAddress(address(this), n + 4);
-        address preStaking = vm.computeCreateAddress(address(this), n + 3);
-        address preRouter = vm.computeCreateAddress(address(this), n + 2);
+        // order: token, router, staking, vesting, seeder, auction
+        address preAuction = vm.computeCreateAddress(address(this), n + 5);
+        address preSeeder = vm.computeCreateAddress(address(this), n + 4);
+        address preVesting = vm.computeCreateAddress(address(this), n + 3);
+        address preStaking = vm.computeCreateAddress(address(this), n + 2);
+        address preRouter = vm.computeCreateAddress(address(this), n + 1);
         token = new SeatToken(preAuction, preVesting, preSeeder, 222e18);
-        reserve = new BountyReserve(preStaking, preRouter);
-        router = new FeeRouter(founder, address(reserve), preStaking, address(0x1071), decayBounds);
-        staking = new SeatStaking(address(token), address(router), 0.1e18, address(reserve));
+        router = new FeeRouter(founder, preSeeder, address(0x1071), decayBounds);
+        require(address(router) == preRouter, "wiring: router");
+        staking = new SeatStaking(address(token), 0.1e18);
+        require(address(staking) == preStaking, "wiring: staking");
         vesting = new FounderVesting(founder, address(token), LAUNCH, 78_883_200);
+        require(address(vesting) == preVesting, "wiring: vesting");
         seeder = new LiquiditySeeder(
-            address(token), preAuction, address(factory), address(uniRouter), address(weth),
-            address(router)
+            address(token), preAuction, address(factory), address(uniRouter), address(weth)
         );
+        require(address(seeder) == preSeeder, "wiring: seeder");
         auction = new SeatAuction(
-            address(token), address(vesting), address(reserve), address(seeder), LAUNCH
+            address(token), address(vesting), address(seeder), LAUNCH
         );
+        require(address(auction) == preAuction, "wiring: auction");
         vm.warp(LAUNCH + 1 hours);
         vm.deal(address(this), 100000 ether);
     }
@@ -426,15 +479,14 @@ contract Attacks2SeederTest is Test {
         assertEq(p.balanceOf(address(seeder)), 0);
     }
 
-    // Seeder forced ETH / late seat donation stranded (spec 9.6 gap)
+    // Seeder forced ETH / late seat donation inert (spec 9.6)
     function test_SeederForcedEthStrandedQuantified() public {
         buySeats(111e18);
         seeder.seed();
         uint256 pendEth = seeder.pendingEth();
         vm.deal(address(seeder), address(seeder).balance + 5 ether); // forced
         // forced ETH never enters pendingEth ledger; while seats remain it
-        // stays inert (sweepExhaustedEth, SR-10, only unlocks once the seat
-        // leg is exhausted — then it recovers forced ETH too, see below).
+        // stays inert and cannot be spent by addLiquidity or buybackBurn.
         assertEq(seeder.pendingEth(), pendEth);
         emit log_named_uint("seeder trapped forced ETH (wei)", 5 ether);
         emit log_named_uint("seeder balance vs pendingEth gap",
@@ -446,6 +498,9 @@ contract Attacks2SeederTest is Test {
         uint256 gap = token.balanceOf(address(seeder)) - seeder.pendingSeat();
         emit log_named_uint("seeder stranded seat donation gap (wad)", gap);
         assertGe(gap, 3e18);
+        assertGt(seeder.pendingSeat(), 0);
+        vm.expectRevert(bytes("seats remain"));
+        seeder.buybackBurn();
     }
 
     // A158 seeder dirty calldata
@@ -460,6 +515,9 @@ contract Attacks2SeederTest is Test {
             bytes4(keccak256("addLiquidity()")), trail));
         assertFalse(ok, "addLiquidity trailing calldata reverts");
         (ok, ) = address(seeder).call(abi.encodePacked(
+            bytes4(keccak256("buybackBurn()")), trail));
+        assertFalse(ok, "buybackBurn trailing calldata reverts");
+        (ok, ) = address(seeder).call(abi.encodePacked(
             bytes4(keccak256("pendingEth()")), trail));
         assertTrue(ok, "getter trailing ignored (decoder)");
         uint256 pendBefore = seeder.pendingEth();
@@ -468,52 +526,154 @@ contract Attacks2SeederTest is Test {
         assertEq(seeder.pendingEth(), pendBefore + 1 ether);
     }
 
-    // SR-10 sweep guards: pre-seed ETH is still seedable (not divertable);
-    // seeded with seats remaining, ETH can still pair (not sweepable).
-    function test_SR10_sweepGuards() public {
+    // Buyback guards: unseeded rejects; while the seat leg remains,
+    // buyback never competes with LP pairing; old sweep selector is gone.
+    function test_buybackGuardsUnseededAndSeatsRemain() public {
         buySeats(111e18);
         vm.expectRevert(bytes("not seeded"));
-        seeder.sweepExhaustedEth();
-        seeder.seed(); // ETH-limited at launch price: seats remain
+        seeder.buybackBurn();
+        seeder.seed(); // launch price: ETH-limited, seats remain
         assertGt(seeder.pendingSeat(), 0);
         buySeats(10e18);
         assertGt(seeder.pendingEth(), 0);
         vm.expectRevert(bytes("seats remain"));
-        seeder.sweepExhaustedEth();
-        // A158: trailing calldata reverts
+        seeder.buybackBurn();
         bytes memory trail = abi.encodePacked(bytes32(uint256(1)));
         (bool ok, ) = address(seeder).call(abi.encodePacked(
-            bytes4(keccak256("sweepExhaustedEth()")), trail));
-        assertFalse(ok, "sweep trailing calldata reverts");
+            bytes4(keccak256("buybackBurn()")), trail));
+        assertFalse(ok, "buyback trailing calldata reverts");
+        (ok, ) = address(seeder).call(
+            abi.encodeWithSignature("sweepExhaustedEth()")
+        );
+        assertFalse(ok, "sweep-to-FeeRouter removed");
     }
 
-    // SR-10: floor seed exhausts seats; sweep recovers ledger ETH AND
-    // forced ETH to FeeRouter; seat donation after exhaustion neither
-    // re-credits the ledger nor blocks the sweep (donated seats are the
-    // bounded inert residue).
-    function test_SR10_sweepRecoversLedgerAndForcedEth() public {
+    // Exhausted seat leg: permissionless capped buyback burns MNST via
+    // router to LP_BURN, debits only the ledger, leaves forced ETH inert,
+    // and never routes ETH to FeeRouter (no founder skim loop).
+    function test_buybackExhaustedCapBurnAndForcedEthInert() public {
         buySeats(111e18);
         vm.warp(block.timestamp + 70 days); // marginal at 0.1x floor
         seeder.seed();
-        assertEq(seeder.pendingSeat(), 0);
+        assertEq(seeder.pendingSeat(), 0, "entire carve deployed at floor");
+        buySeats(100e18); // queue post-exhaustion seat proceeds
+        uint256 queued = seeder.pendingEth();
+        (uint256 rSeat, uint256 rEth) = _currentReserves();
+        uint256 cap = rEth / 100;
+        assertGt(queued, cap, "ledger exceeds 1% cap");
         vm.deal(address(seeder), address(seeder).balance + 5 ether); // forced
         token.transfer(address(seeder), 3e18); // donation: no ledger credit
-        assertEq(seeder.pendingSeat(), 0);
-        uint256 bal = address(seeder).balance;
+        uint256 burnBefore = token.balanceOf(seeder.LP_BURN());
+        uint256 dinnerBalance = address(seeder).balance;
         uint256 feesBefore = router.pendingFees();
-        seeder.sweepExhaustedEth();
-        assertEq(address(seeder).balance, 0);
-        assertEq(seeder.pendingEth(), 0);
-        assertEq(router.pendingFees(), feesBefore + bal, "ledger+forced swept");
-        assertEq(token.balanceOf(address(seeder)), 3e18, "donated seats inert residue");
-        vm.expectRevert(bytes("nothing to sweep"));
-        seeder.sweepExhaustedEth();
+        vm.prank(address(0xD1CE)); // caller receives nothing
+        seeder.buybackBurn();
+        assertEq(uniRouter.lastSwapValue(), cap, "spends 1% of WETH reserve");
+        assertEq(uniRouter.lastSwapTo(), seeder.LP_BURN(), "burn recipient");
+        assertEq(uniRouter.lastSwapDeadline(), block.timestamp);
+        assertEq(seeder.pendingEth(), queued - cap, "ledger debited");
+        assertEq(dinnerBalance - address(seeder).balance, cap, "ETH spent = cap");
+        assertEq(address(seeder).balance - seeder.pendingEth(), 5 ether, "forced ETH inert");
+        assertGt(token.balanceOf(seeder.LP_BURN()), burnBefore, "MNST burned");
+        assertEq(
+            token.balanceOf(seeder.LP_BURN()),
+            burnBefore + uniRouter.lastSwapOut(),
+            "burned amount equals swap output"
+        );
+        assertEq(token.balanceOf(address(seeder)), 3e18, "donated seats untouched");
+        assertEq(router.pendingFees(), feesBefore, "no ETH loop to FeeRouter");
+        assertEq(address(router).balance, 0, "router untouched");
+        assertEq(address(0xD1CE).balance, 0, "caller gets nothing");
+        assertEq(rSeat > 0 && rEth > 0, true);
+    }
+
+    // Min-out is computed in-contract from pair reserves at 5% max slippage;
+    // a router that under-delivers is rejected atomically.
+    function test_buybackMinOutExactAndHostileRouter() public {
+        buySeats(111e18);
+        vm.warp(block.timestamp + 70 days);
+        seeder.seed();
+        buySeats(10e18);
+        uint256 queued = seeder.pendingEth();
+        (uint256 rSeat, uint256 rEth) = _currentReserves();
+        uint256 cap = rEth / 100;
+        uint256 amt = queued < cap ? queued : cap;
+        uint256 amountInWithFee = amt * 997;
+        uint256 expectedOut = (amountInWithFee * rSeat) / (rEth * 1000 + amountInWithFee);
+        uint256 expectedMin = expectedOut - (expectedOut * 5) / 100;
+        seeder.buybackBurn();
+        assertEq(uniRouter.lastSwapMinOut(), expectedMin, "minOut = 95% reserve quote");
+        assertEq(uniRouter.lastSwapOut(), expectedOut, "mock output matches quote");
+        assertEq(seeder.pendingEth(), queued - amt);
+        // hostile router reports less than minOut -> seeder post-check reverts
+        uniRouter.setShortReturn(true);
+        uint256 pendBefore = seeder.pendingEth();
+        vm.expectRevert(bytes("min out"));
+        seeder.buybackBurn();
+        assertEq(seeder.pendingEth(), pendBefore, "ledger intact on revert");
+    }
+
+    // Buyback price band and empty-pool reverts: ledger ETH stays put
+    // outside +/-5% of referencePrice or when reserves are zero.
+    function test_buybackPriceBandAndPoolReverts() public {
+        buySeats(111e18);
+        vm.warp(block.timestamp + 70 days);
+        seeder.seed();
+        buySeats(10e18);
+        uint256 queued = seeder.pendingEth();
+        uint256 ref = seeder.referencePrice();
+        MockPair p = MockPair(seeder.pair());
+        // +6% above reference: outside band, reverts cleanly
+        _setPairReserves(p, 222e18, (222e18 * ref * 106) / (100 * 1e18));
+        vm.expectRevert(bytes("price outside band"));
+        seeder.buybackBurn();
+        assertEq(seeder.pendingEth(), queued, "ledger intact outside band");
+        // +4%: inside band, succeeds
+        _setPairReserves(p, 222e18, (222e18 * ref * 104) / (100 * 1e18));
+        seeder.buybackBurn();
+        assertGt(uniRouter.lastSwapOut(), 0, "inside band executes");
+        assertLt(seeder.pendingEth(), queued);
+        // zero reserves: revert cleanly, ledger intact
+        uint256 remaining = seeder.pendingEth();
+        _setPairReserves(p, 0, 0);
+        vm.expectRevert(bytes("empty pool"));
+        seeder.buybackBurn();
+        assertEq(seeder.pendingEth(), remaining, "ledger intact on empty pool");
+    }
+
+    // CEI: pendingEth is debited before the router call; reentrant
+    // buybackBurn during the swap sees the debited ledger and cannot
+    // double-spend.
+    function test_buybackCEIReentrantCallback() public {
+        vm.warp(LAUNCH + 1 hours + 120 days); // floor boundary = 375 seats
+        buySeats(343e18); // floor-priced sale funds exactly 222 seats + dust
+        seeder.seed();
+        assertEq(seeder.pendingSeat(), 0);
+        uint256 queued = seeder.pendingEth();
+        (uint256 rSeat, uint256 rEth) = _currentReserves();
+        assertGt(queued, 0);
+        assertLt(queued, rEth / 100, "entire ledger fits under cap");
+        assertEq(rSeat, 222e18);
+        uniRouter.armCallback(address(seeder), abi.encodeWithSignature("buybackBurn()"));
+        seeder.buybackBurn();
+        assertFalse(uniRouter.cbOk(), "reentrant buyback sees zero ledger");
+        assertEq(seeder.pendingEth(), 0, "single debit");
+        assertGt(token.balanceOf(seeder.LP_BURN()), 0);
+        assertEq(address(seeder).balance, 0, "no forced ETH, ledger spent once");
+        assertEq(router.pendingFees(), 0);
+    }
+
+    function _currentReserves() internal view returns (uint256 rSeat, uint256 rEth) {
+        MockPair p = MockPair(seeder.pair());
+        (uint112 r0, uint112 r1, ) = p.getReserves();
+        if (p.token0() == address(token)) return (uint256(r0), uint256(r1));
+        return (uint256(r1), uint256(r0));
     }
 
     // SR-10 partial-fill guard + allowance hygiene (review LOW): seed into
     // an existing pool priced 4% ABOVE marginal -> router fills only
     // ~96.15% of seatAmt, remainder re-credited to pendingSeat, standing
-    // router allowance reset to zero, sweep blocked while seats remain.
+    // router allowance reset to zero, buyback blocked while seats remain.
     function test_SR10_partialFillAllowanceReset() public {
         address pair = factory.createPair(address(token), address(weth));
         MockPair p = MockPair(pair);
@@ -529,6 +689,6 @@ contract Attacks2SeederTest is Test {
         assertGt(seeder.pendingSeat(), 0, "unpulled seats re-credited");
         buySeats(10e18);
         vm.expectRevert(bytes("seats remain"));
-        seeder.sweepExhaustedEth();
+        seeder.buybackBurn();
     }
 }

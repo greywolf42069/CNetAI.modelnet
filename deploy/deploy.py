@@ -109,9 +109,11 @@ VESTING_SECONDS = 78_883_200           # LOCKED calendar-exact, vested 2029-06-2
 # Dec-25 18:00 UTC anniversaries 2028/2031/2036/2051 = old bounds +64800.
 # Ctor args only (FeeRouter immutable trailer) — differentials unaffected.
 DECAY_BOUNDS = [1861380000, 1955988000, 2113840800, 2587140000]
-# Successor numbers (quorum floor 53.55, bond 0.222 doubling cap 16x,
-# 14d+14d, 90d timelock, 2%/30d) and MDINU 10.71% of founder slice are
-# bytecode constants; differential tests pin them, readback verifies them.
+# Wolf rulings 2026-12-18 and 2026-12-19: NO voting in Stage 0; BountyReserve
+# deleted from genesis; SeatStaking has no fee/reward wiring. MDINU 10.71%
+# of the founder slice remains a bytecode constant pinned by differential
+# tests. Seat sales 35% founder / 65% seeder; fees founder decay + depth
+# remainder pushed to LiquiditySeeder (buyback-burn after seat leg exhausts).
 
 UNISWAP_FACTORY = "0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f"   # mainnet V2
 UNISWAP_ROUTER = "0x7a250d5630B4cF539739dF2C5dAcb4c659F2488D"    # mainnet V2
@@ -130,7 +132,7 @@ MAINNET_ENV_VALUE = "I-UNDERSTAND-IMMUTABLE"
 ANVIL_KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
 
 ORDER = ["SeatToken", "SeatAuction", "SponsorshipVault", "FeeRouter",
-         "FounderVesting", "LiquiditySeeder", "SeatStaking", "BountyReserve"]
+         "FounderVesting", "LiquiditySeeder", "SeatStaking"]
 HUFF_BIN = {
     "SeatToken": "SeatToken.creation.bin",
     "SeatAuction": "SeatAuction.creation.bin",
@@ -138,7 +140,6 @@ HUFF_BIN = {
     "FeeRouter": "FeeRouter.creation.bin",
     "FounderVesting": "FounderVesting.creation.bin",
     "SeatStaking": "SeatStaking.creation.bin",
-    "BountyReserve": "BountyReserve.creation.bin",
 }
 # Deployed Huff runtime = runtime template ++ ctor-args trailer, except
 # SeatToken (no trailer). Matches verification/manifest.json trailer_bytes.
@@ -265,36 +266,29 @@ def ctor_args(name, addr, ext, launch_ts=LAUNCH_TS):
                          word_addr(addr["FounderVesting"]),
                          word_addr(addr["LiquiditySeeder"]),
                          word_uint(SEEDER_CARVE)])
-    if name == "SeatAuction":    # (token, vesting, reserve, seeder, start)
+    if name == "SeatAuction":    # (token, vesting, seeder, start)
         return b"".join([word_addr(addr["SeatToken"]),
                          word_addr(addr["FounderVesting"]),
-                         word_addr(addr["BountyReserve"]),
                          word_addr(addr["LiquiditySeeder"]),
                          word_uint(launch_ts)])
     if name == "SponsorshipVault":  # (feeRouter, escrowCapWei)
         return b"".join([word_addr(addr["FeeRouter"]), word_uint(ESCROW_CAP)])
-    if name == "FeeRouter":      # (founder, reserve, staking, mdinu, bounds[4])
+    if name == "FeeRouter":      # (founder, seeder, mdinu, bounds[4])
         return b"".join([word_addr(ext["multisig"]),
-                         word_addr(addr["BountyReserve"]),
-                         word_addr(addr["SeatStaking"]),
+                         word_addr(addr["LiquiditySeeder"]),
                          word_addr(ext["mdinu_treasury"])]
                         + [word_uint(b) for b in DECAY_BOUNDS])
     if name == "FounderVesting":  # (beneficiary, token, start, duration)
         return b"".join([word_addr(ext["multisig"]),
                          word_addr(addr["SeatToken"]),
                          word_uint(launch_ts), word_uint(VESTING_SECONDS)])
-    if name == "LiquiditySeeder":  # (token, auction, factory, router, weth, feeRouter)
+    if name == "LiquiditySeeder":  # (token, auction, factory, router, weth)
         return b"".join([word_addr(addr["SeatToken"]),
                          word_addr(addr["SeatAuction"]),
                          word_addr(ext["factory"]), word_addr(ext["router"]),
-                         word_addr(ext["weth"]), word_addr(addr["FeeRouter"])])
-    if name == "SeatStaking":    # (token, feeRouter, minStakeWad, reserve)
-        return b"".join([word_addr(addr["SeatToken"]),
-                         word_addr(addr["FeeRouter"]), word_uint(MIN_STAKE),
-                         word_addr(addr["BountyReserve"])])
-    if name == "BountyReserve":  # (seatStaking, feeRouter)
-        return b"".join([word_addr(addr["SeatStaking"]),
-                         word_addr(addr["FeeRouter"])])
+                         word_addr(ext["weth"])])
+    if name == "SeatStaking":    # (token, minStakeWad)
+        return b"".join([word_addr(addr["SeatToken"]), word_uint(MIN_STAKE)])
     die(f"unknown contract {name}")
 
 
@@ -950,7 +944,6 @@ def readback_checks(addr, ext, launch_ts):
         ("SeatAuction.startTime=genesis", "SeatAuction", "startTime()(uint64)", [], U(launch_ts)),
         ("SeatAuction.seatToken", "SeatAuction", "seatToken()(address)", [], A(addr["SeatToken"])),
         ("SeatAuction.vesting", "SeatAuction", "vesting()(address)", [], A(addr["FounderVesting"])),
-        ("SeatAuction.reserve", "SeatAuction", "reserve()(address)", [], A(addr["BountyReserve"])),
         ("SeatAuction.seeder", "SeatAuction", "seeder()(address)", [], A(addr["LiquiditySeeder"])),
         ("SeatAuction.TARGET_PRICE=0.222", "SeatAuction", "TARGET_PRICE()(uint256)", [], U(222000000000000000)),
         ("SeatAuction.sold=0", "SeatAuction", "sold()(uint256)", [], U(0)),
@@ -962,8 +955,7 @@ def readback_checks(addr, ext, launch_ts):
         ("SponsorshipVault.FEE_NUMERATOR=3", "SponsorshipVault", "FEE_NUMERATOR()(uint256)", [], U(3)),
         ("SponsorshipVault.LOCK_DURATION=111d", "SponsorshipVault", "LOCK_DURATION()(uint64)", [], U(111 * 86400)),
         ("FeeRouter.founder=multisig", "FeeRouter", "founder()(address)", [], A(ext["multisig"])),
-        ("FeeRouter.reserve", "FeeRouter", "reserve()(address)", [], A(addr["BountyReserve"])),
-        ("FeeRouter.staking", "FeeRouter", "staking()(address)", [], A(addr["SeatStaking"])),
+        ("FeeRouter.seeder", "FeeRouter", "seeder()(address)", [], A(addr["LiquiditySeeder"])),
         ("FeeRouter.mdinuTreasury", "FeeRouter", "mdinuTreasury()(address)", [], A(ext["mdinu_treasury"])),
         ("FeeRouter.MDINU_BPS_OF_FOUNDER=1071", "FeeRouter", "MDINU_BPS_OF_FOUNDER()(uint256)", [], U(1071)),
         ("FounderVesting.beneficiary=multisig", "FounderVesting", "beneficiary()(address)", [], A(ext["multisig"])),
@@ -975,23 +967,12 @@ def readback_checks(addr, ext, launch_ts):
         ("LiquiditySeeder.uniswapFactory", "LiquiditySeeder", "uniswapFactory()(address)", [], A(ext["factory"])),
         ("LiquiditySeeder.uniswapRouter", "LiquiditySeeder", "uniswapRouter()(address)", [], A(ext["router"])),
         ("LiquiditySeeder.weth", "LiquiditySeeder", "weth()(address)", [], A(ext["weth"])),
-        ("LiquiditySeeder.feeRouter", "LiquiditySeeder", "feeRouter()(address)", [], A(addr["FeeRouter"])),
         ("LiquiditySeeder.SEED_TRIGGER_WAD=111", "LiquiditySeeder", "SEED_TRIGGER_WAD()(uint256)", [], U(111 * 10**18)),
         ("LiquiditySeeder.LP_BURN", "LiquiditySeeder", "LP_BURN()(address)", [], A("0x000000000000000000000000000000000000dead")),
         ("SeatStaking.seatToken", "SeatStaking", "seatToken()(address)", [], A(addr["SeatToken"])),
-        ("SeatStaking.feeRouter", "SeatStaking", "feeRouter()(address)", [], A(addr["FeeRouter"])),
-        ("SeatStaking.bountyReserve", "SeatStaking", "bountyReserve()(address)", [], A(addr["BountyReserve"])),
         ("SeatStaking.minStake=0.1", "SeatStaking", "minStake()(uint256)", [], U(MIN_STAKE)),
         ("SeatStaking.MIN_STAKE", "SeatStaking", "MIN_STAKE()(uint256)", [], U(MIN_STAKE)),
         ("SeatStaking.totalStaked=0", "SeatStaking", "totalStaked()(uint128)", [], U(0)),
-        ("BountyReserve.seatStaking", "BountyReserve", "seatStaking()(address)", [], A(addr["SeatStaking"])),
-        ("BountyReserve.feeRouter", "BountyReserve", "feeRouter()(address)", [], A(addr["FeeRouter"])),
-        ("BountyReserve.QUORUM_FLOOR=53.55", "BountyReserve", "QUORUM_FLOOR()(uint256)", [], U(5355 * 10**16)),
-        ("BountyReserve.BOND_BASE=0.222", "BountyReserve", "BOND_BASE()(uint256)", [], U(222000000000000000)),
-        ("BountyReserve.QUORUM_PCT=20", "BountyReserve", "QUORUM_PCT()(uint256)", [], U(20)),
-        ("BountyReserve.SUCCESSOR_TIMELOCK=90d", "BountyReserve", "SUCCESSOR_TIMELOCK()(uint64)", [], U(90 * 86400)),
-        ("BountyReserve.VOTE_WINDOW=14d", "BountyReserve", "VOTE_WINDOW()(uint64)", [], U(14 * 86400)),
-        ("BountyReserve.FINALIZE_WINDOW=14d", "BountyReserve", "FINALIZE_WINDOW()(uint64)", [], U(14 * 86400)),
     ]
     for i, bound in enumerate(DECAY_BOUNDS):
         checks.append((f"FeeRouter.decayBound{i}", "FeeRouter",

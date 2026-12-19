@@ -38,20 +38,26 @@ dependencies, 242 tests:
   slice store (ingest/fetch/serve real bytes; loopback verified,
   NAT unmeasured — measurement attempted, blocked by egress
   proxies, see [`NAT_MEASUREMENT_0.6.md`](NAT_MEASUREMENT_0.6.md)),
-  102 Go tests. Not a production node: no NAT traversal between
+  102 Go tests at v0.6. Not a production node: no NAT traversal between
   real machines yet, and that blocks v0.9.
 - [`first_citizen/`](first_citizen/README.md) — Qwen2.5-1.5B first-citizen
   manifest and origin-kill reconstruction tooling.
+- `bbs_indexer.py` — read-only BBS board indexer MVP
+  (`eth_getLogs` → threads JSON; usage in its header docstring).
+- `node/`, `epoch/`, `manifest/` — design skeletons (README only, no
+  code). The implementations they sketch live in `protocol/` and
+  `node-go/`; do not look for runnable code in those three dirs.
 
 ## Run it
 
-From this directory (`stage1/`), Python 3 standard library only
-(developed and tested on Python 3.12; no dependencies to install):
+Python 3 standard library only (developed and tested on Python 3.12;
+no dependencies to install). Commands run from this directory
+(`stage1/`):
 
 ```bash
-cd stage1
+cd stage1   # from the repo root; skip if you are already in stage1/
 python3 demo.py                              # kill-the-origin demo
-python3 -m unittest discover -s protocol/tests -v   # 242 tests, ~1 min
+python3 -m unittest discover -s protocol/tests -v   # 242 tests at v0.6, ~1 min
 ```
 
 Demo: origin serves a 3 MiB artifact (12 leaves), two nodes each fetch

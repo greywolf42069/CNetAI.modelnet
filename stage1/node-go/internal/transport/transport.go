@@ -1,7 +1,8 @@
 // Package transport holds the application-protocol surface of
 // TRANSPORT.md §3: protocol IDs, gossip topics, deterministic-CBOR
 // request/response codecs, the stream-handler logic for
-// /modelnet/have, /modelnet/chunk, and /modelnet/manifest, and the
+// /modelnet/have, /modelnet/chunk, /modelnet/manifest, and
+// /modelnet/challenge (challenge.go), and the
 // verify-before-store admission hook.
 //
 // The handlers here are pure functions over request bytes plus source
@@ -66,9 +67,14 @@ const (
 	StatusNotHave    Status = 1
 	StatusBusy       Status = 2
 	StatusBadRequest Status = 3
+	// StatusReplay: a possession challenge whose (seed, nonce) was
+	// already answered (challenge.go). Distinct from BAD_REQUEST so
+	// a challenger can tell a captured-request replay from a
+	// malformed request.
+	StatusReplay Status = 4
 )
 
-func (s Status) valid() bool { return s <= StatusBadRequest }
+func (s Status) valid() bool { return s <= StatusReplay }
 
 const MaxChunkLeaves = 4 // SPEC §2.3 transfer unit: <=4 leaves (1 MiB)/request
 

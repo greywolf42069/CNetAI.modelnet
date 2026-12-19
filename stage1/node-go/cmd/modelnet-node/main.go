@@ -160,6 +160,9 @@ func main() {
 	// 8 per peer across all protocols); zero values select them.
 	handlers := &transport.Handlers{
 		Leaves: store, Manifests: store, Have: store,
+		// Possession challenges sign under the node identity and
+		// serve leaves/proofs from the slice store.
+		ChallengeSigner:     id,
 		MaxServeBytesPerSec: *maxServeBytesPerSec,
 	}
 
@@ -175,8 +178,8 @@ func main() {
 	for _, a := range n.Addrs() {
 		fmt.Printf("listen:  %s\n", a)
 	}
-	fmt.Printf("protocols: %s %s %s %s + identify/ping/noise/yamux/gossipsub\n",
-		transport.ProtoChunk, transport.ProtoManifest, transport.ProtoHave, transport.ProtoKad)
+	fmt.Printf("protocols: %s %s %s %s %s + identify/ping/noise/yamux/gossipsub\n",
+		transport.ProtoChunk, transport.ProtoManifest, transport.ProtoHave, transport.ProtoChallenge, transport.ProtoKad)
 	fmt.Printf("nat ladder:")
 	for _, step := range node.NATLadder {
 		fmt.Printf(" %s ->", step.Name)

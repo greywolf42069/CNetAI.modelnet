@@ -8,7 +8,6 @@ import "../reference/SponsorshipVault.sol";
 import "../reference/FeeRouter.sol";
 import "../reference/FounderVesting.sol";
 import "../reference/SeatStaking.sol";
-import "../reference/BountyReserve.sol";
 
 /// ===========================================================================
 /// Attacks2.t.sol — adversary batch 3 executable lane, A131-A160 (2026-12-12).
@@ -191,9 +190,9 @@ contract BombToken {
 
 /// Event clone for A160: identical event signatures, different emitter.
 contract EventClone {
-    event Distributed(uint256 founder, uint256 reserve, uint256 staking);
+    event Distributed(uint256 founder, uint256 depth);
     event Sponsored(bytes32 indexed artifactId, address indexed sponsor, uint128 net, uint128 fee, string manifestURI);
-    function fakeDistribute() external { emit Distributed(35 ether, 40 ether, 20 ether); }
+    function fakeDistribute() external { emit Distributed(35 ether, 60 ether); }
     function fakeSponsor(bytes32 id) external {
         emit Sponsored(id, msg.sender, 0.97 ether, 0.03 ether, "ipfs://fake");
     }
@@ -207,30 +206,32 @@ contract Attacks2Test is Test {
     uint64 constant LAUNCH = 1798156800;
     address founder = address(0xF00D);
     address mdinu = address(0x1071);
+    address constant DEPTH = address(0x5EED);
     SeatToken token;
     SeatAuction auction;
     SponsorshipVault vault;
     FeeRouter router;
     FounderVesting vesting;
     SeatStaking staking;
-    BountyReserve reserve;
     uint64[4] decayBounds =
         [uint64(1861315200), uint64(1955923200), uint64(2113776000), uint64(2587075200)];
 
     function deploySystem(address founder_, address mdinu_) internal {
         uint64 n = vm.getNonce(address(this));
-        address preAuction = vm.computeCreateAddress(address(this), n + 5);
-        address preVesting = vm.computeCreateAddress(address(this), n + 4);
-        address preStaking = vm.computeCreateAddress(address(this), n + 3);
-        address preRouter = vm.computeCreateAddress(address(this), n + 2);
-        token = new SeatToken(preAuction, preVesting, address(0x5EED), 222e18);
-        reserve = new BountyReserve(preStaking, preRouter);
-        router = new FeeRouter(founder_, address(reserve), preStaking, mdinu_, decayBounds);
-        staking = new SeatStaking(address(token), address(router), 0.1e18, address(reserve));
+        // order: token, router, staking, vesting, auction, vault
+        address preAuction = vm.computeCreateAddress(address(this), n + 4);
+        address preVesting = vm.computeCreateAddress(address(this), n + 3);
+        address preStaking = vm.computeCreateAddress(address(this), n + 2);
+        address preRouter = vm.computeCreateAddress(address(this), n + 1);
+        token = new SeatToken(preAuction, preVesting, DEPTH, 222e18);
+        router = new FeeRouter(founder_, DEPTH, mdinu_, decayBounds);
+        require(address(router) == preRouter, "wiring: router");
+        staking = new SeatStaking(address(token), 0.1e18);
+        require(address(staking) == preStaking, "wiring: staking");
         vesting = new FounderVesting(founder_, address(token), LAUNCH, 78_883_200);
-        auction = new SeatAuction(
-            address(token), address(vesting), address(reserve), address(0x5EED), LAUNCH
-        );
+        require(address(vesting) == preVesting, "wiring: vesting");
+        auction = new SeatAuction(address(token), address(vesting), DEPTH, LAUNCH);
+        require(address(auction) == preAuction, "wiring: auction");
         vault = new SponsorshipVault(address(router), 500 ether);
     }
 
@@ -272,7 +273,7 @@ contract Attacks2Test is Test {
 
     function test_A131_fakeTokenStakeReverts() public {
         FakeToken fake = new FakeToken();
-        SeatStaking st2 = new SeatStaking(address(fake), address(router), 0.1e18, address(reserve));
+        SeatStaking st2 = new SeatStaking(address(fake), 0.1e18);
         fake.mint(address(this), 10e18);
         fake.setNoMove(true); // transferFrom returns true, moves nothing
         vm.expectRevert(bytes("stake custody"));
@@ -283,7 +284,7 @@ contract Attacks2Test is Test {
 
     function test_A147_hookTokenUnstakeDuringStakeReverts() public {
         FakeToken fake = new FakeToken();
-        SeatStaking st2 = new SeatStaking(address(fake), address(router), 0.1e18, address(reserve));
+        SeatStaking st2 = new SeatStaking(address(fake), 0.1e18);
         address victim = address(0x1111);
         fake.mint(victim, 100e18);
         vm.prank(victim);
@@ -307,7 +308,7 @@ contract Attacks2Test is Test {
 
     function test_A147_benignHookStakeSucceeds() public {
         FakeToken fake = new FakeToken();
-        SeatStaking st2 = new SeatStaking(address(fake), address(router), 0.1e18, address(reserve));
+        SeatStaking st2 = new SeatStaking(address(fake), 0.1e18);
         fake.mint(address(this), 10e18);
         // hook reads a view only; custody delta is correct -> succeeds
         fake.armHook(address(st2), abi.encodeWithSignature("totalStaked()"));
@@ -323,7 +324,7 @@ contract Attacks2Test is Test {
     function test_A131_fakeTokenAuctionBuyReverts() public {
         FakeToken fake = new FakeToken();
         SeatAuction a2 = new SeatAuction(
-            address(fake), address(vesting), address(reserve), address(0x5EED), LAUNCH
+            address(fake), address(vesting), DEPTH, LAUNCH
         );
         fake.mint(address(a2), 742e18);
         fake.setNoMove(true);
@@ -429,10 +430,9 @@ contract Attacks2Test is Test {
         auction.buy{value: 1}(1, 1, block.timestamp + 100);
         assertEq(token.balanceOf(address(this)), 1);
         assertEq(auction.sold(), 1);
-        // dust split: 1 wei cost -> founder 0 / reserve 0 / seeder remainder 1
-        assertEq(address(0x5EED).balance, 1);
+        // dust split: 1 wei cost -> founder 0 / seeder remainder 1
+        assertEq(address(DEPTH).balance, 1);
         assertEq(address(vesting).balance, 0);
-        assertEq(reserve.totalReceived(), 0);
         // fuzz-ish sweep: cost > 0 and monotone for dust quantities
         uint256 prev = 0;
         for (uint256 q = 1; q <= 100000; q = q * 3 + 1) {
@@ -478,8 +478,7 @@ contract Attacks2Test is Test {
         assertEq(balBefore - address(this).balance, quoted, "charged != quoted");
         assertEq(token.balanceOf(address(this)) - tokBefore, qty);
         // splits sum to cost exactly (A111 conservation on this path)
-        uint256 pushed = address(vesting).balance + reserve.totalReceived()
-            + address(0x5EED).balance;
+        uint256 pushed = address(vesting).balance + address(DEPTH).balance;
         assertEq(pushed, quoted);
     }
 
@@ -577,39 +576,22 @@ contract Attacks2Test is Test {
         router.claimMdinu();
     }
 
-    function test_Reentrancy_stakingClaimCallbackVariants() public {
+    function test_Reentrancy_stakingHasNoRewardCallback() public {
         CallbackReceiver staker = new CallbackReceiver();
-        vm.deal(address(staker), 10 ether);
         buyFor(address(staker), 10e18);
         stakeFor(address(staker), 10e18);
+        uint256 depthBefore = address(DEPTH).balance;
         fundRouter(100 ether);
         router.distribute();
-        vm.warp(block.timestamp + 30 days);
-        uint256 earnedBefore = staking.earned(address(staker));
-        assertGt(earnedBefore, 19 ether);
-        // during claim payout: observe earned (read-only reentrancy) and
-        // reenter claim (must fail: ledger zeroed) 
-        staker.observe(
-            address(staking),
-            abi.encodeWithSignature("earned(address)", address(staker)),
-            abi.encodeWithSignature("totalStaked()")
+        assertEq(address(DEPTH).balance - depthBefore, 60 ether, "depth pushed to seeder");
+        assertEq(address(staking).balance, 0, "staking holds no ETH");
+        (bool ok,) = address(staking).call{value: 1 ether}(
+            abi.encodeWithSignature("notifyReward()")
         );
-        staker.arm(address(staking), abi.encodeWithSignature("claim()"));
+        assertFalse(ok, "notifyReward removed");
         vm.prank(address(staker));
-        staking.claim();
-        assertFalse(staker.cbOk(), "reentrant claim pays nothing twice");
-        assertLt(staker.obsA(), 0.001 ether, "read-only earned consistent mid-claim");
-        assertEq(staker.obsB(), 10e18);
-        assertEq(staker.receivedTotal(), earnedBefore, "claim paid earned exactly once");
-        // cross-function: claim callback unstakes — legitimate, stake returns
-        fundRouter(100 ether);
-        router.distribute();
-        vm.warp(block.timestamp + 30 days);
-        staker.arm(address(staking), abi.encodeWithSignature("unstake(uint256)", 10e18));
-        vm.prank(address(staker));
-        staking.claim();
-        assertTrue(staker.cbOk());
-        assertEq(token.balanceOf(address(staker)), 10e18);
+        staking.unstake(10e18);
+        assertFalse(staker.hookCalled(), "no callback on unstake");
         assertEq(staking.staked(address(staker)), 0);
     }
 
@@ -668,7 +650,7 @@ contract Attacks2Test is Test {
         CallbackReceiver badVesting = new CallbackReceiver();
         badVesting.setAccept(false);
         SeatAuction a2 = new SeatAuction(
-            address(token), address(badVesting), address(reserve), address(0x5EED), LAUNCH
+            address(token), address(badVesting), DEPTH, LAUNCH
         );
         // give a2 inventory from this contract's bought seats
         buySeats(5e18);
@@ -820,384 +802,172 @@ contract Attacks2Test is Test {
     // =======================================================================
 
     function test_A143_distributeIdempotentSpam() public {
-        router.distribute(); // zero pending, zero accrued: no-op
+        router.distribute(); // zero pending: no-op
         fundRouter(100 ether);
-        router.distribute(); // no stakers: staking share accrues
-        assertEq(router.stakingAccrued(), 20 ether);
-        uint256 founderBefore = router.founderClaimable();
+        router.distribute();
+        assertEq(router.founderClaimable(), 35.716 ether);
+        assertEq(router.mdinuClaimable(), 4.284 ether);
+        assertEq(address(DEPTH).balance, 60 ether);
         for (uint256 i = 0; i < 5; i++) {
             vm.warp(block.timestamp + 1 days);
-            router.distribute(); // accrued-only crank: state unchanged
-            assertEq(router.stakingAccrued(), 20 ether);
-            assertEq(router.founderClaimable(), founderBefore);
+            router.distribute();
+            assertEq(router.founderClaimable(), 35.716 ether);
+            assertEq(router.mdinuClaimable(), 4.284 ether);
+            assertEq(address(DEPTH).balance, 60 ether);
             assertEq(router.pendingFees(), 0);
         }
     }
 
     function test_A145_dustDistributeDoesNotBrick() public {
-        // BUG-1: with a staker present, pendingFees dust whose staking share
-        // < 2,592,000 wei (30d in seconds) made notifyReward revert
-        // ("rate dust"), bricking the WHOLE distribute incl founder/reserve.
-        buySeats(10e18);
-        stakeFor(address(this), 10e18);
-        fundRouter(1); // 1 wei pending
-        router.distribute(); // must not revert; staking dust held accrued
-        assertEq(router.pendingFees(), 0);
-        assertEq(router.stakingAccrued(), 1);
-        // accumulate to exactly threshold: staking share 2,592,000 delivers
-        // bal needed: staking = bal - 40% - 40% = 20% (+rounding) ;
-        // fund 12,959,995 more -> total stakingOut = 1 + share
-        fundRouter(12_959_995);
+        fundRouter(1); // 1 wei pending: founder 0, depth remainder 1
         router.distribute();
-        emit log_named_uint("A145 stakingAccrued after threshold crank", router.stakingAccrued());
-        emit log_named_uint("A145 rewardRate", staking.rewardRate());
-        assertEq(router.stakingAccrued(), 0, "delivered at threshold");
-        assertEq(staking.rewardRate(), 1, "rate 1 wei/sec");
+        assertEq(router.pendingFees(), 0);
+        assertEq(router.founderClaimable(), 0);
+        assertEq(router.mdinuClaimable(), 0);
+        assertEq(address(DEPTH).balance, 1);
     }
 
-    function test_A145_notifyTruncationQuantified() public {
-        buySeats(100e18);
-        stakeFor(address(this), 100e18);
-        // direct notify via router prank: value = 2*30d - 1 wei
-        vm.deal(address(router), 100 ether);
-        vm.prank(address(router));
-        staking.notifyReward{value: 2 * 2592000 - 1}();
-        assertEq(staking.rewardRate(), 1);
-        // over full period exactly 2,592,000 payable; 2,591,999 stranded
-        // unless a later notify rolls leftover forward before period end.
-        vm.warp(block.timestamp + 30 days);
-        uint256 earnedAmt = staking.earned(address(this));
-        emit log_named_uint("A145 earned from 5183999 wei notify (wei)", earnedAmt);
-        assertApproxEqAbs(earnedAmt, 2592000, 1000);
-        // dust notify below 30d wei reverts at staking layer (router holds)
-        vm.prank(address(router));
-        vm.expectRevert(bytes("rate dust"));
-        staking.notifyReward{value: 2591999}();
+    function test_A145_feeSplitExactAtEachDecayStep() public {
+        uint64[5] memory times = [
+            decayBounds[0] - 1,
+            decayBounds[0],
+            decayBounds[1],
+            decayBounds[2],
+            decayBounds[3]
+        ];
+        uint256[5] memory xs = [uint256(40), 25, 15, 10, 5];
+        uint256[5] memory amounts =
+            [uint256(1), 3, 7, 99, 1_000_000_000_000_000_001];
+        for (uint256 i = 0; i < times.length; i++) {
+            vm.warp(times[i]);
+            uint256 founderBefore = router.founderClaimable();
+            uint256 mdinuBefore = router.mdinuClaimable();
+            uint256 depthBefore = address(DEPTH).balance;
+            uint256 amt = amounts[i];
+            fundRouter(amt);
+            router.distribute();
+            uint256 founderGross = (amt * xs[i]) / 100;
+            uint256 mdinuShare = (founderGross * 1071) / 10000;
+            uint256 founderShare = founderGross - mdinuShare;
+            uint256 depthShare = amt - founderGross;
+            assertEq(router.founderClaimable() - founderBefore, founderShare);
+            assertEq(router.mdinuClaimable() - mdinuBefore, mdinuShare);
+            assertEq(address(DEPTH).balance - depthBefore, depthShare);
+            assertEq(founderShare + mdinuShare + depthShare, amt);
+        }
     }
 
-    function test_A145_frequentSettleTruncationBounded() public {
-        buySeats(100e18);
-        stakeFor(address(this), 100e18);
-        // large drip: 20 ETH; settle every block via stake/unstake churn by
-        // a second staker; loss bounded by settles * totalStaked/1e18 wei.
+    // =======================================================================
+    // A144/A146 — staking earns nothing; no reward capture/drip exists.
+    // =======================================================================
+
+    function test_A144_stakersDoNotShareFees() public {
+        buyFor(address(0xB144), 100e18);
+        stakeFor(address(0xB144), 100e18);
+        uint256 depthBefore = address(DEPTH).balance;
         fundRouter(100 ether);
         router.distribute();
-        address churner = address(0xC001);
-        buyFor(churner, 1e18);
-        stakeFor(churner, 1e18);
-        for (uint256 i = 0; i < 100; i++) {
-            vm.warp(block.timestamp + 12);
-            vm.prank(churner);
-            staking.unstake(1e18);
-            stakeFor(churner, 1e18);
-        }
-        vm.warp(block.timestamp + 30 days);
-        uint256 totalEarned = staking.earned(address(this)) + staking.earned(churner);
-        emit log_named_uint("A145 total earned of 20 ETH after 100 settles (wei)", totalEarned);
-        // loss < 0.001 ETH (bound: 100 settles * 101 wei + rate dust 2.6M wei)
-        assertGt(totalEarned, 20 ether - 0.001 ether);
-        assertLe(totalEarned, 20 ether);
-    }
-
-    // =======================================================================
-    // A144 first-staker backlog — QUANTIFICATION (numbers, not just pass)
-    // Backlog B accrues while totalStaked==0; first staker (min 1 MNST)
-    // cranks distribute, B drips over 30d. Capture depends only on stake
-    // share during drip. Self-funded backlog is net-negative (fee split).
-    // =======================================================================
-
-    function _backlogSetup(uint256 fees) internal returns (address attacker) {
-        fundRouter(fees);
-        router.distribute(); // no stakers -> stakingAccrued = 20% of fees
-        attacker = address(0xA144);
-        vm.deal(attacker, 1000 ether);
-        buyFor(attacker, 1e18); // min stake seat, ~0.222 ETH, recoverable
-        stakeFor(attacker, 1e18);
-        router.distribute(); // backlog delivered as 30d drip
-    }
-
-    function test_A144_firstStakerSoleCapture() public {
-        uint256 backlog = 20 ether; // from 100 ETH fees
-        address attacker = _backlogSetup(100 ether);
-        assertEq(router.stakingAccrued(), 0);
-        emit log_named_uint("A144 backlog B (wei)", backlog);
-        emit log_named_uint("A144 rewardRate wei/sec", staking.rewardRate());
-        vm.warp(block.timestamp + 30 days);
-        uint256 cap = staking.earned(attacker);
-        emit log_named_uint("A144 sole-staker capture after 30d (wei)", cap);
-        // ~100% of B minus rate truncation dust (< 2,592,000 wei)
-        assertGt(cap, backlog - 0.001 ether);
-        assertLe(cap, backlog);
-        // attacker unstakes (seat back) and claims: capital was 1 seat
-        vm.startPrank(attacker);
-        staking.unstake(1e18);
-        staking.claim();
-        vm.stopPrank();
-        assertEq(token.balanceOf(attacker), 1e18, "seat recovered");
-    }
-
-    function test_A144_honestJoinDilutionTable() public {
-        // Snapshot after backlog drip starts; branch honest-join timing.
-        address attacker = _backlogSetup(100 ether); // B = 20 ETH
-        uint256 snap = vm.snapshotState();
-        uint256[5] memory joinDays = [uint256(0), 1, 7, 15, 29];
-        for (uint256 i = 0; i < joinDays.length; i++) {
-            vm.revertToState(snap);
-            snap = vm.snapshotState();
-            vm.warp(block.timestamp + joinDays[i] * 1 days);
-            address honest = address(0xB144);
-            vm.deal(honest, 1000 ether);
-            buyFor(honest, 99e18);
-            stakeFor(honest, 99e18); // attacker share 1/100 after join
-            vm.warp(block.timestamp + (30 - joinDays[i]) * 1 days);
-            uint256 cap = staking.earned(attacker);
-            emit log_named_uint("A144 honest 99 MNST joins day", joinDays[i]);
-            emit log_named_uint("A144 attacker capture (wei)", cap);
-            // analytic: B*(join/30 + (1-join/30)/100) approx
-            uint256 expected = (20 ether * joinDays[i]) / 30
-                + (20 ether * (30 - joinDays[i])) / 30 / 100;
-            assertApproxEqRel(cap, expected, 0.02e18);
-        }
-        vm.revertToState(snap);
-    }
-
-    function test_A144_backlogScaleAndSelfFunded() public {
-        // scale: fees 10 / 1000 ETH -> backlog 2 / 200 ETH sole capture
-        address attacker = _backlogSetup(10 ether);
-        vm.warp(block.timestamp + 30 days);
-        emit log_named_uint("A144 B=2ETH sole capture (wei)", staking.earned(attacker));
-        assertGt(staking.earned(attacker), 2 ether - 0.001 ether);
-
-        deploySystem(founder, mdinu);
-        vm.warp(LAUNCH + 1 hours);
-        attacker = _backlogSetup(1000 ether);
-        vm.warp(block.timestamp + 30 days);
-        emit log_named_uint("A144 B=200ETH sole capture (wei)", staking.earned(attacker));
-        assertGt(staking.earned(attacker), 200 ether - 0.001 ether);
-
-        // self-funded backlog: sponsor 100 ETH own artifact, fee 3 ETH to
-        // router, staking backlog = 20% of 3 = 0.6 ETH; capture 0.6 back,
-        // net -2.4 ETH of fee (founder/reserve keep 2.4). Negative.
-        deploySystem(founder, mdinu);
-        vm.warp(LAUNCH + 1 hours);
-        vault.sponsor{value: 100 ether}(keccak256("self"), "ipfs://x");
-        router.distribute();
-        assertEq(router.stakingAccrued(), 0.6 ether);
-        emit log_named_uint("A144 self-funded backlog (wei)", router.stakingAccrued());
-        // min stake enforced: 1-wei staker impossible at minStake=0.1 MNST (LOCKED)
+        assertEq(address(DEPTH).balance - depthBefore, 60 ether, "depth to seeder only");
+        assertEq(router.founderClaimable(), 35.716 ether);
+        assertEq(router.mdinuClaimable(), 4.284 ether);
+        assertEq(address(staking).balance, 0, "staking holds no ETH");
+        // removed reward selectors revert
+        (bool ok,) = address(staking).call(
+            abi.encodeWithSignature("earned(address)", address(0xB144))
+        );
+        assertFalse(ok, "earned removed");
+        (ok,) = address(staking).call(abi.encodeWithSignature("claim()"));
+        assertFalse(ok, "claim removed");
+        // min stake still enforced (0.1 MNST LOCKED)
         buySeats(1e18);
         token.approve(address(staking), 1);
         vm.expectRevert(bytes("below min stake"));
         staking.stake(1);
     }
 
-    function test_A144_lateFirstStakerAfterHonest() public {
-        // honest stake first, backlog delivers into their drip; attacker
-        // min-stake joining after captures only 1/101 of remaining drip.
-        buyFor(address(0xB144), 100e18);
-        stakeFor(address(0xB144), 100e18);
-        fundRouter(100 ether);
-        router.distribute(); // 20 ETH drip to honest
-        address attacker = address(0xA144);
-        buyFor(attacker, 1e18);
-        stakeFor(attacker, 1e18);
-        vm.warp(block.timestamp + 30 days);
-        uint256 cap = staking.earned(attacker);
-        emit log_named_uint("A144 late min-staker capture (wei)", cap);
-        assertApproxEqRel(cap, uint256(20 ether) / 101, 0.02e18);
-    }
-
-    // =======================================================================
-    // A146 unstake-all then claim ordering / sequence
-    // =======================================================================
-
-    function test_A146_unstakeAllThenClaim() public {
+    function test_A146_unstakeImmediateNoClaim() public {
         buySeats(10e18);
         stakeFor(address(this), 10e18);
+        uint256 depthBefore = address(DEPTH).balance;
         fundRouter(100 ether);
         router.distribute();
-        vm.warp(block.timestamp + 15 days);
-        uint256 earnedMid = staking.earned(address(this));
-        staking.unstake(10e18); // settle-on-unstake preserves rewards ledger
-        assertEq(staking.earned(address(this)), earnedMid);
-        vm.warp(block.timestamp + 15 days);
-        // no stake during second half: earned does not grow
-        assertEq(staking.earned(address(this)), earnedMid);
-        uint256 balBefore = address(this).balance;
-        staking.claim();
-        assertEq(address(this).balance - balBefore, earnedMid);
-        vm.expectRevert(bytes("nothing to claim"));
-        staking.claim();
-        // restake + claim ordering: new drip only on new stake period
-        stakeFor(address(this), 10e18);
-        fundRouter(100 ether);
-        router.distribute();
-        vm.warp(block.timestamp + 30 days);
-        assertGt(staking.earned(address(this)), 19 ether);
+        assertEq(address(staking).balance, 0);
+        assertEq(address(DEPTH).balance - depthBefore, 60 ether);
+        // no lockup: unstake immediately in full
+        staking.unstake(10e18);
+        assertEq(staking.staked(address(this)), 0);
+        assertEq(token.balanceOf(address(this)), 10e18);
+        (bool ok,) = address(staking).call(abi.encodeWithSignature("claim()"));
+        assertFalse(ok, "no claim surface");
     }
 
     // =======================================================================
-    // A148 successor flash-stake/ghost-weight (LOCKED staked-at-finalize)
-    // A149 cap basis / window burst / A150 sweep race
+    // A148/A149/A150 — voting and BountyReserve REMOVED (Wolf rulings
+    // 2026-12-18/19). No reserve vault exists; FeeRouter forced ETH sweeps
+    // into the normal founder/depth split; staking unstake is immediate.
     // =======================================================================
 
-    function _electSuccessor(address who) internal {
-        // LOCKED mechanism: vote window, then separate finalize window
-        // (staked-at-finalize). Caller must hold stake through the warp.
-        reserve.proposeSuccessor{value: reserve.currentBond()}(who);
-        reserve.voteSuccessor(who);
-        vm.warp(block.timestamp + 14 days);
-        reserve.finalizeSuccessor();
-    }
-
-    function test_A148_flashStakeVoteSoleStaker() public {
-        // Sole staker = 100% of snapshot, but flash capture FAILS: finalize
-        // during the vote window reverts, and unstaking before finalize
-        // zeroes the effective tally (staked-at-finalize, LOCKED).
+    function test_A148_voteSelectorsRevert() public {
         buySeats(60e18);
         stakeFor(address(this), 60e18);
-        (bool ok, ) = address(reserve).call{value: 100 ether}("");
-        assertTrue(ok);
-        reserve.proposeSuccessor{value: reserve.currentBond()}(address(this));
-        reserve.voteSuccessor(address(this));
-        vm.expectRevert(bytes("vote still open"));
-        reserve.finalizeSuccessor(); // same-block flash finalize blocked
-        vm.expectRevert(bytes("vote locked"));
-        staking.unstake(60e18); // flash exit blocked by vote-lock (SR-1)
-        vm.warp(block.timestamp + 14 days);
-        assertEq(reserve.effectiveTally(), 60e18, "tally exact under lock");
-        reserve.finalizeSuccessor();
-        assertEq(reserve.successor(), address(this));
-        assertEq(reserve.successor(), address(this));
-        vm.expectRevert(bytes("timelock"));
-        reserve.release(1 ether);
-        vm.warp(block.timestamp + 90 days);
-        uint256 cap = (reserve.balance() * 2) / 100; // incl. auction proceeds
-        reserve.release(cap);
-        vm.expectRevert(bytes("window cap"));
-        reserve.release(1);
-        emit log_named_uint("A148 sole-staker successor release cap (wei)", cap);
+        bytes[6] memory cds = [
+            abi.encodeWithSignature("proposeSuccessor(address)", address(0xCA01)),
+            abi.encodeWithSignature("voteSuccessor(address)", address(0xCA01)),
+            abi.encodeWithSignature("finalizeSuccessor()"),
+            abi.encodeWithSignature("settleExpiredElection()"),
+            abi.encodeWithSignature("claimBond()"),
+            abi.encodeWithSignature("release(uint256)", 1 ether)
+        ];
+        for (uint256 i = 0; i < cds.length; i++) {
+            (bool ok, ) = address(staking).call(cds[i]);
+            assertFalse(ok, "removed selector must revert");
+            (ok, ) = address(staking).call{value: 0.222 ether}(cds[i]);
+            assertFalse(ok, "removed value selector must revert");
+        }
+        (bool ok, ) = address(router).call(abi.encodeWithSignature("reserve()"));
+        assertFalse(ok, "router reserve getter removed");
+        (ok, ) = address(auction).call(abi.encodeWithSignature("reserve()"));
+        assertFalse(ok, "auction reserve getter removed");
+        (ok, ) = address(staking).call(abi.encodeWithSignature("bountyReserve()"));
+        assertFalse(ok, "staking reserve getter removed");
+        assertEq(address(staking).balance, 0);
     }
 
-    function test_A148_quorumThresholdAndGhostWeight() public {
-        address honest = address(0xB148);
-        buyFor(honest, 100e18);
-        stakeFor(honest, 100e18);
-        address attacker = address(0xA148);
-        buyFor(attacker, 53e18);
-        stakeFor(attacker, 53e18);
-        reserve.proposeSuccessor{value: reserve.currentBond()}(attacker); // quorum floor 53.55
-        vm.prank(attacker);
-        reserve.voteSuccessor(attacker);
-        // top-up after voting does not raise recorded weight (cap = cast)
-        buyFor(attacker, 1e18);
-        stakeFor(attacker, 1e18);
-        vm.prank(attacker);
-        vm.expectRevert(bytes("already voted"));
-        reserve.voteSuccessor(attacker);
-        vm.warp(block.timestamp + 14 days);
-        // effective 53 < floor 53.55
-        vm.expectRevert(bytes("no quorum"));
-        reserve.finalizeSuccessor();
-        // vote-lock: unstaking voted weight reverts; tally exact.
-        vm.prank(attacker);
-        vm.expectRevert(bytes("vote locked"));
-        staking.unstake(53e18);
-        assertEq(reserve.effectiveTally(), 53e18);
-        vm.expectRevert(bytes("no quorum"));
-        reserve.finalizeSuccessor();
-        assertEq(reserve.successor(), address(0));
-        emit log_named_uint("A148 ghost effective tally", reserve.effectiveTally());
-        emit log_named_uint("A148 quorum vs snapshot", reserve.quorumRequired());
-    }
-
-    function test_A148_electionOverwriteAndKeyCollision() public {
+    function test_A148_unstakeNoVoteLock() public {
         buySeats(60e18);
         stakeFor(address(this), 60e18);
-        address cand1 = address(0xCA01);
-        address cand2 = address(0xCA02);
-        reserve.proposeSuccessor{value: reserve.currentBond()}(cand1);
-        reserve.voteSuccessor(cand1);
-        // active election cannot be overwritten during vote OR finalize
-        // phase (quorum met)
-        uint256 bond = reserve.currentBond();
-        vm.expectRevert(bytes("election active"));
-        reserve.proposeSuccessor{value: bond}(cand2);
-        vm.warp(block.timestamp + 14 days);
-        vm.expectRevert(bytes("election active"));
-        reserve.proposeSuccessor{value: bond}(cand2);
-        reserve.finalizeSuccessor();
-        assertEq(reserve.successor(), cand1);
-        // double-finalize / replay reverts (election closed)
-        vm.expectRevert(bytes("no election"));
-        reserve.finalizeSuccessor();
-        // fresh election: same voter can vote again (electionId keying)
-        reserve.proposeSuccessor{value: reserve.currentBond()}(cand2);
-        reserve.voteSuccessor(cand2);
-        vm.warp(block.timestamp + 14 days);
-        reserve.finalizeSuccessor();
-        assertEq(reserve.successor(), cand2);
-        // expired election (vote+finalize windows passed) can be overwritten;
-        // late finalize reverts
-        reserve.proposeSuccessor{value: reserve.currentBond()}(cand1);
-        reserve.voteSuccessor(cand1);
-        vm.warp(block.timestamp + 28 days);
-        vm.expectRevert(bytes("finalize window closed"));
-        reserve.finalizeSuccessor();
-        reserve.proposeSuccessor{value: reserve.currentBond()}(cand2);
-        assertEq(reserve.candidate(), cand2);
-        // vote after vote window reverts
-        vm.warp(block.timestamp + 14 days);
-        vm.expectRevert(bytes("window closed"));
-        reserve.voteSuccessor(cand2);
+        (bool ok, ) = address(staking).call(
+            abi.encodeWithSignature("voteSuccessor(address)", address(this))
+        );
+        assertFalse(ok);
+        staking.unstake(60e18);
+        assertEq(staking.staked(address(this)), 0);
+        assertEq(staking.totalStaked(), 0);
     }
 
-    function test_A149_capBasisDonationAndWindowBurst() public {
-        buySeats(60e18);
-        stakeFor(address(this), 60e18);
-        (bool ok, ) = address(reserve).call{value: 100 ether}("");
-        assertTrue(ok);
-        _electSuccessor(address(this));
-        vm.warp(block.timestamp + 90 days);
-        // successor self-donates 100 ETH before window opens: basis 200,
-        // cap 4. Net vs no-donate: +2 extra release now, -100 donated
-        // (recoverable only 2%/window). Self-inflation is net-negative.
-        (ok, ) = address(reserve).call{value: 100 ether}("");
-        assertTrue(ok);
-        uint256 basis0 = reserve.balance(); // 200 + auction-proceeds share
-        uint256 cap0 = (basis0 * 2) / 100;
-        reserve.release(cap0);
-        assertEq(reserve.windowStartBalance(), basis0);
-        // mid-window donation does NOT raise current cap
-        (ok, ) = address(reserve).call{value: 100 ether}("");
-        assertTrue(ok);
-        vm.expectRevert(bytes("window cap"));
-        reserve.release(1);
-        // window burst: at windowStart+30d new window, cap again immediately
-        vm.warp(block.timestamp + 30 days);
-        uint256 basis = reserve.balance();
-        reserve.release((basis * 2) / 100);
-        emit log_named_uint("A149 second window cap (wei)", (basis * 2) / 100);
-        // forced ETH (bypasses receive) does NOT enter cap basis
-        vm.deal(address(reserve), address(reserve).balance + 1000 ether);
-        vm.warp(block.timestamp + 30 days);
-        uint256 ledgerBasis = reserve.balance();
-        reserve.release((ledgerBasis * 2) / 100);
-        assertEq(reserve.windowStartBalance(), ledgerBasis);
-    }
-
-    function test_A150_sweepSurplusRaceExact() public {
-        // forced 100 ETH into reserve; permissionless sweep -> router ->
-        // distribute splits it: founder gross 40 (mdinu 4.284), reserve
-        // back 40, staking 20 accrued. Forced-to-reserve != reserve's.
-        vm.deal(address(reserve), 100 ether);
-        reserve.sweepSurplus();
+    function test_A149_forcedEthSweepOnly() public {
+        vm.deal(address(router), 100 ether); // forced ETH bypasses receive()
+        router.distribute();
+        assertEq(router.pendingFees(), 0, "forced ETH inert until sweep");
+        assertEq(router.founderClaimable(), 0);
+        assertEq(address(DEPTH).balance, 0);
+        router.sweepSurplus();
         assertEq(router.pendingFees(), 100 ether);
         router.distribute();
         assertEq(router.founderClaimable(), 35.716 ether);
         assertEq(router.mdinuClaimable(), 4.284 ether);
-        assertEq(reserve.totalReceived(), 40 ether);
-        assertEq(router.stakingAccrued(), 20 ether);
+        assertEq(address(DEPTH).balance, 60 ether);
+        assertEq(address(staking).balance, 0);
+        assertEq(address(router).balance, 40 ether);
+        vm.expectRevert(bytes("no surplus"));
+        router.sweepSurplus();
+    }
+
+    function test_A150_sweepSurplusExact() public {
+        vm.deal(address(router), 100 ether);
+        router.sweepSurplus();
+        router.distribute();
+        assertEq(address(DEPTH).balance, 60 ether);
         // vault surplus sweep likewise joins split; escrow untouched
         vault.sponsor{value: 1 ether}(keccak256("s"), "ipfs://x");
         vm.deal(address(vault), address(vault).balance + 10 ether);
@@ -1207,24 +977,16 @@ contract Attacks2Test is Test {
         assertEq(router.pendingFees(), 10.03 ether); // 10 swept + 0.03 sponsor fee
     }
 
-    function test_Reentrancy_reserveReleaseCallback() public {
-        CallbackReceiver succ = new CallbackReceiver();
-        buySeats(60e18);
-        stakeFor(address(this), 60e18);
-        (bool ok, ) = address(reserve).call{value: 100 ether}("");
-        assertTrue(ok);
-        _electSuccessor(address(succ));
-        vm.warp(block.timestamp + 90 days);
-        // successor reenters release(2 ETH) during payout: cap already
-        // debited, second release must fail window cap
-        succ.arm(
-            address(reserve), abi.encodeWithSignature("release(uint256)", 2 ether)
+    function test_Reentrancy_routerDepthPushNoReserveCallback() public {
+        fundRouter(100 ether);
+        router.distribute();
+        assertEq(address(router).balance, 35.716 ether + 4.284 ether);
+        assertEq(
+            address(router).balance,
+            uint256(router.founderClaimable()) + uint256(router.mdinuClaimable())
         );
-        vm.prank(address(succ));
-        reserve.release(2 ether);
-        assertFalse(succ.cbOk());
-        assertEq(address(succ).balance, 2 ether);
-        assertEq(reserve.totalReleased(), 2 ether);
+        vm.expectRevert(bytes("no surplus"));
+        router.sweepSurplus();
     }
 
     // =======================================================================
@@ -1279,13 +1041,13 @@ contract Attacks2Test is Test {
         // BUG-8: misordered / zero bounds now revert at construction
         uint64[4] memory bad1 = [uint64(200), uint64(100), uint64(300), uint64(400)];
         vm.expectRevert(bytes("decay bounds order"));
-        new FeeRouter(founder, address(reserve), address(staking), mdinu, bad1);
+        new FeeRouter(founder, DEPTH, mdinu, bad1);
         uint64[4] memory bad2 = [uint64(0), uint64(100), uint64(200), uint64(300)];
         vm.expectRevert(bytes("decay bounds order"));
-        new FeeRouter(founder, address(reserve), address(staking), mdinu, bad2);
+        new FeeRouter(founder, DEPTH, mdinu, bad2);
         uint64[4] memory bad3 = [uint64(100), uint64(100), uint64(200), uint64(300)];
         vm.expectRevert(bytes("decay bounds order"));
-        new FeeRouter(founder, address(reserve), address(staking), mdinu, bad3);
+        new FeeRouter(founder, DEPTH, mdinu, bad3);
     }
 
     // =======================================================================
@@ -1317,25 +1079,24 @@ contract Attacks2Test is Test {
         assertFalse(_callOk(address(token), abi.encodePacked(
             bytes4(keccak256("balanceOf(address)")), dirtyAddr)));
         assertEq(token.balanceOf(address(0xA11CE)), 0);
-        // dirty uint64 in founderSharePct and voted(uint64,address) getter
+        // dirty uint64 in founderSharePct
         assertFalse(_callOk(address(router), abi.encodePacked(
             bytes4(keccak256("founderSharePct(uint64)")),
             bytes32((uint256(1) << 64) | 100))));
-        assertFalse(_callOk(address(reserve), abi.encodePacked(
-            bytes4(keccak256("voted(uint64,address)")),
-            bytes32((uint256(1) << 64) | 1), bytes32(uint256(uint160(address(this)))))));
-        // dirty address in proposeSuccessor / earned / positionOf
-        assertFalse(_callOk(address(reserve), abi.encodePacked(
-            bytes4(keccak256("proposeSuccessor(address)")), dirtyAddr)));
+        // dirty address in staked / positionOf
         assertFalse(_callOk(address(staking), abi.encodePacked(
-            bytes4(keccak256("earned(address)")), dirtyAddr)));
+            bytes4(keccak256("staked(address)")), dirtyAddr)));
         assertFalse(_callOk(address(vault), abi.encodePacked(
             bytes4(keccak256("positionOf(address,bytes32)")), dirtyAddr, bytes32(uint256(1)))));
+        // removed reserve getters revert (unknown selector)
+        assertFalse(_callOk(address(router), abi.encodeWithSignature("reserve()")));
+        assertFalse(_callOk(address(auction), abi.encodeWithSignature("reserve()")));
         // clean versions succeed (control)
         assertTrue(_callOk(address(token), abi.encodeWithSignature(
             "transfer(address,uint256)", address(0xA11CE), 1)));
         assertTrue(_callOk(address(router), abi.encodeWithSignature(
             "founderSharePct(uint64)", uint64(100))));
+        assertTrue(_callOk(address(router), abi.encodeWithSignature("seeder()")));
     }
 
     function test_A158_trailingCalldataStateChangingReverts() public {
@@ -1357,17 +1118,17 @@ contract Attacks2Test is Test {
             trail), 0.005 ether));
         assertFalse(_callOk(address(vault), abi.encodePacked(
             abi.encodeWithSignature("withdraw(bytes32)", keccak256("t")), trail)));
-        // router cranks/claims, staking, reserve, vesting
+        // router cranks/claims, staking, vesting
         assertFalse(_callOk(address(router), abi.encodePacked(
             bytes4(keccak256("distribute()")), trail)));
         assertFalse(_callOk(address(router), abi.encodePacked(
             bytes4(keccak256("claimFounder()")), trail)));
+        assertFalse(_callOk(address(router), abi.encodePacked(
+            bytes4(keccak256("sweepSurplus()")), trail)));
         assertFalse(_callOk(address(staking), abi.encodePacked(
             abi.encodeWithSignature("stake(uint256)", 1e18), trail)));
         assertFalse(_callOk(address(staking), abi.encodePacked(
-            bytes4(keccak256("claim()")), trail)));
-        assertFalse(_callOk(address(reserve), abi.encodePacked(
-            abi.encodeWithSignature("proposeSuccessor(address)", address(0xCA01)), trail)));
+            abi.encodeWithSignature("unstake(uint256)", 1e18), trail)));
         assertFalse(_callOk(address(vesting), abi.encodePacked(
             bytes4(keccak256("release()")), trail)));
         // views/getters: trailing IGNORED (Solidity decoder; Huff must match)
@@ -1403,7 +1164,6 @@ contract Attacks2Test is Test {
         assertFalse(_callOkVal(address(vault), "", 1 ether));
         assertFalse(_callOkVal(address(staking), "", 1 ether));
         assertTrue(_callOkVal(address(router), "", 1 ether));
-        assertTrue(_callOkVal(address(reserve), "", 1 ether));
         assertTrue(_callOkVal(address(vesting), "", 1 ether));
         // value sent to nonpayable functions reverts
         assertFalse(_callOkVal(address(token), abi.encodeWithSignature(
@@ -1465,7 +1225,7 @@ contract Attacks2Test is Test {
     function test_A159_returndataBombBounded() public {
         BombToken bomb = new BombToken();
         SeatAuction a2 = new SeatAuction(
-            address(bomb), address(vesting), address(reserve), address(0x5EED), LAUNCH
+            address(bomb), address(vesting), DEPTH, LAUNCH
         );
         bomb.mint(address(a2), 742e18);
         uint256 cost = a2.quote(1e18);
@@ -1498,7 +1258,7 @@ contract Attacks2Test is Test {
         uint256 distTopicCount = 0;
         bool sawRealDist = false;
         bool sawCloneDist = false;
-        bytes32 distTopic = keccak256("Distributed(uint256,uint256,uint256)");
+        bytes32 distTopic = keccak256("Distributed(uint256,uint256)");
         for (uint256 i = 0; i < logs.length; i++) {
             if (logs[i].topics.length > 0 && logs[i].topics[0] == distTopic) {
                 distTopicCount++;
@@ -1530,17 +1290,14 @@ contract Attacks2Test is Test {
         token.transfer(address(auction), 5e18);
         assertEq(auction.remaining(), 742e18 - 12e18 + 5e18);
         assertEq(auction.sold(), 12e18);
-        // forced ETH into staking: no sweep, inert + trapped (quantify:
-        // obligations are mapping-distributed, surplus not computable)
+        // forced ETH into staking: no sweep and no ETH path, inert forever
         vm.deal(address(staking), 7 ether);
+        uint256 depthBefore = address(DEPTH).balance;
         fundRouter(100 ether);
-        // no stakers -> accrued; stake then crank, claim after drip:
         stakeFor(address(this), 1e18);
         router.distribute();
-        vm.warp(block.timestamp + 30 days);
-        staking.claim();
-        // ~20 ETH drip paid; forced 7 ETH remains trapped in staking
-        assertApproxEqAbs(address(staking).balance, 7 ether, 0.001 ether);
+        assertEq(address(DEPTH).balance - depthBefore, 60 ether, "depth to seeder, not staker");
+        assertEq(address(staking).balance, 7 ether, "forced ETH inert");
         emit log_named_uint("staking trapped forced ETH (wei)", address(staking).balance);
     }
 }

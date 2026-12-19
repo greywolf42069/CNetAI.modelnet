@@ -12,36 +12,63 @@ pragma solidity ^0.8.26;
 /// reference lane ships zero dependencies).
 ///
 /// ---------------------------------------------------------------------------
-/// Storage layout (spec §3.8 — the layout added 2026-12-12; declaration order
-/// matches it exactly):
-///   slot 0x00: pair        address (160 bits, LSB) | seeded bool (bit 160)
-///   slot 0x01: pendingEth  uint128  (ledger of auction proceeds; NOT balance)
-///   slot 0x02: pendingSeat uint128  (ledger of MNST carve held)
-/// Immutables (bytecode, no slots): seatToken, seatAuction, uniswapFactory
-/// (+ router, weth, feeRouter — see constructor note).
+/// Storage layout (spec §3.8 — amended by Wolf rulings 2026-12-18/19;
+/// declaration order):
+///   slot 0x00: pair          address (160 bits, LSB) | seeded bool (bit 160)
+///   slot 0x01: pendingEth    uint128  (ledger of auction/depth proceeds; NOT balance)
+///   slot 0x02: pendingSeat   uint128  (ledger of MNST carve held)
+///   slot 0x03: referencePrice uint256 (last protocol price, wei per whole seat)
+/// Immutables (bytecode, no slots): seatToken, seatAuction, uniswapFactory,
+/// uniswapRouter, weth.
 /// ---------------------------------------------------------------------------
 ///
 /// ACCOUNTING DOCTRINE (spec §9.6): `receive()` adds msg.value to the
 /// pendingEth ledger and that is the ONLY accounting entry point for ETH.
 /// `address(this).balance` is never read for accounting — forced ETH
 /// (selfdestruct/coinbase/pre-funded CREATE2) is inert surplus, never
-/// deployed into the pool. MNST accounting is the lazy-initialized
-/// pendingSeat ledger documented at `_syncSeatLedger` — read the deviation
-/// note there before touching this file.
+/// deployed into the pool or spent by buybackBurn. MNST accounting is the
+/// lazy-initialized pendingSeat ledger documented at `_syncSeatLedger` —
+/// read the deviation note there before touching this file.
 ///
-/// LEG-EXHAUSTION RESIDUE (SR-10, security review 2026-12-13): once seeded,
-/// if the seat leg is exhausted (`pendingSeat == 0` — terminal, see
-/// `sweepExhaustedEth`) any ETH here can never pair into liquidity again, so
-/// `sweepExhaustedEth()` sends it to FeeRouter for redistribution under the
-/// locked fee splits instead of stranding it. The symmetric residue is NOT
-/// swept and is bounded: if the ETH leg runs dry with seats left (sales
-/// stall, or sellout at a pool price where the ETH trickle pairs fewer
-/// seats than remain), leftover `pendingSeat` — at most the 222-seat carve
-/// minus what deployed — stays inert in this contract forever. It cannot
-/// be skimmed (no transfer path exists), LP-burn invariant §8.9 is
-/// unaffected, and sweeping seats to FeeRouter would strand them there
-/// instead (FeeRouter has no sell path), so inert-in-place is the honest
-/// bound. Seat donations after ledger sync strand the same way (A153).
+/// DEPTH MECHANICS (Wolf ruling 2026-12-19): the 65% seat-proceeds share
+/// (LiquiditySeeder remainder from SeatAuction) and the (100-X)% FeeRouter
+/// depth share both arrive in `receive()` -> pendingEth. While the 222-seat
+/// carve lasts, ETH pairs with MNST into burned LP through seed() and
+/// addLiquidity(). Once the carve is exhausted (`pendingSeat == 0`,
+/// terminal), ETH can never pair into LP again. It stays in the pendingEth
+/// ledger and is released ONLY through buybackBurn(): a capped, bounded
+/// swap to the burn address. There is NO sweep-to-FeeRouter path: sweeping
+/// residue back into FeeRouter would let the founder skim X% each cycle and
+/// loop depth ETH forever (capture leak).
+///
+/// BUYBACK SAFETY (adversarial review 2026-12-19):
+///   - only seeded && pendingSeat == 0 (never competes with LP pairing);
+///   - only the pendingEth ledger is spent; forced ETH stays inert;
+///   - huge forced-ETH/balance divergence cannot corrupt accounting;
+///   - per-call cap = 1% of the WETH reserve (`rWeth / 100`), so a single
+///     call can never dominate the pool;
+///   - pool spot price must be within +/-5% of the stored protocol
+///     referencePrice (last auction marginal while the oracle was live);
+///     outside the band the call reverts cleanly and ETH accumulates. This
+///     is the strict release rule: no trade at a manipulated or stale price;
+///   - min-out is computed in-contract from pair reserves via the Uniswap
+///     V2 constant-product formula with 0.3% fee, then relaxed by at most
+///     MAX_DEVIATION_WAD (5%). Both the band and min-out must hold;
+///   - ledger is debited before the router call (CEI / reentrancy-safe);
+///   - missing pair or zero reserves revert cleanly with the ledger intact.
+///   Adversarial simulations in ref/test/Attacks2Seeder.t.sol bound a
+///   sandwich to <=6.73% of the call's ETH input (<=0.071% of pool ETH
+///   reserve at the 1% cap) while the pool is inside the band.
+///
+/// The symmetric residue is NOT swept and is bounded: if the ETH leg runs
+/// dry with seats left (sales stall, or sellout at a pool price where the
+/// ETH trickle pairs fewer seats than remain), leftover `pendingSeat` — at
+/// most the 222-seat carve minus what deployed — stays inert in this
+/// contract forever. It cannot be skimmed (no transfer path exists), LP-burn
+/// invariant §8.9 is unaffected, and sweeping seats to FeeRouter would
+/// strand them there instead (FeeRouter has no sell path), so inert-in-place
+/// is the honest bound. Seat donations after ledger sync strand the same
+/// way (A153).
 /// @dev Canonical mainnet WETH9 surface, only the functions used here.
 interface IWETH9 {
     function deposit() external payable;
@@ -53,9 +80,10 @@ interface IUniswapV2Factory {
     function getPair(address tokenA, address tokenB) external view returns (address pair);
 }
 
-/// @dev Canonical UniswapV2Router02 surface, only addLiquidityETH is used.
-/// Everything liquidity-shaped goes through it so optimal-amounts math
-/// stays in Uniswap's own audited code where possible.
+/// @dev Canonical UniswapV2Router02 surface, only addLiquidityETH and the
+/// capped buyback swap are used. Everything liquidity/trade-shaped goes
+/// through it so optimal-amounts and swap math stay in Uniswap's own
+/// audited code where possible.
 interface IUniswapV2Router02 {
     function addLiquidityETH(
         address token,
@@ -65,6 +93,12 @@ interface IUniswapV2Router02 {
         address to,
         uint256 deadline
     ) external payable returns (uint256 amountToken, uint256 amountETH, uint256 liquidity);
+    function swapExactETHForTokens(
+        uint256 amountOutMin,
+        address[] calldata path,
+        address to,
+        uint256 deadline
+    ) external payable returns (uint256[] memory amounts);
 }
 
 interface IUniswapV2Pair {
@@ -126,14 +160,12 @@ contract LiquiditySeeder {
     IUniswapV2Router02 public immutable uniswapRouter;
     IWETH9 public immutable weth;
 
-    /// @dev FeeRouter sibling — sink for `sweepExhaustedEth` (SR-10). Its
-    /// receive() credits the amount to pendingFees, so swept ETH is
-    /// redistributed under the locked founder/reserve/staking/MDINU splits
-    /// rather than burned or stranded. Additional ctor arg vs the wiring
-    /// convention, same deviation class as router/weth above; appended last
-    /// so existing arg order is unchanged. No setter exists (ownerless) —
-    /// a first-caller setter would be hijackable, hence immutable.
-    address public immutable feeRouter;
+    /// @dev Per-call buyback cap: 1% of the pair's WETH reserve. Chosen so
+    /// a call moves pool price by <=~0.6% (before arbs) and the bounded
+    /// sandwich extraction stays under ~6.8% of the call input while the
+    /// pool sits inside the +/-5% reference band. A constant (not a setter)
+    /// so nobody can widen the release rule.
+    uint256 public constant BUYBACK_CAP_BPS_OF_WETH = 100; // 1% = 100 bps
 
     // -----------------------------------------------------------------------
     // Storage — declaration order matches spec §3.8 exactly.
@@ -152,13 +184,18 @@ contract LiquiditySeeder {
 
     bool private _seatLedgerInit; // packs into slot 0x02's spare bits (128..135)
 
+    // slot 0x03: last protocol reference price, wei per whole seat. Written
+    // only by seed() and addLiquidity() while the auction oracle is live;
+    // buybackBurn() requires the pool spot to stay within +/-5% of it.
+    uint256 public referencePrice;
+
     // -----------------------------------------------------------------------
     // Events (spec §7 surface)
     // -----------------------------------------------------------------------
 
     event Seeded(uint256 eth, uint256 seat, uint256 lpBurned);
     event LiquidityAdded(uint256 eth, uint256 seat, uint256 lpBurned);
-    event ExhaustedEthSwept(uint256 eth);
+    event BuybackBurned(uint256 ethSpent, uint256 minOut, uint256 seatsBurned);
 
     /// @param _seatToken   SeatToken (MNST) address.
     /// @param _seatAuction SeatAuction address (price oracle of record, §9.9).
@@ -169,36 +206,33 @@ contract LiquiditySeeder {
     ///        the wiring convention — see immutable note above.)
     /// @param _weth        WETH9 — mainnet canonical
     ///        0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2.
-    /// @param _feeRouter   FeeRouter sibling (SR-10 sweep sink).
     constructor(
         address _seatToken,
         address _seatAuction,
         address _uniswapFactory,
         address _uniswapRouter,
-        address _weth,
-        address _feeRouter
+        address _weth
     ) {
         require(_seatToken != address(0), "token=0");
         require(_seatAuction != address(0), "auction=0");
         require(_uniswapFactory != address(0), "factory=0");
         require(_uniswapRouter != address(0), "router=0");
         require(_weth != address(0), "weth=0");
-        require(_feeRouter != address(0), "feeRouter=0");
         seatToken = _seatToken;
         seatAuction = _seatAuction;
         uniswapFactory = IUniswapV2Factory(_uniswapFactory);
         uniswapRouter = IUniswapV2Router02(_uniswapRouter);
         weth = IWETH9(_weth);
-        feeRouter = _feeRouter;
     }
 
     // -----------------------------------------------------------------------
     // receive — the ONLY ETH accounting entry point (spec §3.8)
     // -----------------------------------------------------------------------
 
-    /// @notice The auction pushes its 30% seeder share here per buy. Ledger
-    /// accounting only — `address(this).balance` is never consulted (§9.6:
-    /// forced ETH is inert surplus and must not corrupt accounting).
+    /// @notice SeatAuction pushes its 65% remainder share and FeeRouter
+    /// pushes its (100-X)% depth share here. Ledger accounting only —
+    /// `address(this).balance` is never consulted (§9.6: forced ETH is
+    /// inert surplus and must not corrupt accounting).
     receive() external payable {
         // Century-range proof (DEC12_CORE_PROOFS): worst-case cumulative
         // seeder share is bounded by total ETH supply (~2^88 wei), which fits
@@ -290,6 +324,7 @@ contract LiquiditySeeder {
         pendingEth = uint128(ethLedger - ethAmt);
         pendingSeat = uint128(seatLedger - seatAmt);
         seeded = true;
+        referencePrice = price; // last protocol price (wei per whole seat)
         if (existingPair == address(0)) {
             pair = uniswapFactory.createPair(seatToken, address(weth));
             require(pair != address(0), "pair=0");
@@ -366,10 +401,13 @@ contract LiquiditySeeder {
         uint256 seatLedger = pendingSeat;
         require(ethLedger != 0 && seatLedger != 0, "nothing pending");
 
-        // Deviation bound while the auction oracle is live.
+        // Deviation bound while the auction oracle is live. Track the last
+        // oracle marginal as referencePrice for post-exhaustion buybacks.
+        uint256 liveMarginal = 0;
         if (ISeatAuction(seatAuction).remaining() != 0) {
             uint256 marginal = ISeatAuction(seatAuction).spotPrice(); // wei per whole seat
             if (marginal != 0) {
+                liveMarginal = marginal;
                 (uint256 rSeat, uint256 rWeth) = _reservesSeatEth();
                 // pool spot: wei per whole seat = rWeth · 1e18 / rSeat
                 if (rSeat != 0 && rWeth != 0) {
@@ -402,14 +440,16 @@ contract LiquiditySeeder {
         // ---- Effects before interactions (CEI) ------------------------------
         pendingEth = uint128(ethLedger - ethAmt);
         pendingSeat = uint128(seatLedger - seatAmt);
+        if (liveMarginal != 0) referencePrice = liveMarginal;
 
         // ---- Interactions ----------------------------------------------------
         // 1% slack on the mins: adds are small relative to the pool by design
-        // (30% of proceeds dripped in, §9.9) and the amounts were computed
-        // from the same reserves the router reads — but a same-block swap can
-        // shift reserves slightly. The 5%-deviation pre-check bounds how far
-        // off-oracle the fill can be; the slack merely avoids noise reverts.
-        // Exactness is still enforced by the ledger debits above.
+        // (65% of seat proceeds plus fee depth are dripped in, §9.9) and the
+        // amounts were computed from the same reserves the router reads — but
+        // a same-block swap can shift reserves slightly. The 5%-deviation
+        // pre-check bounds how far off-oracle the fill can be; the slack
+        // merely avoids noise reverts. Exactness is still enforced by the
+        // ledger debits above.
         uint256 seatBalBefore = IERC20(seatToken).balanceOf(address(this));
         require(IERC20(seatToken).approve(address(uniswapRouter), seatAmt), "approve seat");
         uint256 minSeat = (seatAmt * 99) / 100;
@@ -449,59 +489,99 @@ contract LiquiditySeeder {
     }
 
     // -----------------------------------------------------------------------
-    // sweepExhaustedEth — SR-10: seat leg exhausted, ETH can never pair again
+    // buybackBurn — seat leg exhausted: capped swap, MNST burned forever
     // -----------------------------------------------------------------------
 
-    /// @notice Permissionless. Once seeded AND the seat leg is exhausted
-    /// (`pendingSeat == 0` after ledger sync), sends this contract's entire
-    /// ETH balance to FeeRouter, whose receive() credits it to pendingFees
-    /// for redistribution under the locked fee splits.
+    /// @notice Permissionless buyback-and-burn. Callable only after seeding
+    /// and only once the seat leg is exhausted (`pendingSeat == 0`,
+    /// terminal; see the header note). Spends at most 1% of the pair's WETH
+    /// reserve per call from the pendingEth ledger, swaps ETH -> MNST via
+    /// the canonical router with recipient LP_BURN (0x...dEaD), and destroys
+    /// the bought seats. Bought seats support price/effective depth forever
+    /// with no admin and no path to a person.
     ///
-    /// WHY THIS STATE IS TERMINAL (the safety argument): after
-    /// `_syncSeatLedger` initializes, `pendingSeat` only ever decreases
-    /// (seed/addLiquidity debits) or is re-credited by an unpulled router
-    /// remainder inside those same calls — and addLiquidity requires both
-    /// legs nonzero, so at `pendingSeat == 0` no re-credit path can run.
-    /// Seat donations do not re-credit the ledger (A153). So once seeded
-    /// with `pendingSeat == 0`, no ETH here can ever enter liquidity again:
-    /// pre-fix it stranded forever (SR-10: late seed at the 0.1x floor
-    /// deploys the whole 222 carve for ~4.93 ETH, then 30% of every future
-    /// auction sale piled up undeployable). The `seeded` gate matters: pre-
-    /// seed, ETH is still seedable and must not be divertable.
-    ///
-    /// WHY FULL BALANCE, NOT JUST pendingEth: balance >= pendingEth always
-    /// (receive() credits ledger and balance together; debits send exactly
-    /// the debited amount; router refunds re-credit via receive()), so the
-    /// excess over the ledger is exactly forced ETH (selfdestruct/coinbase/
-    /// pre-funded), which is equally stranded in this terminal state.
-    /// Sweeping the balance recovers both, matching the §9.6 sweep doctrine
-    /// of the sibling contracts. Worst case under any accounting surprise
-    /// the ETH still goes only to FeeRouter — never to the caller — and by
-    /// the terminal-state argument it could never have seeded anyway.
-    ///
-    /// Dust note: a partial router fill can leave `pendingSeat` dust > 0,
-    /// which blocks the sweep; one permissionless addLiquidity crank
-    /// deploys the dust (router optimal-amounts consumes the full desired
-    /// token amount on the seat-limited side) and unblocks it.
-    ///
-    /// Bounded residue that remains (documented, accepted): the symmetric
-    /// seat-leg stranding — ETH dry, seats left — stays inert here; see
-    /// the header note. This sweep never touches MNST.
-    function sweepExhaustedEth() external {
+    /// RELEASE RULES (strict; adversarial review 2026-12-19):
+    ///   1. seeded && pendingSeat == 0. Pre-seed ETH remains seedable and is
+    ///      never divertable; pendingSeat > 0 means LP pairing still applies.
+    ///   2. Pair must exist with both reserves nonzero, and pool spot must be
+    ///      within +/-5% of referencePrice (the last auction marginal set by
+    ///      seed/addLiquidity while the oracle was live). Outside the band the
+    ///      call reverts cleanly and ETH accumulates in pendingEth. This is
+    ///      the fallback: depth ETH sits in the ledger under strict release
+    ///      rules rather than trading at a manipulated/stale price.
+    ///   3. spend = min(pendingEth, rWeth * 100 / 10000) = at most 1% of the
+    ///      WETH reserve. A 1% buy moves spot <=~0.6% before arbitrage, and
+    ///      with the +/-5% band worst-case sandwich extraction is <=~6.73%
+    ///      of the call input (measured in Attacks2Seeder).
+    ///   4. minOut = Uniswap V2 getAmountOut(spend, rWeth, rSeat) * 95%,
+    ///      i.e. no looser than the 5% MAX_DEVIATION doctrine, computed from
+    ///      pair reserves in-contract and enforced by the router.
+    ///   5. Only pendingEth ledger ETH is spent. Forced ETH (selfdestruct /
+    ///      coinbase / pre-funding) is inert and never touched.
+    ///   6. CEI: pendingEth is debited before the router interaction. A
+    ///      revert rolls the debit back; a reentrant receive only credits new
+    ///      ledger ETH.
+    function buybackBurn() external {
         require(msg.data.length == 4, "calldata length"); // A158 canonical
         require(seeded, "not seeded");
         _syncSeatLedger();
         require(pendingSeat == 0, "seats remain");
-        uint256 amt = address(this).balance;
-        require(amt != 0, "nothing to sweep");
-        // CEI: ledger zeroed before the send; a reentrant sweep then finds
-        // balance 0 and reverts, a reentrant receive-credit is new ETH
-        // that a later sweep can take. FeeRouter receive() is a trivial
-        // ledger credit and cannot reenter in the wired system anyway.
-        pendingEth = 0;
-        (bool ok,) = feeRouter.call{value: amt}("");
-        require(ok, "sweep failed");
-        emit ExhaustedEthSwept(amt);
+
+        uint256 ethLedger = pendingEth;
+        require(ethLedger != 0, "no ledger ETH");
+
+        // Pool must exist with real reserves; otherwise revert cleanly with
+        // the ledger untouched so nothing strands silently.
+        address pair_ = pair;
+        require(pair_ != address(0), "no pair");
+        (uint256 rSeat, uint256 rWeth) = _reservesSeatEth();
+        require(rSeat != 0 && rWeth != 0, "empty pool");
+
+        // Strict release band around the last protocol reference price.
+        uint256 ref = referencePrice;
+        require(ref != 0, "no reference price");
+        uint256 poolPrice = (rWeth * 1e18) / rSeat; // wei per whole seat
+        uint256 hi = ref + (ref * MAX_DEVIATION_WAD) / 1e18;
+        uint256 lo = ref - (ref * MAX_DEVIATION_WAD) / 1e18;
+        require(poolPrice <= hi && poolPrice >= lo, "price outside band");
+
+        // Hard per-call cap relative to pool reserves.
+        uint256 cap = (rWeth * BUYBACK_CAP_BPS_OF_WETH) / 10_000;
+        require(cap != 0, "cap=0");
+        uint256 amt = ethLedger < cap ? ethLedger : cap;
+        require(amt != 0, "amount=0");
+
+        // In-contract min-out from pair reserves, Uniswap V2 0.3% fee math,
+        // then at most 5% slippage tolerance (MAX_DEVIATION_WAD).
+        uint256 expectedOut = _getAmountOut(amt, rWeth, rSeat);
+        require(expectedOut != 0, "amounts dust");
+        uint256 minOut = expectedOut - (expectedOut * MAX_DEVIATION_WAD) / 1e18;
+
+        // ---- Effects before interactions (CEI) ----------------------------
+        pendingEth = uint128(ethLedger - amt);
+
+        // ---- Interactions --------------------------------------------------
+        address[] memory path = new address[](2);
+        path[0] = address(weth);
+        path[1] = seatToken;
+        uint256[] memory amounts = uniswapRouter.swapExactETHForTokens{value: amt}(
+            minOut, path, LP_BURN, block.timestamp
+        );
+        require(amounts.length >= 2 && amounts[1] >= minOut, "min out");
+        uint256 seatsOut = amounts[1];
+
+        emit BuybackBurned(amt, minOut, seatsOut);
+    }
+
+    /// @dev Uniswap V2 constant-product output with the canonical 0.3% fee.
+    function _getAmountOut(uint256 amountIn, uint256 reserveIn, uint256 reserveOut)
+        internal
+        pure
+        returns (uint256)
+    {
+        require(amountIn != 0 && reserveIn != 0 && reserveOut != 0, "amounts");
+        uint256 amountInWithFee = amountIn * 997;
+        return (amountInWithFee * reserveOut) / (reserveIn * 1000 + amountInWithFee);
     }
 
     // -----------------------------------------------------------------------

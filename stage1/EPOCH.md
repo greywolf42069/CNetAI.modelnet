@@ -18,7 +18,7 @@ honestly.
 |---|---|
 | Demand = net non-recoverable ETH spent only; refunded principal 0, retroactively; downloads 0 | §5.4 `LOCKED` |
 | Σ epoch rewards ≤ alpha × net fees that epoch, alpha ≤ 0.15, global cap | §5.4 `LOCKED` |
-| Reserve reward draw ≤ 2% of reserve / epoch | §5.4 `LOCKED` |
+| Reserve reward draw = 0 — reserve share 0%, BountyReserve deleted from genesis; no reserve exists to fund rewards | §6.3 amended 2026-12-19 `LOCKED` |
 | Rarity/usefulness-weighted verified chunks, not raw capacity | §5.7 adopted |
 | Concave per identity past the 7 GiB slice tier | §5.7 adopted |
 | Seat multiplier on rarity score, never on capacity; bounded | §5.2/§5.7 |
@@ -228,23 +228,24 @@ throughout, dust unallocated (stays in pool, never swept to an operator):
 
 ```
 pool ≤ alpha × netFees(e)              alpha ≤ 0.15   LOCKED
-reserve-sourced portion ≤ 2% reserve   per epoch      LOCKED
-pool ≤ reserveCap + escrowAvailable
+reserve-sourced portion = 0            no release path (2026-12-18) LOCKED
+pool ≤ escrowAvailable
 pool ≤ settlement contract balance     solvency by construction
 payout(p) = floor(poolCap × score(p) / Σ score)
 ```
 
 Two honest prototype limits: escrow is taken as an aggregate input, where
 production must enforce per-artifact escrow balances and per-job ceilings
-(SPEC §6.3 caps 3) before aggregation; and `netFees(e)` is taken as an
+(SPEC §6.3 caps 2) before aggregation; and `netFees(e)` is taken as an
 input, where production must *prove* it — §8. The caps arithmetic itself,
-including alpha > 0.15 rejection and the 2% reserve bound, is tested.
+including alpha > 0.15 rejection, is tested.
 
-Note the tension the caps create: alpha binds on *total* payout including
-reserve-sourced money, so early epochs with small fees have small pools
-however large the reserve is. That is the locked design working as
-intended (payroll cannot outrun proven demand), and it is why §4's floor
-case matters.
+Note the tension the caps create: alpha binds on *total* payout, so early
+epochs with small fees have small pools; genesis routes fee flow to
+the founder slice and LiquiditySeeder depth, with no reserve share
+(ruling 2026-12-19) to top rewards up.
+That is the locked design working as intended (payroll cannot outrun
+proven demand), and it is why §4's floor case matters.
 
 ## 4. Claim path vs L1 gas: the floor case
 
@@ -334,8 +335,10 @@ Extraction ROI is negative by construction and *scale-invariant*: seat
 multiplier and identity splitting only redivide a pool whose total is
 capped; neither manufactures headroom. Procurement self-dealing (pay
 yourself principal) adds demand weight but zero alpha headroom (§1) —
-tested. Reserve-sourced money does not help the washer either, because
-alpha caps the total including reserve portion (§3).
+tested. Reserve-sourced money cannot help the washer at all: no
+reserve contract exists (reserve share 0%, ruling 2026-12-19), and
+alpha caps total payout
+anyway (§3).
 
 Residual wash motives the math does not kill, stated plainly: external
 value (leaderboard optics, seat-price speculation, off-protocol bounty
@@ -406,7 +409,7 @@ stored by anyone who wants future epochs challengeable.
 | `paramsVersion` / `paramsHash` | scoring weights, curves, caps version in force |
 | `inputEvents` | per contract: address, block range, event count, rolling hash of canonical event tuples (demand replay, §1) |
 | `netFeesAsserted` + source | value, and whether Stage-1-counter-proven or asserted (§8) |
-| `capsComputed` | alpha cap, reserve cap, escrow, balance, pool — each cap's arithmetic shown |
+| `capsComputed` | alpha cap, escrow, balance, pool — each cap's arithmetic shown |
 | `censusHash` | chunk census snapshot the rarity weights came from |
 | `transcriptsRoot` | Merkle root over challenge/audit transcripts (or hashes + fetch pointers) |
 | `stakeSnapshotBlock` | block seat multipliers were read at, + mechanism (§8) |
@@ -441,7 +444,8 @@ in Stage 0 event logs. The settlement contract cannot read historical
 logs, and Stage 0 exposes no cumulative fee view (`pendingFees()` only).
 Seat multipliers need `SeatStaking` balances at a snapshot block; EVM
 cannot read historical `balanceOf`. Everything else in §3's caps —
-reserve released, escrow, settlement balance — is observable storage.
+escrow and settlement balance — is observable storage (the immutable
+reserve has no release path).
 Until this is solved, alpha is enforced by honest computation + optimistic
 challenge, **not** by the contract, and claiming otherwise would be the
 kind of false agreement this project exists to refuse.
@@ -462,8 +466,9 @@ kind of false agreement this project exists to refuse.
    claimed between cranks reduce `pendingFees()`, so deltas undercount by
    an amount no one can bound on-chain. It produces a lower bound, not
    `netFees(e)`. Rejected as a proof; usable only as a sanity floor.
-3. **Observable-bound + optimistic alpha.** Contract enforces reserve /
-   escrow / balance caps; alpha is an accounting rule checked by
+3. **Observable-bound + optimistic alpha.** Contract enforces escrow /
+   balance caps (the immutable reserve cannot release); alpha is an
+   accounting rule checked by
    challengers recomputing from logs, with fraud proof deferred to (1).
    Honest but weaker: a dishonest proposer who overstates netFees pays
    out up to the observable caps if no challenger acts in the window.
@@ -495,7 +500,9 @@ Stage-1-provable fees only — a smaller pool, honestly bounded by the
 contract — inside the optimistic propose/challenge/finalize shell for
 scoring correctness. This unblocks Lane 5's done criterion (Sepolia
 end-to-end, floor-case numbers published) without claiming a proof that
-doesn't exist, and without rushing the BountyReserve successor election.
+doesn't exist, and without any successor election or reserve release —
+there is no reserve contract in genesis (Wolf rulings 2026-12-18/19),
+so a successor state means new contracts and voluntary migration.
 Then build (1) receipts/state-trie fraud proofs to unlock Stage 0 fees
 into the denominator; the bundle already carries `netFeesAsserted` +
 source so the transition is a params version, not a format break.
@@ -535,3 +542,39 @@ negative, procurement self-deal cannot inflate the pool, concavity and
 per-identity aggregation, rarity-beats-capacity, seat-on-rarity-never-
 capacity, payout proof verify + six forgery rejections, deterministic
 challenge sampling, floor-case gas sanity at 20/50/111 seats.
+
+## 10. Real-fee wiring evidence (0.9 prep lane B, 2026-12-18)
+
+The registry reader and the epoch prototype previously met only in
+prose. `protocol/epoch_adapter.py` now converts registry records to
+typed `SponsoredEvent`s (refusing ambiguous `amount`/`net`/`value`
+fields, caller-pinned source allowlist mandatory, no
+self-allowlisting), runs `compute_demand` / `net_fees` / `allocate`
+end to end, and implements §4 carry-forward as a prototype:
+opening + new payout is claimable only at >= 10x modeled claim cost,
+below that it rolls forward whole; conservation is exact and alpha
+binds each epoch's new pool (claimable may exceed one epoch's cap
+only via opening balances already capped in their own epochs).
+
+Measured on the real Sepolia smoke events (vault
+`0xC485cF13B19eed31AA9170AAc56F4E2B794c95aD`, blocks 12346477 and
+12346493, each net principal 0.0097 ETH / fee 0.0003 ETH, derived
+epoch 244 at 50,400-block epochs): demand = netFees = 0.0006 ETH
+(principal counts 0), alpha cap = pool = 0.00009 ETH, two equal
+7 GiB providers earn 0.000045 ETH each. Modeled claim is 59,524 gas
+(0.00029762 ETH at 5 gwei, ~6.6x one payout), so both balances carry;
+at that fee rate a provider needs 67 such epochs to clear the
+2,976,200,000,000,000 wei (10x claim) threshold. Script:
+`epoch_real_fees.py` (live read with pinned block range, recorded
+fixture fallback labeled); tests:
+`protocol/tests/test_epoch_adapter.py` (offline, fixture-pinned).
+
+RPC finding: open-ended historical `eth_getLogs` (fromBlock..latest)
+intermittently fails on the default public RPC ("pruned history
+unavailable" / dropped connection); a narrow pinned
+fromBlock..toBlock range over the same blocks succeeds.
+`registry.read_sponsored_events` therefore accepts `to_block`, and
+epoch accounting, which always knows its block range, should pin it.
+This changes nothing in §8/§9: alpha is still not contract-enforced,
+no rewards are live, and carry-forward parameters (10x, reference
+gas price) remain `PROPOSED`.

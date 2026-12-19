@@ -9,9 +9,10 @@ settlement, rewards. Nothing here is deployed or audited; v0.1 is not a
 live mesh and pays no providers.
 
 **Sources of truth read for this spec:**
-- `../DECISIONS.md` (Wolf locks through 2026-12-13)
+- `../DECISIONS.md` (Wolf locks through 2026-12-18)
 - `../lanes/CONTRACT_SPEC.md`, esp. §2 constants, §5.4 demand accounting,
-  §5.5 registry hash floor, §6.3 BountyReserve successor, §8 invariants,
+  §5.5 registry hash floor, §6.3 reserve share 0% / BountyReserve
+  deleted (2026-12-18/19 rulings), §8 invariants,
   §11.2/§11.4 century + dead-frontend resilience
 - `../ECONOMICS.md`, esp. §4 two clocks, §5 paid demand, §7 immutability /
   staged deployment, §10 L1-canonical + off-chain accounting
@@ -42,9 +43,10 @@ Stage 1 adds the thing Stage 0 money was raised to buy:
    how many verified replicas of an artifact the network pays to maintain,
    bought through an ascending procurement clock (`ECONOMICS.md` §4).
 4. **Epoch accounting settled on Ethereum L1 against a Merkle root**, paid
-   from (a) Stage 1 procurement escrow and (b) BountyReserve funds released
-   to a Stage 1 settlement contract acting as the elected **successor**
-   (CONTRACT_SPEC §6.3) — under the `LOCKED` caps of §5.4 (below).
+   from Stage 1 procurement escrow and procurement spread — there is
+   no reserve contract in genesis (reserve share 0%, BountyReserve
+   deleted, Wolf ruling 2026-12-19), so nothing reserve-sourced can
+   fund Stage 1 — under the `LOCKED` caps of §5.4 (below).
 
 Stage 1 is **not**: insurance vaults / surge retrieval (Stage 2), a
 protocol AMM or swap-fee skim (Stage 3 candidate), a registry with
@@ -52,8 +54,8 @@ editorial authority, an identity/KYC system, a content-moderation layer,
 or an upgrade of any Stage 0 contract. Each stage is a separate immutable
 deployment that reads earlier stages; nothing is upgraded in place
 (`ECONOMICS.md` §7). A bug in Stage 1 must not be able to touch Stage 0
-escrow, vesting, staking, or reserve principal beyond the rate-capped
-successor release Stage 0 already authorizes.
+escrow, vesting, staking, or LiquiditySeeder depth (no reserve
+contract exists in genesis; Wolf ruling 2026-12-19).
 
 ### 0.1 Inherited locks (non-negotiable inputs)
 
@@ -61,12 +63,12 @@ successor release Stage 0 already authorizes.
 |---|---|---|
 | Demand = net non-recoverable spend only; refunded principal counts 0, retroactively | — | CONTRACT_SPEC §5.4 `LOCKED` |
 | Epoch rewards ≤ alpha × net fees that epoch, **alpha ≤ 0.15**, global (Σ) cap, coupled to the 3% sponsorship fee; neither adjustable independently | alpha ≤ 0.15 | §5.4 `LOCKED` |
-| Reserve reward draw | ≤ 2% of reserve / epoch | §5.4 `LOCKED` |
+| Reserve reward draw | **0** — reserve share is 0% and BountyReserve is deleted from genesis; there are no reserve funds to draw | §6.3 amended 2026-12-19 `LOCKED` |
 | Bounty matching | **none** in protocol; off-protocol discretionary promotion only; no code path may assume it | DECISIONS 2026-12-10 `LOCKED` |
 | Registry | hash floor only at Stage 0; full registry is a post-launch separate deployment; Stage 0/1 must not pre-commit its address or shape | §5.5 `LOCKED` |
-| BountyReserve release | successor-only, elected by capped staked vote (quorum max(20% snapshot, 53.55 MNST floor), 14d vote + 14d finalize, stake locked 28d, proposal bond 0.222 ETH doubling, cap 16×), 90-day timelock, release ≤ 2% of window-start balance / 30 days | §6.3 `LOCKED` + 2026-12-13 hardening |
+| BountyReserve | Deleted from genesis (reserve share 0%); no voting at all, no successor election, payout address, quorum, proposal bond, timelock, vote-lock, or release path; successor state = new contracts + voluntary citizen migration | §6.3 amended 2026-12-18/19 `LOCKED` |
 | Sponsorship | 3% fee non-refundable, 111-day lock then refundable, 0.005 ETH min, 500 ETH cap **per vault** | §2 `LOCKED` |
-| Seat economics | MNST supply 1,071; min stake 0.1 MNST; staking drip 30d; founder fee decay 40/25/15/10/5, never raisable | §2 `LOCKED` |
+| Seat economics | MNST supply 1,071; min stake 0.1 MNST; staking reward share 0% (no drip, pure staking earns zero; seat = forum gating + future host-pay multiplier); seat sales 35% founder / 65% remainder LiquiditySeeder; founder fee decay 40/25/15/10/5, depth remainder to LiquiditySeeder, never raisable | §2 amended 2026-12-19 `LOCKED` |
 | Settlement layer | Ethereum L1 canonical for everything value-bearing; L2s only as permissionless front doors | ECONOMICS §10 `LOCKED` |
 | Admin | **none** — no owner, pause, proxy, or parameter setter in any value-bearing contract | ECONOMICS §7 `LOCKED` |
 | Manifest hash | SHA-256 off-chain; on-chain `artifactId` is an opaque bytes32 (crypto-agility off-chain, money on-chain) | CONTRACT_SPEC §11.2 |
@@ -101,10 +103,11 @@ Wolf lock. Spec text is not a lock.
    permissionless and either objectively verifiable or bond-backed and
    challengeable. If a function needs a trusted operator, the design is
    wrong, not the operator.
-5. **Solvency by construction.** No epoch may promise more than escrow +
-   released reserve actually held; caps are checked against balances, not
-   projections. The settlement contract's ledger obligations never exceed
-   its ETH holdings (CONTRACT_SPEC invariant 10, inherited).
+5. **Solvency by construction.** No epoch may promise more than escrow
+   actually held (the immutable reserve has no release path); caps are
+   checked against balances, not projections. The settlement contract's
+   ledger obligations never exceed its ETH holdings (CONTRACT_SPEC
+   invariant 10, inherited).
 6. **Replaceable everything except hashes and money.** Frontends,
    indexers, bootstrap lists, relays, even the node implementation are
    parasites/symbiotes that can die and be rewritten. The manifest bytes,
@@ -692,7 +695,7 @@ and the money. It is the highest-risk section in Stage 1: every prior
 section can be buggy and merely waste bandwidth; a bug here pays the
 wrong people irreversibly.
 
-### 6.1 Funding sources (exactly three, no others)
+### 6.1 Funding sources (exactly two, no others)
 
 1. **Stage 1 procurement escrow** — new sponsor deposits into a Stage 1
    escrow contract (terms `PROPOSED` to mirror Stage 0: fee, lock,
@@ -702,19 +705,20 @@ wrong people irreversibly.
    (CONTRACT_SPEC §5.2 anti-stranding rule). Per-artifact escrow funds
    that artifact's jobs up to its balance; it cannot be spent on other
    artifacts.
-2. **BountyReserve successor releases** — the Stage 1 settlement
-   contract is proposed as BountyReserve successor under §6.3's
-   election (bond, quorum, vote-lock, 90-day timelock), after which it
-   may call `release(amount)` ≤ 2% of window-start balance per 30 days.
-   Released ETH funds the *global* reward pool (scarcity-weighted across
-   artifacts, §5.5), because reserve money has no per-artifact sponsor.
-   Until/unless that election passes, Stage 1 runs on procurement
-   escrow alone — the P2P layer must not be hostage to the election,
-   and the election must not be rushed by the P2P layer.
-3. **Procurement spread** — difference between escrow ceiling and clock
+2. **Procurement spread** — difference between escrow ceiling and clock
    clearing price (§5.1), retained per `ECONOMICS.md` §4 and routed by
    Stage 1 contract constants (`PROPOSED` split; must not contradict
    Stage 0 fee splits, which govern Stage 0 fee surfaces only).
+
+**Not a funding source: any reserve.** Genesis has no reserve
+contract: reserve share is 0% and BountyReserve was deleted (Wolf
+rulings 2026-12-18/19 — no voting at all, no successor election,
+vote-lock, bond, timelock, or release path). Seat-sale proceeds split
+35% founder vesting / 65% remainder LiquiditySeeder and protocol fees
+split founder decay / depth remainder, so no stranded treasury exists
+to fund Stage 1. Host seeding pay is a later audited stage, funded by
+its own sponsor escrow, not by a reserve. A successor state would be
+new immutable contracts and voluntary citizen migration.
 
 Not funding sources: MNST issuance (supply fixed, no mint — ever),
 protocol bounty matching (banned, §0.1), founder discretion, AMM skim
@@ -725,10 +729,10 @@ protocol bounty matching (banned, §0.1), founder discretion, AMM skim
 - **Accounting epoch** `PROPOSED` 7 days: service, challenges, and
   audits are scored per epoch; demand `D(A,e)` and net fees are
   attributed per epoch.
-- **Settlement cadence** is bounded by the reserve release window
-  (30 days, `LOCKED` §6.3): reserve-sourced payouts in any 30-day window
-  cannot exceed what `release()` actually delivered in that window.
-  Procurement-escrow payouts may settle per accounting epoch.
+- **Reserve release window:** none. There is no reserve contract in
+  genesis (reserve share 0%, Wolf ruling 2026-12-19), so Stage 1
+  settlement is escrow-funded only and procurement-escrow payouts may
+  settle per accounting epoch.
 - Epoch boundaries are defined by Ethereum block numbers/timestamps in
   the settlement contract constants, not by any node's clock. Boundary
   parameters, once deployed, are immutable; choosing them is a Wolf lock.
@@ -758,12 +762,10 @@ Hard caps applied after scoring, in order, most restrictive wins:
 
 1. `Σ payouts(e) ≤ alpha * netFees(e)`, alpha ≤ 0.15 (`LOCKED` §5.4),
    where `netFees(e)` = net non-recoverable fees generated in epoch *e*.
-2. Reserve-sourced portion `≤ 2% of reserve / epoch` (`LOCKED` §5.4)
-   **and** `≤` ETH actually released to settlement in the trailing
-   30-day window (`LOCKED` §6.3 release cap).
-3. Per-artifact escrow-sourced portion `≤` that artifact's escrow
-   balance; per-job payout `≤` job ceiling.
-4. `Σ payouts(e) ≤` settlement contract ETH balance available for *e*
+2. Per-artifact escrow-sourced portion `≤` that artifact's escrow
+   balance; per-job payout `≤` job ceiling. There is no reserve-sourced
+   portion: no reserve contract exists (reserve share 0%, ruling 2026-12-19).
+3. `Σ payouts(e) ≤` settlement contract ETH balance available for *e*
    (solvency-by-construction; no IOUs).
 
 Rounding: integer wei arithmetic, floor at every division, remainder
@@ -781,7 +783,7 @@ operator's spreadsheet) is inadmissible.
   domains, no cross-replay. `epochId` in the leaf prevents cross-epoch
   proof reuse.
 - Tree: sorted-pair hashing or positional hashing — one rule, pinned in
-  the settlement contract and this spec's successor before deployment
+  the settlement contract and its published spec before deployment
   (`OPEN` choice, must match Huff verifier exactly; differential tests
   against a reference implementation are mandatory).
 - Claim: provider (or anyone, paying only the leaf's address) submits
@@ -817,7 +819,7 @@ claim(epochId, amount, proof)         // §6.4, after finalize
   nodes recomputing an epoch, and the window is the security parameter).
 - Fraud-proof types the contract can objectively verify `PROPOSED` set:
   (a) cap violation — `totalPayout` exceeds a cap computable from
-  on-chain state (§6.3 caps 2–4); (b) duplicate leaf / double-count
+  on-chain state (§6.3 caps 2–3); (b) duplicate leaf / double-count
   within the bundle; (c) leaf paying an address/amount inconsistent
   with bundle contents (bundle leaf + proof vs root); (d) data
   unavailability — bundle not retrievable under a DA challenge game
@@ -862,8 +864,9 @@ Options, none free — this is a named gate, not a detail:
 2. **Checkpoint accumulator**: a Stage 1 contract that anyone cranks to
    record fee totals incrementally from… still needs log access it
    doesn't have. Does not solve it alone.
-3. **Bound by observable quantities**: cap reserve-sourced payouts by
-   released balance (observable) and treat alpha as an accounting rule
+3. **Bound by observable quantities**: cap payouts by escrow and
+   settlement balance (both observable; the immutable reserve has no
+   release path) and treat alpha as an accounting rule
    enforced by challengers recomputing from logs off-chain, with fraud
    proof type (e) implemented as (1) or deferred. Weaker on-chain
    guarantee, honest about it.
@@ -885,17 +888,16 @@ dirty-calldata rules follow CONTRACT_SPEC §7 discipline when built:
 proposeEpoch / challengeEpoch / finalizeEpoch / claim     // §6.5, §6.4
 depositProcurement(artifactId) payable / withdraw...      // §6.1(1), terms TBD
 bond() payable / unbond()                                 // §5.2 provider bonds
-releaseFromReserve(amount)  // crank calling BountyReserve.release()
 views: epochRoot, epochTotal, claimed, escrowOf, bondOf
 events: EpochProposed, EpochChallenged, EpochFinalized, Claimed, ...
 ```
 
 Invariant list for the future contract (extending CONTRACT_SPEC §8):
 obligations ≤ holdings; Σ claimed(e) ≤ totalPayout(e) ≤ caps (§6.3);
-no claim against unfinalized root; no double-claim; reserve releases
-only via §6.3 mechanism; funds move only to leaf addresses, bond
-owners, escrow depositors (their own), or back to pool — nowhere else,
-to no operator, ever.
+no claim against unfinalized root; no double-claim; no reserve release
+path exists (no reserve contract in genesis, ruling 2026-12-19);
+funds move only to leaf addresses, bond owners, escrow depositors
+(their own), or back to pool — nowhere else, to no operator, ever.
 
 ---
 
@@ -914,10 +916,11 @@ ossification posture and adds its own:
   manifest/epoch-bundle hashing is off-chain and versioned (`version`
   field, §2.2); a future hash migration creates new artifactIds and
   leaves old ones verifiable by old rules forever. On-chain, `artifactId`
-  stays opaque bytes32 and payout leaves stay keccak until a successor
-  settlement contract is elected through §6.3's door — the same door
-  that funds Stage 1 can replace it, rate-capped, in public. That is
-  the century escape hatch, and it is deliberately slow.
+  stays opaque bytes32 and payout leaves stay keccak; changing them
+  requires a new immutable settlement contract and voluntary migration.
+  There is no on-chain successor election or reserve release path
+  (Wolf ruling 2026-12-18), so the century escape hatch is contract
+  replacement by citizens, not a privileged upgrade.
 - **No exotic opcodes / dependencies** in settlement Huff (CONTRACT_SPEC
   §11.2): no transient-storage or post-Cancun dependencies unless
   load-bearing; SHA-256 precompile use (if any) is ancient and stable.
@@ -946,8 +949,8 @@ stake MNST, sponsor artifacts, propose epoch roots, operate relays/
 bootstrap/indexers, and observe all public traffic. Cannot break
 SHA-256/keccak/Ed25519, cannot forge Stage 0 state, cannot move funds
 except through contract rules. Goal classes: extract rewards > spend,
-censor/delist artifacts, corrupt data, capture governance of reserve,
-de-anonymize participants, kill liveness.
+censor/delist artifacts, corrupt data, drain reserve funds, de-anonymize
+participants, kill liveness.
 
 | # | Threat | Mitigation in this spec | Residual |
 |---|---|---|---|
@@ -958,14 +961,14 @@ de-anonymize participants, kill liveness.
 | T5 | Eclipse / DHT poisoning | Hash-verify everything; DHT is hints only; multiple bootstrap sources; peer diversity (§3.2–3.4) | Liveness/UX degradation, not corruption or theft |
 | T6 | Gossip spam / DoS | StrictSign, validate-before-forward, per-topic caps/rate limits, peer scoring (§3.3) | Bandwidth cost; local policy can tighten |
 | T7 | Malicious epoch proposer (inflated/self-dealing root) | Permissionless proposal, bond, challenge window, fraud proofs, DA requirement (§6.5–6.6) | Needs ≥1 honest challenger with bundle; §6.7 fee-proof gap named |
-| T8 | Reserve capture via successor election | Stage 0 §6.3: quorum floor, vote-lock, bond, 90d timelock, 2%/30d release cap (`LOCKED`) | Even captured, drain ≤ ~21.5%/yr in public; replacement election can dislodge |
+| T8 | Reserve capture / treasury stranding | No reserve exists to capture: BountyReserve deleted, reserve share 0%, no voting, successor election, quorum, bond, timelock, or release path (Wolf rulings 2026-12-18/19); fee flow splits at source to founder slice + LiquiditySeeder depth | No stranded treasury and no drain path exists to capture |
 | T9 | Censorship pressure on operators/frontends/bootstrap | No admin to pressure; replaceable frontends/bootstrap/relays; hash-floor catalog rebuildable from logs (§1, §3.2, §7) | Individual operators can still be pressured off; protocol routes around |
 | T10 | Manifest/metadata attacks (XSS, path traversal, zip bombs) | Metadata untrusted + escaped; path sanitization; size/count caps (§2.2) | Frontend/implementation bugs; spec'd defenses, test required |
 | T11 | Chunk corruption / poisoning | Leaf + Merkle verification before store/serve/count (§3.6) | None known if verification is actually implemented — test it |
 | T12 | Provider de-anonymization (IP ↔ payout address) | Payout binding is provider's choice; rotate PeerId/payout; no identity registry; relay/Tor use is local policy `OPEN` guidance | Network-layer observers see IPs; spec must not promise anonymity it doesn't provide |
 | T13 | Clock/job front-running, acceptance races | Acceptance = commitment, pay only on proof; ceiling bounded by escrow (§5.1) | Race winners who don't serve earn nothing, risk bond |
 | T14 | Validator/seed manipulation (§5.3) | Seed design `OPEN` for adversarial review; prevrandao bias bounded but nonzero | Must be closed before bonds/payouts depend on it |
-| T15 | Long-term crypto/format rot | Versioned formats, opaque on-chain IDs, successor door (§7) | Migration is slow by design; that is the trade |
+| T15 | Long-term crypto/format rot | Versioned formats, opaque on-chain IDs, new-contract migration (§7) | Migration is slow by design; that is the trade |
 | T16 | Legal/regulatory pressure on the catalog | No delisting function exists to invoke; sponsors/providers act permissionlessly (§5.6) | Participants bear their own legal risk; protocol offers no shield and claims none |
 
 Out of scope for Stage 1: content legality judgments, publisher
@@ -986,8 +989,10 @@ In order; none skippable by enthusiasm:
    drill (§7); home-node bandwidth/CPU measurements for challenge load.
 4. **Settlement contract**: reference implementation, Huff hot paths,
    differential fuzz incl. malformed calldata (CONTRACT_SPEC §7 rules),
-   invariant suite (§6.8), Sepolia rehearsal. Successor election is a
-   separate, later, public process — never bundled with deployment.
+   invariant suite (§6.8), Sepolia rehearsal. No successor election
+   exists (Wolf rulings 2026-12-18/19): there is no reserve contract
+   in genesis, so a future settlement contract is a separate immutable
+   deployment with no access to Stage 0 funds beyond its own escrow.
 5. **Wolf locks**: every `PROPOSED` parameter that becomes immutable
    (epoch length, alpha exact value ≤0.15, multiplier curve, bond ratio,
    challenge window, procurement escrow terms) locked explicitly,

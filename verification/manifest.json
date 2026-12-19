@@ -33,22 +33,22 @@
     },
     {
       "creation": {
-        "bytes": 3120,
-        "sha256_hexfile": "52ccce8a6af3e80c0186168e62afdf3abf3be7461b5ab127e18dea55470d5fd1",
-        "keccak256": "0x8ccbd1e7d8d15914af7b3d45f5411f2974db37c99a6594e131ed7866f89b4c9b"
+        "bytes": 2979,
+        "sha256_hexfile": "d4c294805479f09abc8dde0f8dc7ebada894468737db043443cc6021ca81df20",
+        "keccak256": "0x3e58b69a7f2992a010c01dd9fb663e56a93725b137c9e648f54f222a47a93ebd"
       },
-      "ctor_args": "abi.encode(seatToken, vesting, reserve, seeder, startTime)",
+      "ctor_args": "abi.encode(seatToken, vesting, seeder, startTime)",
       "deploy_name": "SeatAuction",
       "name": "SeatAuction",
       "nonce_index": 1,
       "runtime": {
-        "bytes": 2961,
-        "sha256_hexfile": "36fb2e2274a88881736aa7c8d93d50d4a83bb873bc468c846d55482e26a379bf",
-        "keccak256": "0x8823fc67b2a7b43a4258e2bdc2a9edc468ec4b7757d9a7ba2c56d995c37b94eb",
-        "trailer_bytes": 160,
-        "deployed_bytes": 3121
+        "bytes": 2842,
+        "sha256_hexfile": "5be5ebebfc0b424de43f37d5ac2c079f23f00424ba0b0040ddf1e34ee3b6bca0",
+        "keccak256": "0xa0c373cdc8ea957c746098013550ecd6c07620a82066e4bf9085bbd2cb615e0a",
+        "trailer_bytes": 128,
+        "deployed_bytes": 2970
       },
-      "source_sha256": "e4c98484063045d5740875b5db5f2f575dac4d1cf42e189c03f359afb2fb78ae"
+      "source_sha256": "8b64a460993bb918577bddee086b22ad995b623bc9f51ce0ed345e75d0de82f7"
     },
     {
       "creation": {
@@ -71,22 +71,22 @@
     },
     {
       "creation": {
-        "bytes": 2374,
-        "sha256_hexfile": "c436aa1571891f2afa7d63526eda637ee3efb5a8ab7ec3ebe4a813b2802271f0",
-        "keccak256": "0x4a6e123fb85b57bf626efc55005e615fb37dfb8a2064d7c87c712ec138515546"
+        "bytes": 1873,
+        "sha256_hexfile": "a4e94c4a338a5eb1b1e560a78e1c024631a906d7b5ca302c240887cac09df960",
+        "keccak256": "0xb5fc66988720061db4f7648db85a5616955d6aabed59ed015f57846a019e6764"
       },
-      "ctor_args": "abi.encode(founder, reserve, staking, mdinuTreasury, decayBound0..3)",
+      "ctor_args": "abi.encode(founder, seeder, mdinuTreasury, decayBound0..3)",
       "deploy_name": "FeeRouter",
       "name": "FeeRouter",
       "nonce_index": 3,
       "runtime": {
-        "bytes": 2110,
-        "sha256_hexfile": "751d4225814435dead29473179b655ca1d3d95950b024518b972d694845b6ff1",
-        "keccak256": "0x984a3909cf119ae594cf71f3d54b20a5aaf5e46b86f6500ef8fc32394201e4a8",
-        "trailer_bytes": 256,
-        "deployed_bytes": 2366
+        "bytes": 1634,
+        "sha256_hexfile": "6edbc1d02a637eeea802e11ccdeb5c94ae1d852d859195c44d7a286fdacd0371",
+        "keccak256": "0xcff3fd058144e33644eefbdd454dda5b1a897e96a4c9f7d6271469e85adb253a",
+        "trailer_bytes": 224,
+        "deployed_bytes": 1858
       },
-      "source_sha256": "49c81548acc7adc02716fd04b6b3f6c564fe74dfce89d966e7322ed8ec2bdf28"
+      "source_sha256": "24d84e363e3b6d4b20f7c278416755f77895e0e244e7f01ca858239a41a671f1"
     },
     {
       "creation": {
@@ -108,41 +108,22 @@
       "source_sha256": "4cbde0b18e704bd70c918653aab1f8dd50b87008387ccc6052e2c2b132520c1b"
     },
     {
-      "creation": {
-        "bytes": 4731,
-        "sha256_hexfile": "5bf36c6cf4594afc49610d99edaa5ee297a4bd5478a2c27a80ae61ae4f9875f1",
-        "keccak256": "0x28c1beecd9b5c56ae3233155ad2c8f5eccac17e39660f81af34e70c16221fc3e"
-      },
-      "ctor_args": "abi.encode(seatStaking, feeRouter)",
-      "deploy_name": "BountyReserve",
-      "name": "BountyReserve",
-      "nonce_index": 7,
-      "runtime": {
-        "bytes": 4644,
-        "sha256_hexfile": "40fc0369fbb391bb1e409a0f042d0ef98afd954d80529cc7fdfccd7b64fbcba8",
-        "keccak256": "0xec6d6c4cba310b3615dd35a406e0014d570922f93fb5437458b2b5767293b007",
-        "trailer_bytes": 64,
-        "deployed_bytes": 4708
-      },
-      "source_sha256": "8ba721d4398affb2e97be54ab08ca89be3faeeb8cdd79ce0069c7df12a02cb6b"
-    },
-    {
-      "ctor_args": "abi.encode(seatToken, feeRouter, minStakeWad=0.1e18, bountyReserve)",
+      "ctor_args": "abi.encode(seatToken, minStakeWad=0.1e18)",
       "deploy_name": "SeatStaking",
       "name": "SeatStaking",
       "nonce_index": 6,
       "runtime": {
-        "bytes": 6153,
-        "sha256_hexfile": "61d097b5ce3719adf8dd965a6f75e87cfaecc413fc04b9c84ed89088a8ade796",
-        "keccak256": "0xc6d0be3c540776a6cf8acd380f05544a23c3019548a3a92329a9fd3bcf29c45e",
-        "trailer_bytes": 128,
-        "deployed_bytes": 6281
+        "bytes": 1393,
+        "sha256_hexfile": "b7966c59bf4e27baff1ec4dcf5e58a6df86b1206c2f6b6b87e4635599ef93497",
+        "keccak256": "0x861f6eed1241c2f2be06c83c18f0449f4b75820ef6c0a2fb73a7f82febd4cbcf",
+        "trailer_bytes": 64,
+        "deployed_bytes": 1457
       },
-      "source_sha256": "6332dcfa79b98cd5fe51589858df77ccb95a412b9b092b541ab5f63fbca0524e",
+      "source_sha256": "531f19765a3d8910981cf12c0640c3ea8780b571e45e661c81910713a38b466b",
       "creation": {
-        "bytes": 6287,
-        "sha256_hexfile": "93eb01ddf293eb6ee6202c4d98705ee092bfe530b5c9962aae5afcdd42a2571c",
-        "keccak256": "0x22ecb8895cd8b513c8d39e9381b0fdc7e65cb926b71c400e2a1c10fd267d9614"
+        "bytes": 1483,
+        "sha256_hexfile": "57ed499200056c432bdf94e4355dda85cc8b6755608ae8d9c3fe202b2c276901",
+        "keccak256": "0xb746414c6f421011736c58ca04cca27f4f42e78682c57d8e2d579d1bc0ab633e"
       }
     }
   ],
@@ -154,8 +135,7 @@
     "FeeRouter",
     "FounderVesting",
     "LiquiditySeeder",
-    "SeatStaking",
-    "BountyReserve"
+    "SeatStaking"
   ],
   "pending": [
     {
@@ -163,6 +143,13 @@
       "name": "LiquiditySeeder",
       "nonce_index": 5,
       "note": "Solidity (ref/reference/LiquiditySeeder.sol, solc 0.8.26, optimizer 200 per ref/foundry.toml). Verifies normally on Etherscan/Sourcify; its creation/runtime hashes join CANONICAL.md at freeze via forge artifact, not this Huff gate."
+    },
+    {
+      "deploy_name": "BbsBoard",
+      "kind": "huff-prototype",
+      "name": "BbsBoard",
+      "nonce_index": null,
+      "note": "Huff prototype, NOT deployed (mainnet is a Wolf gate). No runtime template or README hashes until it lands in the deploy order or is explicitly dropped; excluded from the 6-contract genesis reproduction gate."
     }
   ],
   "schema": 1

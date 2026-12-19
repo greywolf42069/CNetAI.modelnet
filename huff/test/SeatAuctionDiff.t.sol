@@ -8,6 +8,10 @@ pragma solidity ^0.8.26;
 // token/sink/ETH balances. Known intentional divergence: revert DATA
 // (reference has reason strings, Huff reverts empty). Success/failure must
 // still match exactly; revert data is NEVER compared.
+//
+// Genesis splits (Wolf ruling 2026-12-19): proceeds split per buy
+// 35% FounderVesting / 65% remainder LiquiditySeeder; reserve share
+// 0% (BountyReserve deleted, no reserve sink or getter).
 
 import "forge-std/Test.sol";
 import "ref/reference/SeatAuction.sol";
@@ -16,7 +20,6 @@ import "ref/reference/SeatToken.sol";
 interface ISeatAuctionMin {
     function seatToken() external view returns (address);
     function vesting() external view returns (address);
-    function reserve() external view returns (address);
     function seeder() external view returns (address);
     function startTime() external view returns (uint64);
     function sold() external view returns (uint256);
@@ -187,10 +190,8 @@ contract SeatAuctionDiffTest is Test {
     MockToken internal refTok;
     MockToken internal huffTok;
     MockReceiver internal refVest;
-    MockReceiver internal refRes;
     MockReceiver internal refSeed;
     MockReceiver internal huffVest;
-    MockReceiver internal huffRes;
     MockReceiver internal huffSeed;
 
     address internal alice = makeAddr("alice");
@@ -229,11 +230,11 @@ contract SeatAuctionDiffTest is Test {
         }
     }
 
-    function _deployHuff(address token, address vest, address res, address seed, uint64 st)
+    function _deployHuff(address token, address vest, address seed, uint64 st)
         internal
         returns (address deployed)
     {
-        return _deployHuffRaw(abi.encode(token, vest, res, seed, st));
+        return _deployHuffRaw(abi.encode(token, vest, seed, st));
     }
 
     /// @dev fresh mocks per side with identical config; inventory INV on each auction.
@@ -242,15 +243,13 @@ contract SeatAuctionDiffTest is Test {
         refTok = new MockToken(xmode, balmode);
         huffTok = new MockToken(xmode, balmode);
         refVest = new MockReceiver();
-        refRes = new MockReceiver();
         refSeed = new MockReceiver();
         huffVest = new MockReceiver();
-        huffRes = new MockReceiver();
         huffSeed = new MockReceiver();
         refA = ISeatAuctionMin(
-            address(new SeatAuction(address(refTok), address(refVest), address(refRes), address(refSeed), st))
+            address(new SeatAuction(address(refTok), address(refVest), address(refSeed), st))
         );
-        address h = _deployHuff(address(huffTok), address(huffVest), address(huffRes), address(huffSeed), st);
+        address h = _deployHuff(address(huffTok), address(huffVest), address(huffSeed), st);
         require(h != address(0), "huff deploy failed");
         huffA = ISeatAuctionMin(h);
         refTok.mint(address(refA), INV);
@@ -277,7 +276,6 @@ contract SeatAuctionDiffTest is Test {
         if (tpc == bytes32(uint256(uint160(address(isHuff ? huffA : refA))))) return bytes32(uint256(0xdead0001));
         if (tpc == bytes32(uint256(uint160(address(isHuff ? huffTok : refTok))))) return bytes32(uint256(0xdead0002));
         if (tpc == bytes32(uint256(uint160(address(isHuff ? huffVest : refVest))))) return bytes32(uint256(0xdead0003));
-        if (tpc == bytes32(uint256(uint160(address(isHuff ? huffRes : refRes))))) return bytes32(uint256(0xdead0004));
         if (tpc == bytes32(uint256(uint160(address(isHuff ? huffSeed : refSeed))))) return bytes32(uint256(0xdead0005));
         return tpc;
     }
@@ -334,14 +332,14 @@ contract SeatAuctionDiffTest is Test {
         // sink ledgers
         assertEq(huffVest.total(), refVest.total(), "vest total");
         assertEq(huffVest.count(), refVest.count(), "vest count");
-        assertEq(huffRes.total(), refRes.total(), "res total");
         assertEq(huffSeed.total(), refSeed.total(), "seed total");
-        // shares must sum exactly: vest+res+seed = totalProceeds
+        // shares must sum exactly: vest (35%) + seed (65% remainder)
+        // = totalProceeds; reserve share is 0%, no third sink
         // (skipped when sinks are EOAs: the mock ledgers receive nothing;
         // the EOA test asserts balance deltas explicitly instead)
         if (!skipSplitAssert) {
-            assertEq(refVest.total() + refRes.total() + refSeed.total(), uint256(refA.totalProceeds()), "ref split sum");
-            assertEq(huffVest.total() + huffRes.total() + huffSeed.total(), uint256(huffA.totalProceeds()), "huff split sum");
+            assertEq(refVest.total() + refSeed.total(), uint256(refA.totalProceeds()), "ref split sum");
+            assertEq(huffVest.total() + huffSeed.total(), uint256(huffA.totalProceeds()), "huff split sum");
         }
         // auction ETH balance (should be zero: exact pushes + refund)
         assertEq(address(huffA).balance, address(refA).balance, "auction eth");
@@ -373,8 +371,11 @@ contract SeatAuctionDiffTest is Test {
         assertEq(huffA.seatToken(), address(huffTok));
         assertEq(refA.vesting(), address(refVest));
         assertEq(huffA.vesting(), address(huffVest));
-        assertEq(refA.reserve(), address(refRes));
-        assertEq(huffA.reserve(), address(huffRes));
+        // reserve share 0%: the old reserve() getter must not exist
+        (bool okResR,) = address(refA).staticcall(abi.encodeWithSignature("reserve()"));
+        (bool okResH,) = address(huffA).staticcall(abi.encodeWithSignature("reserve()"));
+        assertFalse(okResR, "ref reserve() must revert");
+        assertFalse(okResH, "huff reserve() must revert");
         assertEq(refA.seeder(), address(refSeed));
         assertEq(huffA.seeder(), address(huffSeed));
         assertEq(refA.startTime(), START);
@@ -385,9 +386,9 @@ contract SeatAuctionDiffTest is Test {
     }
 
     function test_ctor_codesize() public {
-        // runtime template + 160-byte immutable trailer
+        // runtime template + 128-byte immutable trailer
         bytes memory rt = _parseHex(vm.readFile("SeatAuction.runtime.bin"));
-        assertEq(address(huffA).code.length, rt.length + 160, "runtime+trailer size");
+        assertEq(address(huffA).code.length, rt.length + 128, "runtime+trailer size");
         // trailer must be the suffix of deployed code
         bytes memory deployed = address(huffA).code;
         for (uint256 i = 0; i < rt.length; i++) {
@@ -396,36 +397,33 @@ contract SeatAuctionDiffTest is Test {
     }
 
     function test_ctor_revert_zero_addresses() public {
-        for (uint256 i = 0; i < 4; i++) {
+        for (uint256 i = 0; i < 3; i++) {
             address tok = address(refTok);
             address v = address(refVest);
-            address r = address(refRes);
-            address s = address(refSeed);
+            address sd = address(refSeed);
             if (i == 0) tok = address(0);
             if (i == 1) v = address(0);
-            if (i == 2) r = address(0);
-            if (i == 3) s = address(0);
+            if (i == 2) sd = address(0);
             // reference reverts
             vm.expectRevert();
-            new SeatAuction(tok, v, r, s, START);
+            new SeatAuction(tok, v, sd, START);
             // huff create returns 0
-            address h = _deployHuff(tok, v, r, s, START);
+            address h = _deployHuff(tok, v, sd, START);
             assertEq(h, address(0), "huff ctor should fail");
         }
     }
 
     function test_ctor_revert_dirty_high_bits() public {
         // dirty high bits on an address word: raw args crafted by hand
-        for (uint256 i = 0; i < 4; i++) {
+        for (uint256 i = 0; i < 3; i++) {
             bytes32 dirty = bytes32(uint256(1) << 200); // bit 200 is inside the high 12 bytes (above bit 160)
-            bytes32[5] memory w;
+            bytes32[4] memory w;
             w[0] = bytes32(uint256(uint160(address(refTok))));
             w[1] = bytes32(uint256(uint160(address(refVest))));
-            w[2] = bytes32(uint256(uint160(address(refRes))));
-            w[3] = bytes32(uint256(uint160(address(refSeed))));
-            w[4] = bytes32(uint256(START));
+            w[2] = bytes32(uint256(uint160(address(refSeed))));
+            w[3] = bytes32(uint256(START));
             w[i] = bytes32(uint256(w[i]) | uint256(dirty));
-            bytes memory args = abi.encodePacked(w[0], w[1], w[2], w[3], w[4]);
+            bytes memory args = abi.encodePacked(w[0], w[1], w[2], w[3]);
             // reference reverts on dirty address high bits (abi.decode)
             bytes memory initRef = abi.encodePacked(type(SeatAuction).creationCode, args);
             address deployedRef;
@@ -439,13 +437,12 @@ contract SeatAuctionDiffTest is Test {
     }
 
     function test_ctor_revert_dirty_startTime() public {
-        bytes32[5] memory w;
+        bytes32[4] memory w;
         w[0] = bytes32(uint256(uint160(address(refTok))));
         w[1] = bytes32(uint256(uint160(address(refVest))));
-        w[2] = bytes32(uint256(uint160(address(refRes))));
-        w[3] = bytes32(uint256(uint160(address(refSeed))));
-        w[4] = bytes32(uint256(START) | (uint256(1) << 100)); // dirty bit above uint64
-        bytes memory args = abi.encodePacked(w[0], w[1], w[2], w[3], w[4]);
+        w[2] = bytes32(uint256(uint160(address(refSeed))));
+        w[3] = bytes32(uint256(START) | (uint256(1) << 100)); // dirty bit above uint64
+        bytes memory args = abi.encodePacked(w[0], w[1], w[2], w[3]);
         bytes memory initRef = abi.encodePacked(type(SeatAuction).creationCode, args);
         address deployedRef;
         assembly {
@@ -457,8 +454,8 @@ contract SeatAuctionDiffTest is Test {
     }
 
     function test_ctor_startTime_zero_ok() public {
-        SeatAuction r = new SeatAuction(address(refTok), address(refVest), address(refRes), address(refSeed), 0);
-        address h = _deployHuff(address(huffTok), address(huffVest), address(huffRes), address(huffSeed), 0);
+        SeatAuction r = new SeatAuction(address(refTok), address(refVest), address(refSeed), 0);
+        address h = _deployHuff(address(huffTok), address(huffVest), address(huffSeed), 0);
         assertTrue(h != address(0), "huff start=0 deploy");
         assertEq(r.startTime(), 0);
         assertEq(ISeatAuctionMin(h).startTime(), 0);
@@ -545,6 +542,9 @@ contract SeatAuctionDiffTest is Test {
         assertEq(refA.buyCount(), 1);
         assertEq(uint256(refA.totalProceeds()), cost);
         assertEq(refTok.rawBal(alice), q, "buyer seats");
+        // genesis split: 35% vesting / 65% remainder seeder, reserve 0%
+        assertEq(refVest.total(), (cost * 35) / 100, "vesting 35%");
+        assertEq(refSeed.total(), cost - (cost * 35) / 100, "seeder 65% remainder");
     }
 
     function test_buy_overpay_refund() public {
@@ -555,7 +555,7 @@ contract SeatAuctionDiffTest is Test {
         bool ok = _bothValue(alice, _buyData(q, cost, block.timestamp), pay);
         assertTrue(ok);
         // refund returns excess; buyer net spend == cost + gas(zero basefee in tests)
-        assertEq(refVest.total() + refRes.total() + refSeed.total(), cost, "sinks got cost");
+        assertEq(refVest.total() + refSeed.total(), cost, "sinks got cost");
     }
 
     function test_buy_dust_quantity_split_exact() public {
@@ -564,7 +564,7 @@ contract SeatAuctionDiffTest is Test {
         bool ok = _bothValue(alice, _buyData(q, cost, block.timestamp), cost);
         assertTrue(ok);
         // shares sum to cost exactly even for dust
-        assertEq(refVest.total() + refRes.total() + refSeed.total(), cost, "dust split exact");
+        assertEq(refVest.total() + refSeed.total(), cost, "dust split exact");
     }
 
     function test_buy_maxCost_equal_ok_deadline_now_ok() public {
@@ -688,16 +688,14 @@ contract SeatAuctionDiffTest is Test {
         // token with no code: balanceOf empty success -> bounded-read revert both
         vm.warp(START);
         refVest = new MockReceiver();
-        refRes = new MockReceiver();
         refSeed = new MockReceiver();
         huffVest = new MockReceiver();
-        huffRes = new MockReceiver();
         huffSeed = new MockReceiver();
         address eoaT = makeAddr("eoaToken");
         refA = ISeatAuctionMin(
-            address(new SeatAuction(eoaT, address(refVest), address(refRes), address(refSeed), START))
+            address(new SeatAuction(eoaT, address(refVest), address(refSeed), START))
         );
-        address h = _deployHuff(eoaT, address(huffVest), address(huffRes), address(huffSeed), START);
+        address h = _deployHuff(eoaT, address(huffVest), address(huffSeed), START);
         huffA = ISeatAuctionMin(h);
         uint256 q = 1e18;
         _bothValue(alice, _buyData(q, type(uint256).max, block.timestamp), 1 ether);
@@ -709,17 +707,13 @@ contract SeatAuctionDiffTest is Test {
     function test_sink_revert_failures() public {
         uint256 q = 1e18;
         uint256 cost = refA.quote(q);
-        for (uint256 i = 0; i < 3; i++) {
+        for (uint256 i = 0; i < 2; i++) {
             _redeploy(0, 0);
             if (i == 0) {
                 refVest.setRevert(true);
                 huffVest.setRevert(true);
             }
             if (i == 1) {
-                refRes.setRevert(true);
-                huffRes.setRevert(true);
-            }
-            if (i == 2) {
                 refSeed.setRevert(true);
                 huffSeed.setRevert(true);
             }
@@ -735,26 +729,23 @@ contract SeatAuctionDiffTest is Test {
         refTok = new MockToken(0, 0);
         huffTok = new MockToken(0, 0);
         address ev = makeAddr("eoaVest");
-        address er = makeAddr("eoaRes");
         address es = makeAddr("eoaSeed");
         skipSplitAssert = true;
-        refA = ISeatAuctionMin(address(new SeatAuction(address(refTok), ev, er, es, START)));
-        address h = _deployHuff(address(huffTok), ev, er, es, START);
+        refA = ISeatAuctionMin(address(new SeatAuction(address(refTok), ev, es, START)));
+        address h = _deployHuff(address(huffTok), ev, es, START);
         huffA = ISeatAuctionMin(h);
         refTok.mint(address(refA), INV);
         huffTok.mint(address(huffA), INV);
         uint256 q = 2e18;
         uint256 cost = refA.quote(q);
         uint256 v0 = ev.balance;
-        uint256 r0 = er.balance;
         uint256 s0 = es.balance;
         bool ok = _bothValue(alice, _buyData(q, type(uint256).max, block.timestamp), cost);
         assertTrue(ok, "EOA sinks succeed");
         // each side paid the same sinks (shared addresses): total gain = 2x cost
         uint256 fs = (cost * 35) / 100;
-        assertEq(ev.balance - v0, 2 * fs, "vesting share x2 sides");
-        assertEq(er.balance - r0, 2 * fs, "reserve share x2 sides");
-        assertEq(es.balance - s0, 2 * (cost - 2 * fs), "seeder remainder x2 sides");
+        assertEq(ev.balance - v0, 2 * fs, "vesting 35% x2 sides");
+        assertEq(es.balance - s0, 2 * (cost - fs), "seeder 65% remainder x2 sides");
     }
 
     // ---- 7. reentrancy ---------------------------------------------------------
@@ -886,7 +877,6 @@ contract SeatAuctionDiffTest is Test {
     function test_e2e_real_seattoken() public {
         // real reference SeatToken on both sides; auction gets the 742e18 allocation
         address vest = makeAddr("e2eVest");
-        address res = makeAddr("e2eRes");
         address seed = makeAddr("e2eSeed");
         // predict auction addresses: ref and huff deployed after token.
         // simplest: deploy token with a placeholder then mint? SeatToken ctor
@@ -896,14 +886,14 @@ contract SeatAuctionDiffTest is Test {
         address refAuctionPredicted = vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 1);
         SeatToken rtok = new SeatToken(refAuctionPredicted, vest, seed, 222e18);
         refA = ISeatAuctionMin(
-            address(new SeatAuction(address(rtok), vest, res, seed, START))
+            address(new SeatAuction(address(rtok), vest, seed, START))
         );
         require(address(refA) == refAuctionPredicted, "ref prediction");
         // huff side: separate token, auction address = create result unknown upfront;
         // use a second predicted pair the same way (nonce advanced).
         address huffAuctionPredicted = vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 1);
         SeatToken htok = new SeatToken(huffAuctionPredicted, vest, seed, 222e18);
-        address h = _deployHuff(address(htok), vest, res, seed, START);
+        address h = _deployHuff(address(htok), vest, seed, START);
         require(h == huffAuctionPredicted, "huff prediction");
         huffA = ISeatAuctionMin(h);
         skipSplitAssert = true; // sinks are plain EOAs, not the tracked mocks:

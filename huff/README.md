@@ -5,6 +5,12 @@ see TOOLCHAIN.md; install via `./setup-toolchain.sh` (idempotent, pinned
 URL + sha256). Rebuild any contract with:
 `hnc <Contract>.huff -b -e cancun` (creation) / `-r` (runtime).
 Local recompile of SeatToken verified byte-identical 2026-12-12.
+Genesis set after Wolf rulings 2026-12-18/19 is six Huff contracts
+(SeatToken, FeeRouter, SeatAuction, SponsorshipEscrow,
+FounderVesting, SeatStaking) plus Solidity LiquiditySeeder;
+BountyReserve is deleted. Differential suite 2026-12-19: 218/218
+pass (210 genesis + 8 BbsBoard prototype). Per-contract counts in
+older sections below are dated lane results.
 
 ## SeatToken (MNST) — first Huff contract, 2026-12-12
 
@@ -42,92 +48,92 @@ allowances. Known intentional divergence: revert data (reference has
 reason strings, Huff reverts empty). Allowance slot follows spec §3.1
 literal formula (owner outer), differing from Solidity nested layout.
 
-## FeeRouter — second Huff contract, 2026-12-12
+## FeeRouter — second Huff contract, 2026-12-12; genesis splits 2026-12-19
 
-Decay split X/(80-X)/20 (X = 40/25/15/10/5 on constructor-pinned
-anniversary bounds), MDINU pick 1071 bps of the founder slice to
-`mdinuClaimable` (slot 0x03, pull `claimMdinu()`), founder pull-claim,
-reserve/staking pushed, staking held in `stakingAccrued` when no
-stakers or dust (< 2,592,000 wei), `pendingFees` internal ledger
-(slot 0x02, forced ETH inert until `sweepSurplus()`). Storage layout
-spec §3.4 (slot 0x00 founderClaimable; 0x01 stakingAccrued |
-lastDistribute<<128; 0x02 pendingFees; 0x03 mdinuClaimable) —
-note Solidity reference packs differently ("Solidity approximates").
-Immutables (founder/reserve/staking/mdinuTreasury/decayBound0-3) are
-bytecode constants: constructor validates the 8-word args appended to
-creation code and returns MAIN ++ args256 as deployed code; runtime
-loads them from the trailer via codecopy. Authored by omp (Devin
-SWE-2.1) on Google Cloud Shell over 3 briefs (implement, differential
-tests, 2 fix rounds); lane report in REPORT.md.
-Local recompile verified byte-identical 2026-12-12.
+Decay split founder X% / depth (100-X)% remainder (X = 40/25/15/10/5
+on constructor-pinned Dec-25 anniversary bounds, never raisable),
+MDINU pick 1071 bps (10.71%) of the founder slice to `mdinuClaimable`
+(slot 0x02, pull `claimMdinu()`), founder remainder pull-claimable
+(`founderClaimable`, slot 0x00 low128 with `lastDistribute` above it),
+depth remainder pushed to LiquiditySeeder `receive()` on every
+`distribute()` crank. Reserve share 0% and staking reward share 0%
+(Wolf rulings 2026-12-18/19: no voting at all, BountyReserve deleted,
+pure staking earns zero); there is no reserve/staking immutable, no
+`stakingAccrued` ledger, and no hold/dust delivery path. `pendingFees`
+is the internal ledger (slot 0x01, forced ETH inert until
+`sweepSurplus()` joins it to the next split). Exactness:
+founderGross + depth == pendingFees to the wei, depth absorbs
+rounding dust. Immutables (founder/seeder/mdinuTreasury/decayBound0-3)
+are bytecode constants: constructor validates the 7-word args appended
+to creation code and returns MAIN ++ args224 as deployed code; runtime
+loads them from the trailer via codecopy.
 
 - Source: `FeeRouter.huff`
-  sha256 `49c81548acc7adc02716fd04b6b3f6c564fe74dfce89d966e7322ed8ec2bdf28`
-- Creation bytecode: `FeeRouter.creation.bin`, 2374 bytes
-  sha256 `c436aa1571891f2afa7d63526eda637ee3efb5a8ab7ec3ebe4a813b2802271f0`
-  keccak256 `0x4a6e123fb85b57bf626efc55005e615fb37dfb8a2064d7c87c712ec138515546`
-- Runtime template: `FeeRouter.runtime.bin`, 2110 bytes (MAIN only;
-  deployed code = template ++ 256-byte immutable trailer = 2366 bytes.
-  `hnc -r` refuses ctor-returns-own-bytecode, so the template was
-  compiled from a ctor-stripped copy and verified as creation suffix.)
-  sha256 `751d4225814435dead29473179b655ca1d3d95950b024518b972d694845b6ff1`
-  keccak256 `0x984a3909cf119ae594cf71f3d54b20a5aaf5e46b86f6500ef8fc32394201e4a8`
+  sha256 `24d84e363e3b6d4b20f7c278416755f77895e0e244e7f01ca858239a41a671f1`
+- Creation bytecode: `FeeRouter.creation.bin`, 1873 bytes
+  sha256 `a4e94c4a338a5eb1b1e560a78e1c024631a906d7b5ca302c240887cac09df960`
+  keccak256 `0xb5fc66988720061db4f7648db85a5616955d6aabed59ed015f57846a019e6764`
+  (sha256 of the hex text file; keccak256 of the decoded binary bytes)
+- Runtime template: `FeeRouter.runtime.bin`, 1634 bytes
+  (MAIN only; deployed code = template ++ 224-byte immutable trailer = 1858 bytes. `hnc -r` refuses ctor-returns-own-bytecode, so the template is verified as the exact creation suffix)
+  sha256 `6edbc1d02a637eeea802e11ccdeb5c94ae1d852d859195c44d7a286fdacd0371`
+  keccak256 `0xcff3fd058144e33644eefbdd454dda5b1a897e96a4c9f7d6271469e85adb253a`
 - Constructor args appended to creation code:
-  `abi.encode(founder, reserve, staking, mdinuTreasury, decayBound0..3)`
-  (8 words; bounds strictly ascending, bound0 > 0).
+  `abi.encode(founder, seeder, mdinuTreasury, decayBound0..3)`
+  (7 words; addresses clean+nonzero, bounds strictly ascending,
+  bound0 > 0).
 
 Differential tests vs `../ref/reference/FeeRouter.sol`:
-`forge test --match-contract FeeRouterDiffTest` — 36/36 pass
-(2026-12-12), incl. exact split at every decay tier (100 ETH:
-35.716/4.284/40/20 at X=40 … 4.4645/0.5355/75/20 at X=5),
-hold/redeliver, dust boundary, claims, forced-ETH sweep, push-failure
-rollback, EOA siblings, 6 reentrancy scenarios, malformed calldata,
-uint128 truncation/overflow edges, fuzz split+sequence (1000 runs
-verified). Same inputs => same success/failure, returndata, logs,
-getter state, balances, mock counters; Huff raw slots asserted
-against §3.4 layout. Known intentional divergence: revert data
-(reference reason strings/panics, Huff empty — except totalStaked /
-notifyReward failures, which bubble returndata like the reference).
+`forge test --match-contract FeeRouterDiffTest` — 32/32 pass
+(2026-12-19), incl. exact split at
+every decay tier (100 ETH: founder 35.716 / MDINU 4.284 / depth 60 at
+X=40, through founder 4.4645 / MDINU 0.5355 / depth 95 at X=5),
+claims, forced-ETH sweep, seeder push-failure rollback, EOA siblings,
+reentrancy scenarios, malformed calldata, uint128 truncation/overflow
+edges, fuzz split+sequence. Same inputs => same success/failure,
+returndata, logs, getter state, balances, mock counters; Huff raw
+slots asserted against the layout above. Known intentional divergence:
+revert data (reference reason strings, Huff empty).
 
-## SeatAuction — third Huff contract, 2026-12-12
+## SeatAuction — third Huff contract, 2026-12-12; genesis splits 2026-12-19
 
 Linear-multiplier VRGDA seat sale: integral pricing over the
 piecewise-linear multiplier schedule (floor 0.1x / cap 10x, target
 0.222 ETH, emission 5/day, slope 0.02, sensitivity 4e15), inventory =
-token balance (742 MNST production allocation), proceeds split
-35/35/30-remainder per buy, excess refunded last, strict CEI.
+token balance (742 MNST production allocation), proceeds split per
+buy 35% FounderVesting / 65% remainder LiquiditySeeder (remainder
+absorbs rounding dust; reserve share 0%, BountyReserve deleted —
+Wolf ruling 2026-12-19), excess refunded last, strict CEI.
 Storage spec §3.2 (slot 0x00 soldWad | startTime<<128; slot 0x01
 totalProceeds | buyCount<<128). Immutables (seatToken/vesting/
-reserve/seeder/startTime) are a 160-byte bytecode trailer, FeeRouter
-convention. Authored by omp (Devin SWE-2.1) on Google Cloud Shell;
-two VM recycles mid-lane, state checkpointed in $HOME; fix rounds
-driven by forge differential traces (stack-underflow class bugs in
-the buy interaction phase). Lane report in REPORT.md.
-Local recompile verified byte-identical 2026-12-12.
+seeder/startTime) are a 128-byte bytecode trailer, FeeRouter
+convention.
 
 - Source: `SeatAuction.huff`
-  sha256 `e4c98484063045d5740875b5db5f2f575dac4d1cf42e189c03f359afb2fb78ae`
-- Creation bytecode: `SeatAuction.creation.bin`, 3120 bytes
-  sha256 `52ccce8a6af3e80c0186168e62afdf3abf3be7461b5ab127e18dea55470d5fd1`
-  keccak256 `0x8ccbd1e7d8d15914af7b3d45f5411f2974db37c99a6594e131ed7866f89b4c9b`
-- Runtime template: `SeatAuction.runtime.bin`, 2961 bytes (MAIN only;
-  deployed code = template ++ 160-byte immutable trailer = 3121 bytes)
-  sha256 `36fb2e2274a88881736aa7c8d93d50d4a83bb873bc468c846d55482e26a379bf`
-  keccak256 `0x8823fc67b2a7b43a4258e2bdc2a9edc468ec4b7757d9a7ba2c56d995c37b94eb`
+  sha256 `8b64a460993bb918577bddee086b22ad995b623bc9f51ce0ed345e75d0de82f7`
+- Creation bytecode: `SeatAuction.creation.bin`, 2979 bytes
+  sha256 `d4c294805479f09abc8dde0f8dc7ebada894468737db043443cc6021ca81df20`
+  keccak256 `0x3e58b69a7f2992a010c01dd9fb663e56a93725b137c9e648f54f222a47a93ebd`
+  (sha256 of the hex text file; keccak256 of the decoded binary bytes)
+- Runtime template: `SeatAuction.runtime.bin`, 2842 bytes
+  (MAIN only; deployed code = template ++ 128-byte immutable trailer = 2970 bytes)
+  sha256 `5be5ebebfc0b424de43f37d5ac2c079f23f00424ba0b0040ddf1e34ee3b6bca0`
+  keccak256 `0xa0c373cdc8ea957c746098013550ecd6c07620a82066e4bf9085bbd2cb615e0a`
 - Constructor args appended to creation code:
-  `abi.encode(seatToken, vesting, reserve, seeder, startTime)`
-  (5 words; addresses clean+nonzero, startTime clean uint64).
+  `abi.encode(seatToken, vesting, seeder, startTime)`
+  (4 words; addresses clean+nonzero, startTime clean uint64).
 
 Differential tests vs `../ref/reference/SeatAuction.sol`:
 `forge test --match-contract SeatAuctionDiffTest` — 32/32 pass
-(2026-12-12), incl. quote/spot tables across floor/linear/cap
-segments, domain edges, buy exact/overpay/dust/drain, hostile-token
-matrix (bounded returndata, custody balance-delta), sink failures,
-reentrancy, real-SeatToken end-to-end, fuzz quote/buy/sequence
-(1000 runs verified). Full huff suite 85/85. Same inputs => same
-success/failure, returndata, logs, getter state, balances; Huff raw
-slots asserted against §3.2 layout. Known intentional divergence:
-revert data (reference reason strings, Huff empty).
+(2026-12-19), incl. quote/spot
+tables across floor/linear/cap segments, domain edges, buy
+exact/overpay/dust/drain with the 35/65-remainder split asserted to
+the wei, hostile-token matrix (bounded returndata, custody
+balance-delta), sink failures, reentrancy, real-SeatToken end-to-end,
+fuzz quote/buy/sequence. Same inputs => same success/failure,
+returndata, logs, getter state, balances; Huff raw slots asserted
+against §3.2 layout. Known intentional divergence: revert data
+(reference reason strings, Huff empty).
 
 ## SponsorshipEscrow — fourth Huff contract, 2026-12-12
 
@@ -167,64 +173,17 @@ fuzz sponsor/sequence (1000 runs verified). Full huff suite 139/139.
 Known intentional divergence: revert data (reference strings, Huff
 empty).
 
-## BountyReserve — fifth Huff contract, 2026-12-12; SR-1..4 hardening 2026-12-13
+## BountyReserve — deleted from genesis, 2026-12-19
 
-ETH bounty reserve with successor mechanism (spec §3.7/§6.3):
-receive() ledger, surplus sweep to FeeRouter, successor election.
-HARDENED 2026-12-13 (SECURITY_REVIEW_DEC13 SR-1..4, reference
-5877b5f): proposeSuccessor is payable with an escalating bond
-(>= currentBond(): base 0.222 ETH doubling per consecutive
-sub-quorum failure, cap 16x, excess refundable via pull claimBond,
-trunc128 excess cast replicated) and auto-settles an expired prior
-election in-call (sub-quorum dies at vote-window end, bond slashed
-to reserve; quorum-met unfinalized bond refundable);
-settleExpiredElection() crank; quorum = max(ceil(20% of snapshot),
-53.55e18 floor); voteSuccessor writes voteLock packed
-amount|unlock (max-merge, unlock = voteStart+28d, enforced by
-SeatStaking via lockedWeight) — NO voters array, tally exact,
-effectiveTally/finalize make no staking calls; finalize in
-[voteStart+14d, +28d), bond refundable, failedElections reset;
-sweepSurplus excludes bond + pending-refund obligations; 90-day
-timelock, successor release capped at 2% of window-start balance
-per rolling 30d window. Events incl. BondSlashed/BondRefundable/
-BondClaimed. High-level staking calls (propose totalStaked, vote
-staked) replicate Solidity semantics: extcodesize==0 reverts,
-callee revert data bubbled verbatim, short/dirty uint128 returns
-revert, extra returndata ignored. Storage §3.7 slots 0x00-0x08,
-voted base 0x05, bondRefunds base 0x09, voteLock base 0x0A.
-Immutables (seatStaking/feeRouter) are a 64-byte bytecode trailer.
-Hardening authored by omp (Devin SWE-2.1) on Google Cloud Shell,
-single lane; py-evm smoke harness 73/73 on gshell. Lane report in
-REPORT.md. Local recompile verified byte-identical 2026-12-13.
-
-- Source: `BountyReserve.huff`
-  sha256 `8ba721d4398affb2e97be54ab08ca89be3faeeb8cdd79ce0069c7df12a02cb6b`
-- Creation bytecode: `BountyReserve.creation.bin`, 4731 bytes
-  sha256 `5bf36c6cf4594afc49610d99edaa5ee297a4bd5478a2c27a80ae61ae4f9875f1`
-  keccak256 `0x28c1beecd9b5c56ae3233155ad2c8f5eccac17e39660f81af34e70c16221fc3e`
-- Runtime template: `BountyReserve.runtime.bin`, 4644 bytes
-  (MAIN only; deployed = template ++ 64-byte trailer = 4708 bytes)
-  sha256 `40fc0369fbb391bb1e409a0f042d0ef98afd954d80529cc7fdfccd7b64fbcba8`
-  keccak256 `0xec6d6c4cba310b3615dd35a406e0014d570922f93fb5437458b2b5767293b007`
-- Constructor args appended to creation code:
-  `abi.encode(seatStaking, feeRouter)` (clean + nonzero).
-
-Differential tests vs `../ref/reference/BountyReserve.sol`:
-`forge test --match-contract BountyReserveDiffTest` — 77/77 pass
-(2026-12-13), incl. pct/floor quorum exact and -1wei, dust-snapshot
-rescue, bond gates/excess/trunc128 cast, escalation ladder to 16x
-cap + finalize reset, auto-settle displacement (slash + in-call
-doubled bond; quorum-met refundable at 28d), settle guards,
-claimBond reverting/reentrant proposer, vote-lock max-merge +
-expiry reset + unstake-lock simulation via mock staking
-(lockedWeight-enforcing unstake), exact tally under post-vote
-stake moves, sweep obligations exact-to-the-wei, hostile staking
-matrix (bubble data compared; finalize/effectiveTally now succeed
-under hostile modes — no staking calls), voters selector removed,
-raw slot 0x00-0x08 + mapping-slot packing assertions, fuzz
-election/sequence (1000 runs verified). Known intentional
-divergence: revert data (reference reason strings, Huff empty),
-except bubbled staking-callee returndata, which matches verbatim.
+There is no BountyReserve contract. Wolf ruling 2026-12-18 removed
+voting at all, and the 2026-12-19 genesis splits ruling deleted the
+reserve itself: reserve share 0% of seat-sale proceeds and protocol
+fees, no endowment, no stranded treasury. The former source,
+bytecode, and differential test were removed with it; seat-sale
+proceeds now split 35% FounderVesting / 65% remainder
+LiquiditySeeder and FeeRouter depth remainder goes to
+LiquiditySeeder. The genesis Huff set is the other six contracts in
+this file (BbsBoard remains an undeployed prototype).
 
 ## FounderVesting — sixth Huff contract, 2026-12-13
 
@@ -273,50 +232,44 @@ suite 238/238. Known intentional divergence: revert data (reference
 reason strings/panics, Huff empty), except bubbled token-callee
 returndata, which matches verbatim.
 
-## SeatStaking — hardening lane, 2026-12-13
+## SeatStaking — hardening lane, 2026-12-13; custody-only 2026-12-19
 
-Synthetix reward-per-token accumulator with a 30-day ETH drip (§3.6/§9.7),
-hardened 2026-12-13: vote-lock unstake (SR-1) via BountyReserve
-`lockedWeight`, drip pause while empty (SR-5), slot 0x06
-`totalNotified | totalClaimed<<128` sweep ledger + `sweepSurplus()` to
-feeRouter. Immutables (seatToken/feeRouter/minStakeWad/bountyReserve) are a
-128-byte bytecode trailer: constructor validates all four words (addresses
-clean-160 nonzero, minStakeWad == 0.1e18 exact, callvalue reverts), writes
-no storage, returns MAIN ++ args128; circular sibling address resolved at
-deploy by CREATE nonce-map prediction. Authored by omp (Devin SWE-2.1);
-lane report in REPORT-omp.md.
+Plain custody stake/unstake and nothing else (Wolf rulings
+2026-12-18/19): locking MNST alone earns zero. There is no reward
+accumulator, no drip, no claim, no ETH path, no voting, and no
+BountyReserve (deleted from genesis). The contract remains only for
+forum gating and future host-pay multiplier accounting (staked
+balances and totalStaked snapshots); host payroll is not in genesis
+and ships later after audit as its own stage. No lockup of any kind:
+unstake never consults any oracle. Storage: slot 0x00 `totalStaked`
+uint128; mapping `staked` at keccak256(addr, 0x01) -> uint128.
+Immutables (seatToken/minStakeWad) are a 64-byte bytecode trailer:
+constructor validates both words (seatToken clean-160 nonzero,
+minStakeWad == 0.1e18 exact, callvalue reverts), writes no storage,
+returns MAIN ++ args64.
 
 - Source: `SeatStaking.huff`
-  sha256 `6332dcfa79b98cd5fe51589858df77ccb95a412b9b092b541ab5f63fbca0524e`
-- Creation bytecode: `SeatStaking.creation.bin`, 6287 bytes
-  sha256 `93eb01ddf293eb6ee6202c4d98705ee092bfe530b5c9962aae5afcdd42a2571c`
-  keccak256 `0x22ecb8895cd8b513c8d39e9381b0fdc7e65cb926b71c400e2a1c10fd267d9614`
+  sha256 `531f19765a3d8910981cf12c0640c3ea8780b571e45e661c81910713a38b466b`
+- Creation bytecode: `SeatStaking.creation.bin`, 1483 bytes
+  sha256 `57ed499200056c432bdf94e4355dda85cc8b6755608ae8d9c3fe202b2c276901`
+  keccak256 `0xb746414c6f421011736c58ca04cca27f4f42e78682c57d8e2d579d1bc0ab633e`
   (sha256 of the hex text file; keccak256 of the decoded binary bytes)
-- Runtime bytecode: `SeatStaking.runtime.bin`, 6153 bytes — MAIN template
-  (deployed runtime is template ++ 128-byte args trailer; `hnc -r` cannot
-  emit it since the constructor returns its own bytecode, so this file is
-  the template compiled from a ctor-stripped copy — it is embedded verbatim
-  in the creation code at byte offset 134)
-  sha256 `61d097b5ce3719adf8dd965a6f75e87cfaecc413fc04b9c84ed89088a8ade796`
-  keccak256 `0xc6d0be3c540776a6cf8acd380f05544a23c3019548a3a92329a9fd3bcf29c45e`
+- Runtime template: `SeatStaking.runtime.bin`, 1393 bytes
+  (MAIN template; deployed runtime is template ++ 64-byte args trailer = 1457 bytes; `hnc -r` cannot emit it since the constructor returns its own bytecode, so this file is the template verified as the exact creation suffix)
+  sha256 `b7966c59bf4e27baff1ec4dcf5e58a6df86b1206c2f6b6b87e4635599ef93497`
+  keccak256 `0x861f6eed1241c2f2be06c83c18f0449f4b75820ef6c0a2fb73a7f82febd4cbcf`
 - Constructor args appended to creation code:
-  `abi.encode(seatToken, feeRouter, minStakeWad, bountyReserve)` — 128
-  bytes, minStake LOCKED 0.1e18 (Wolf 2026-12-12): constructor reverts
-  (empty data) unless exactly equal, exactly like the reference.
+  `abi.encode(seatToken, minStakeWad)` — 64 bytes, minStake LOCKED
+  0.1e18 (Wolf 2026-12-12): constructor reverts (empty data) unless
+  exactly equal, exactly like the reference.
 
 Differential tests vs `../ref/reference/SeatStaking.sol`:
-`forge test` — orchestrator-run locally 2026-12-13: **66/66 pass**,
-both fuzz suites (op-sequence + single-cycle-exact) at 1000 runs.
-Coverage includes the 4-arg constructor matrix, vote-lock (locked /
-exact-boundary / excess / unlock timing / check-before-settle, hostile
-reserve bubble/short/extra/EOA), drip-pause periodFinish shift and
-roll-forward, sweep ledger + sweepSurplus (reverting + reentrant
-feeRouter), and the Huff+Huff circular nonce-map integration with
-BountyReserve (propose/vote/finalize, lock to voteStart+28d). Local hnc
-recompile of creation bytecode verified byte-identical 2026-12-13;
-runtime template embedded verbatim in creation at byte offset 134
-(6287 = 134 + 6153). py-evm smoke harness 81/81. Same inputs => same
+`forge test --match-contract SeatStakingDiffTest` — 31/31 pass
+(2026-12-19) — covers the 2-arg
+constructor matrix, stake/unstake custody and balance-delta checks,
+min-stake and uint128 edges, canonical calldata, hostile-token
+matrix, fuzz op-sequences, and explicit regressions that no reward,
+drip, claim, voting, or reserve surface exists. Same inputs => same
 success/failure, returndata, logs, balances. Known intentional
 divergence: revert data (reference has reason strings/panics, Huff
-reverts empty), EXCEPT bubbled callee revert data which matches
-verbatim.
+reverts empty).

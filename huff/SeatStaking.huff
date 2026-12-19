@@ -1,103 +1,52 @@
 // SPDX-License-Identifier: MIT
 // SeatStaking — Huff implementation.
-// Matches SeatStaking.sol reference semantics exactly (spec §3.6 slots,
-// §7 surface, §9.4 flash-stake defense, §9.7 century-proof accumulator).
-// Locked parameters (Wolf 2026-12-12): MIN_STAKE 0.1e18 exact-equality
-// ctor guard; rewardPerTokenStored uint256 own slot; rewardRate UNSCALED
-// wei/sec uint128; DRIP_DURATION 2,592,000 s baked; RPT_SCALE 1e18.
+// Wolf rulings 2026-12-18 and 2026-12-19: locking MNST earns nothing.
+// No rewards, no drip, no claim, no ETH path, no voting, no BountyReserve.
+// Remains only for forum gating and future host-pay multiplier accounting.
+// Matches SeatStaking.sol reference exactly.
 //
 // Stack notation in comments: [top, second, ...]. dup1 = top.
-// EVM op operand order (a = top, b = second) — VERIFIED EMPIRICALLY on
-// py-evm this lane:
-//   sub -> a-b, lt -> a<b, gt -> a>b, div -> a/b, shl -> b<<a, shr -> b>>a
+// EVM op operand order (a = top, b = second):
+//   sub -> a-b, lt -> a<b, gt -> a>b, shl -> b<<a, shr -> b>>a
 //   sstore pops [key(top), value]; mstore pops [offset(top), value]
 //   logN pops [memOffset(top), size, topic0, ...]
-//   jumpi pops [dest(top), cond], jumps iff cond != 0 — the cond IS
-//     CONSUMED (vesting-lane bug class #1); originals must be duped first.
+//   jumpi pops [dest(top), cond]
 //   call pops [gas(top), addr, value, argsOff, argsSize, retOff, retSize]
 //   staticcall pops [gas(top), addr, argsOff, argsSize, retOff, retSize]
-//   returndatacopy pops [memOff(top), rdOff, size]
-//   codecopy pops [memOff(top), codeOff, size]
-//   keccak256 pops [memOff(top), size]
 //
-// Immutables (bytecode trailer, 128 bytes): word 0 = seatToken,
-// word 1 = feeRouter, word 2 = minStakeWad, word 3 = bountyReserve.
-// In DEPLOYED code, word i sits at code offset (codesize - 128 + 32*i).
-// Constructor validates (seatToken/feeRouter/bountyReserve clean 160-bit
-// nonzero; minStakeWad == 0.1e18 exactly as a 256-bit word), writes NO
-// storage, returns MAIN ++ args128.
-// Hardening 2026-12-13: vote-lock unstake (SR-1), drip pause in SETTLE
-// (SR-5), slot 0x06 totalNotified|totalClaimed sweep ledger + sweepSurplus.
+// Immutables (bytecode trailer, 64 bytes): word 0 = seatToken,
+// word 1 = minStakeWad. In DEPLOYED code word i sits at
+// code offset (codesize - 64 + 32*i). Constructor validates seatToken
+// clean 160-bit nonzero and minStakeWad == 0.1e18 exactly; writes no
+// storage; returns MAIN ++ args64.
 //
-// Storage layout (spec §3.6, normative; LSB-first, spare bits zero):
+// Storage layout:
 //   slot 0x00: totalStaked uint128
-//   slot 0x01: rewardPerTokenStored uint256 (OWN SLOT — never packed,
-//              never masked mid-computation)
-//   slot 0x02: periodFinish uint64 (bits 0-63) | rewardRate uint128
-//              (bits 64-191) | lastUpdateTime uint64 (bits 192-255)
-//   staked:   keccak256(addrWord || 0x03) -> uint128
-//   userRPT:  keccak256(addrWord || 0x04) -> uint256
-//   rewards:  keccak256(addrWord || 0x05) -> uint128
-//   slot 0x06: totalNotified uint128 (bits 0-127) | totalClaimed uint128
-//              (bits 128-255) — sweep ledger (SR-5)
-//
-// Memory map (runtime):
-//   0x00-0x43 : sha3 preimage scratch (mapping slots) + external-call
-//               input window + bounded returndata word + event data.
-//   0x60-0x7f : scratch — immutable loads land here (LOAD_IMM clobbers).
-//   0x80      : balBefore stash (stake/unstake custody)
-//   0xa0      : amount stash (stake/unstake) / now64 stash (notify)
-//   0xc0      : SETTLE/EARNED account stash
-//   0xe0      : SETTLE rpt stash
-//   0x110     : notify newRate stash
-//   0x120     : SETTLE rewards-slot stash
-//   0x140     : stake/unstake staked-slot stash
-//   0x160     : SETTLE pause-scratch (pfNew)
-//   0x180     : SETTLE pause-scratch (lutNew) / unstake locked stash
-//   0x1a0     : sweep surplus stash
-//   0x1c0     : SETTLE pause-scratch (now64)
-//   0x1e0     : unstake staked-balance stash
-//   No overlaps within any single call path (SETTLE finishes before the
-//   action stashes are live; notify stashes are disjoint).
-//
-// External calls use Solidity high-level semantics:
-//   extcodesize == 0 reverts empty; callee revert data bubbled verbatim
-//   (full returndata copy); returndatasize < 32 reverts empty on
-//   success; bounded one-word copy on success (extra ignored);
-//   transfer/transferFrom bool word must be exactly 1 (false and dirty
-//   bool revert; empty/short return reverts — solc strict bool decoding).
+//   mapping staked: keccak256(addrWord || 0x01) -> uint128
 
 #define constant U128M = 0xffffffffffffffffffffffffffffffff
-#define constant U64M  = 0xffffffffffffffff
 
 #define constant MIN_STAKE = 0x16345785d8a0000   // 0.1e18 — LOCKED
-#define constant DRIP = 2592000                  // 30 days, baked
-#define constant RPT_SCALE = 0xde0b6b3a7640000   // 1e18
 
 #define constant STAKED_TOPIC   = 0x9e71bc8eea02a63969f509818f2dafb9254532904319f9dbda79b67bd34a5f3d
 #define constant UNSTAKED_TOPIC = 0x0f5bb82176feb1b5e747e28471aa92156a04d9f3ab9f45f28e2d704232b93f75
-#define constant CLAIMED_TOPIC  = 0xd8138f8a3f377c5259ca548e70e4c2de94f129f5a11036a15b69513cba2b426a
-#define constant NOTIFIED_TOPIC = 0x64a72c99ecc6c9b69472fd5e09de224231b66f6f12e9c236674a5f296f5733aa
-#define constant SURPLUS_TOPIC  = 0x130c3c7016d3de04cc3b470a5035d0a485a4529fbc747ec705b2806468d39486
 
 // balanceOf/transfer/transferFrom selectors right-padded to 32 bytes.
 #define constant BALOF_SEL = 0x70a0823100000000000000000000000000000000000000000000000000000000
 #define constant TRANS_SEL = 0xa9059cbb00000000000000000000000000000000000000000000000000000000
 #define constant TFROM_SEL = 0x23b872dd00000000000000000000000000000000000000000000000000000000
-// lockedWeight(address) selector right-padded to 32 bytes.
-#define constant LOCKED_SEL = 0x9bdd0ba600000000000000000000000000000000000000000000000000000000
 
 // ---------------------------------------------------------------------------
-// LOAD_IMM: load immutable word i from the 96-byte bytecode trailer.
+// LOAD_IMM: load immutable word i from the 64-byte bytecode trailer.
 // in:  [i]   out: [word]   Clobbers mem[0x60-0x7f].
 // ---------------------------------------------------------------------------
 #define macro LOAD_IMM() = takes(1) returns(1) {
     0x05 shl               // i*32
-    0x80                   // 128
-    codesize sub           // codesize - 128
-    add                    // codeOff = cs-96+32i
+    0x40                   // 64
+    codesize sub           // codesize - 64
+    add                    // codeOff = cs-64+32i
     0x20 swap1             // [codeOff, 0x20]
-    0x60                   // memOff                    | [0x60, codeOff, 0x20]
+    0x60                   // memOff
     codecopy
     0x60 mload             // [word]
 }
@@ -108,69 +57,10 @@
 // Clobbers mem[0x00-0x3f].
 // ---------------------------------------------------------------------------
 #define macro MAP_SLOT() = takes(2) returns(1) {
-    //                                      | [addr, idx]
-    0x00 mstore            // mem[0x00] = addr          | [idx]
-    0x20 mstore            // mem[0x20] = idx           | []
-    0x40 0x00              // size | memOff(top)
-    keccak256              //                           | [slot]
-}
-
-// ---------------------------------------------------------------------------
-// CADD: checked uint256 addition (reverts empty on overflow).
-// in:  [x, y]  (x top)   out: [sum]
-// y > sum <=> overflow (mod-2^256 wrap pushes sum below both operands).
-// ---------------------------------------------------------------------------
-#define macro CADD() = takes(2) returns(1) {
-    //                                      | [x, y]
-    dup2                     //            | [y, x, y]
-    dup2                     //            | [x, y, x, y]
-    add                      //            | [sum, y, x]
-    dup1                     //            | [sum, sum, y, x]
-    dup3                     //            | [y, sum, sum, y, x]
-    gt                       // y > sum <=> overflow    | [ovf, sum, y, x]
-    cadd_bad jumpi
-    swap2 pop pop            //            | [sum]
-    cadd_done jump
-    cadd_bad:
-    0x00 dup1 revert
-    cadd_done:
-}
-
-// ---------------------------------------------------------------------------
-// CMUL: checked uint256 multiplication (reverts empty on overflow).
-// in:  [x, y]  (x top)   out: [product]
-// Proof: y == 0 -> product exact 0 (early out, avoids div-by-zero in the
-// check); else product/x != y <=> wrap. div(x, 0) never traps in the EVM
-// but y == 0 with x != 0 must still yield 0 — hence the branch.
-// ---------------------------------------------------------------------------
-#define macro CMUL() = takes(2) returns(1) {
-    // in: [x, y] (x top)   out: [product]
-    // jumpi consumes (dest, cond): no extra dup before any jumpi — the
-    // iszero/dup copy IS the condition. (Pre-hardening had a stray dup1
-    // here that poisoned every downstream stack layout; fixed this lane.)
-    // EITHER operand zero -> product exactly 0, no wrap possible. The
-    // x == 0 case matters: the p/x overflow check below would compute
-    // 0/0 == 0 != y and spuriously revert (fresh-account settle bug).
-    //                                      | [x, y]
-    dup1 iszero cmul_zero jumpi  // x == 0
-    dup2 iszero cmul_zero jumpi  // y == 0
-    // full check                              | [x, y]
-    dup2                     //            | [y, x, y]
-    dup2                     //            | [x, y, x, y]
-    mul                      //            | [p, x, y]
-    dup2                     //            | [x, p, x, y]
-    dup2                     //            | [p, x, p, x, y]
-    div                      // p/x (x != 0 proven) | [q, p, x, y]
-    dup4                     // y          | [y, q, p, x, y]
-    eq cmul_ok jumpi         //            | [p, x, y]
-    0x00 dup1 revert         // overflow
-    cmul_ok:                 //            | [p, x, y]
-    swap2 pop pop            //            | [p]
-    cmul_done jump
-    cmul_zero:               //            | [x, y]
-    pop pop                  //            | []
-    0x00                     //            | [0]
-    cmul_done:
+    0x00 mstore            // mem[0x00] = addr
+    0x20 mstore            // mem[0x20] = idx
+    0x40 0x00
+    keccak256
 }
 
 // ---------------------------------------------------------------------------
@@ -180,23 +70,21 @@
 // ---------------------------------------------------------------------------
 #define macro HL_BALOF() = takes(1) returns(1) {
     0x00 LOAD_IMM()          // token      | [token, who]
-    dup1 extcodesize         //            | [size, token, who]
+    dup1 extcodesize
     hb_code jumpi
-    0x00 dup1 revert         // no code -> revert empty
-    hb_code:                 //            | [token, who]
-    [BALOF_SEL] 0x00 mstore  // selector first (its mstore zeroes 4..31)
-    swap1 0x04 mstore        // mem[0x04] = who AFTER selector   | [token]
-    // staticcall(gas, token, 0x00, 0x24, 0x00, 0x20)
-    0x20                     // retSize
-    0x00                     // retOff
-    0x24                     // argsSize
-    0x00                     // argsOff
-    dup5                     // addr = token
+    0x00 dup1 revert
+    hb_code:
+    [BALOF_SEL] 0x00 mstore
+    swap1 0x04 mstore
+    0x20
+    0x00
+    0x24
+    0x00
+    dup5
     gas
     staticcall               //            | [ok, token]
-    swap1 pop                //            | [ok]
+    swap1 pop
     hb_ok jumpi
-    // failure: bubble returndata verbatim (full copy)
     returndatasize
     0x00
     0x00
@@ -205,11 +93,11 @@
     0x00
     revert
     hb_ok:
-    0x20 returndatasize lt   // rds < 32
+    0x20 returndatasize lt
     hb_short jumpi
-    0x20 0x00 0x00           // size rdOff memOff (push order: size first)
+    0x20 0x00 0x00
     returndatacopy
-    0x00 mload               //            | [bal]
+    0x00 mload
     hb_done jump
     hb_short:
     0x00 dup1 revert
@@ -217,296 +105,33 @@
 }
 
 // ---------------------------------------------------------------------------
-// HL_LOCKED: bountyReserve.lockedWeight(who) — high-level STATICCALL.
-// Same semantics as the token calls in this file: extcodesize == 0 reverts
-// empty; callee revert data bubbled verbatim; returndatasize < 32 on
-// success reverts empty; bounded one-word copy (extra returndata ignored).
-// Return is uint256 — NO dirty check (any word value valid).
-// in:  [who]   out: [locked]
-// Writes mem[0x00-0x23]; clobbers 0x60-0x7f via LOAD_IMM. The input window
-// ends at 0x23, BELOW the LOAD_IMM clobber range (0x60-0x7f), but the
-// reserve word is still loaded BEFORE the input is written (same bug class
-// as the stake() transferFrom comment documents).
-// ---------------------------------------------------------------------------
-#define macro HL_LOCKED() = takes(1) returns(1) {
-    0x03 LOAD_IMM()          // reserve    | [rsv, who]
-    dup1 extcodesize         //            | [size, rsv, who]
-    hl_code jumpi
-    0x00 dup1 revert         // no code -> revert empty
-    hl_code:                 //            | [rsv, who]
-    [LOCKED_SEL] 0x00 mstore // selector first (its mstore zeroes 4..31)
-    swap1 0x04 mstore        // mem[0x04] = who AFTER selector   | [rsv]
-    // staticcall(gas, reserve, 0x00, 0x24, 0x00, 0x20)
-    0x20                     // retSize
-    0x00                     // retOff
-    0x24                     // argsSize
-    0x00                     // argsOff
-    dup5                     // addr = reserve
-    gas
-    staticcall               //            | [ok, rsv]
-    swap1 pop                //            | [ok]
-    hl_ok jumpi
-    // failure: bubble returndata verbatim (full copy)
-    returndatasize
-    0x00
-    0x00
-    returndatacopy
-    returndatasize
-    0x00
-    revert
-    hl_ok:
-    0x20 returndatasize lt   // rds < 32
-    hl_short jumpi
-    0x20 0x00 0x00           // size rdOff memOff
-    returndatacopy
-    0x00 mload               //            | [locked]
-    hl_done jump
-    hl_short:
-    0x00 dup1 revert
-    hl_done:
-}
-
-// ---------------------------------------------------------------------------
-// RPT: rewardPerToken() — full 256-bit, century rules.
-//   total == 0 -> stored (no division)
-//   end = min(uint64(timestamp), periodFinish)  [uint64 truncation of ts]
-//   end <= lut -> stored
-//   else stored + rate*dt*1e18/total — checked mul/add, floor div.
-// in:  []   out: [rpt]   No memory use.
-// ---------------------------------------------------------------------------
-#define macro RPT() = takes(0) returns(1) {
-    0x00 sload [U128M] and   // total      | [total]
-    dup1 rpt_nz jumpi
-    pop                      //            | []
-    0x01 sload               //            | [stored]
-    rpt_done jump
-    rpt_nz:                  //            | [total]
-    timestamp [U64M] and     // now64      | [now64, total]
-    0x02 sload [U64M] and    // pf         | [pf, now64, total]
-    // end = now64 < pf ? now64 : pf
-    // dup1 dup3 on [pf, now64]: copies give top=now64 second=pf — correct
-    dup1 dup3 lt             // now64 < pf | [c, pf, now64, total]
-    rpt_usenow jumpi
-    swap1 pop                // end = pf   | [pf, total]
-    rpt_enddone jump
-    rpt_usenow:              //            | [pf, now64, total]
-    pop                      // end = now64| [now64, total]
-    rpt_enddone:             //            | [end, total]
-    0x02 sload 0xc0 shr      // lut        | [lut, end, total]
-    // proceed only if lut < end (else stored).
-    // dup2 dup2 on [lut, end] is the non-destructive top<second compare.
-    dup2 dup2 lt             // lut < end  | [go, lut, end, total]
-    rpt_calc jumpi
-    pop pop pop              //            | []
-    0x01 sload               //            | [stored]
-    rpt_done jump
-    rpt_calc:                //            | [lut, end, total]
-    swap1 sub                // dt = end - lut (no wrap: end > lut proven)
-                             //            | [dt, total]
-    0x02 sload 0x40 shr [U128M] and  // rate | [rate, dt, total]
-    CMUL()                   // rate*dt    | [r1, total]
-    [RPT_SCALE] CMUL()       // r1*1e18    | [r2, total]
-    // r2 / total: div = top/second, need top=r2 second=total — already so
-    div                      //            | [inc]
-    0x01 sload               //            | [stored, inc]
-    CADD()                   //            | [rpt]
-    rpt_done:
-}
-
-// ---------------------------------------------------------------------------
-// EARNED: earned(account) view math.
-//   rewards[acct] + staked[acct]*(rpt - userRPT[acct])/1e18
-//   checked sub (userRPT > rpt reverts), checked mul, checked add.
-// in:  [addr]   out: [earned]
-// Uses mem 0xc0 (account stash); no other memory.
-// ---------------------------------------------------------------------------
-#define macro EARNED() = takes(1) returns(1) {
-    0xc0 mstore              //            | []
-    RPT()                    //            | [rpt]
-    // paid = userRPT[acct]
-    0xc0 mload 0x04 swap1 MAP_SLOT() sload   // [paid, rpt]
-    // underflow iff paid > rpt <=> rpt < paid.
-    // dup1 dup3 yields top=rpt second=paid: lt computes rpt < paid. correct.
-    dup1 dup3 lt             // rpt < paid | [uf, paid, rpt]
-    earn_bad jumpi
-    // diff = rpt - paid: sub = top-second, need top=rpt -> swap
-    swap1                    //            | [rpt, paid]
-    sub                      //            | [diff]
-    // bal = staked[acct]
-    0xc0 mload 0x03 swap1 MAP_SLOT() sload [U128M] and   // [bal, diff]
-    CMUL()                   // bal*diff   | [p1]
-    [RPT_SCALE] swap1 div    // p1/1e18    | [newly]
-    // + rewards[acct], checked
-    0xc0 mload 0x05 swap1 MAP_SLOT() sload [U128M] and   // [rew, newly]
-    CADD()                   //            | [earned]
-    earn_done jump
-    earn_bad:
-    0x00 dup1 revert
-    earn_done:
-}
-
-// ---------------------------------------------------------------------------
-// SETTLE: reference _settle(account) exactly.
-//   rpt = rewardPerToken(); rewardPerTokenStored = rpt;
-//   lastUpdateTime = min(uint64(ts), periodFinish)  [slot2 rewrite
-//   preserving periodFinish/rewardRate exactly]
-//   if account != 0:
-//     if rpt > userRPT: rewards += uint128(staked*(rpt-userRPT)/1e18)
-//       (cast TRUNCATES, uint128 add CHECKED)
-//     userRPT[account] = rpt   (unconditional within account != 0)
-// in:  [account]   out: []
-// Uses mem 0xc0 (account), 0xe0 (rpt), 0x120 (rewards slot).
-// ---------------------------------------------------------------------------
-#define macro SETTLE() = takes(1) returns(0) {
-    0xc0 mstore              // stash account           | []
-    RPT()                    //                         | [rpt]
-    // rewardPerTokenStored = rpt (slot 0x01 full word)
-    dup1 0xe0 mstore         // stash rpt               | [rpt]
-    0x01                     // key                     | [key1, rpt]
-    sstore                   //                         | []
-    // ---- SR-5 drip pause + lutNew ----
-    // if totalStaked == 0 && lutOld != 0 && lutOld < pf:
-    //     capped = min(now64, pf); if capped > lutOld:
-    //         pfNew = pf + (capped - lutOld)   // uint64 CHECKED add
-    // else pfNew = pf.
-    // lutNew = min(now64, pfNew). slot2' = pfNew | rate<<64 | lutNew<<192,
-    // rewardRate preserved exactly. Memory scratch: 0x1c0 now64, 0x160 pfNew,
-    // 0x180 lut stash. rptStored used OLD pf/lut — already written above.
-    timestamp [U64M] and
-    0x1c0 mstore             // mem[0x1c0] = now64        | []
-    0x02 sload               //                         | [s2]
-    dup1 [U64M] and          // pf                      | [pf, s2]
-    0x160 mstore             // pfNew = pf              | [s2]
-    dup1 0xc0 shr            // lut                     | [lut, s2]
-    dup1 0x180 mstore        // stash lut               | [lut, s2]
-    // cond = (total == 0) && (lut != 0) && (lut < pf)
-    dup1 iszero iszero       // c2: lut != 0            | [c2, lut, s2]
-    swap1                    //                         | [lut, c2, s2]
-    0x160 mload              //                         | [pf, lut, c2, s2]
-    swap1 lt                 // lut < pf                | [c3, c2, s2]
-    0x00 sload [U128M] and iszero   // c1: total == 0   | [c1, c3, c2, s2]
-    mul mul                  // AND (booleans)          | [cond, s2]
-    st_pause jumpi
-    st_lutnew jump
-    st_pause:                //                         | [s2]
-    // capped = min(now64, pfOld)
-    0x1c0 mload              //                         | [now, s2]
-    0x160 mload              //                         | [pf, now, s2]
-    dup1 dup3 lt             // now < pf                | [c, pf, now, s2]
-    st_capnow jumpi
-    swap1 pop                // capped = pf             | [pf, s2]
-    st_capdone jump
-    st_capnow:               //                         | [pf, now, s2]
-    pop                      // capped = now            | [now, s2]
-    st_capdone:              //                         | [capped, s2]
-    // shift iff lut < capped
-    0x180 mload              //                         | [lut, capped, s2]
-    dup2 dup2 lt             // lut < capped            | [c, lut, capped, s2]
-    st_shift jumpi
-    pop pop                  // no shift                | [s2]
-    st_lutnew jump
-    st_shift:                //                         | [lut, capped, s2]
-    swap1 sub                // capped - lut (no wrap)  | [diff, s2]
-    0x160 mload              //                         | [pfOld, diff, s2]
-    add                      // pfNew candidate         | [pfN, s2]
-    dup1 0x40 shr st_bad jumpi   // u64 CHECKED add overflow -> revert empty
-    0x160 mstore             // pfNew updated           | [s2]
-    st_lutnew:               //                         | [s2]
-    // lutNew = min(now64, pfNew)
-    0x1c0 mload              //                         | [now, s2]
-    0x160 mload              //                         | [pfN, now, s2]
-    dup1 dup3 lt             // now < pfN               | [c, pfN, now, s2]
-    st_usenow jumpi
-    swap1 pop                // end = pfN               | [pfN, s2]
-    st_enddone jump
-    st_usenow:               //                         | [pfN, now, s2]
-    pop                      // end = now               | [now, s2]
-    st_enddone:              //                         | [lutNew, s2]
-    // slot2' = pfNew | rate<<64 | lutNew<<192 — preserve rate exactly.
-    // pfNew is mem[0x160] (shifted on pause), NOT the old slot's low bits.
-    swap1                    //                         | [s2, lutNew]
-    0x40 shr [U128M] and     // rate                    | [rate, lutNew]
-    0x40 shl                 // rate<<64                | [rateHi, lutNew]
-    0x160 mload              // pfNew                   | [pfN, rateHi, lutNew]
-    add                      // disjoint bits           | [lo, lutNew]
-    swap1                    //                         | [lutNew, lo]
-    0xc0 shl                 // lutNew<<192             | [hi, lo]
-    add                      //                         | [packed]
-    0x02                     // key                     | [key2, packed]
-    sstore                   //                         | []
-    // account != 0 ?
-    0xc0 mload               //                         | [acct]
-    dup1 st_user jumpi
-    pop                      //                         | []
-    st_done jump
-    st_user:                 //                         | [acct]
-    pop                      // account itself unneeded (mem[0xc0])  | []
-    // rptUser = userRPT[acct]
-    0xc0 mload 0x04 swap1 MAP_SLOT() sload   //           | [rptUser]
-    0xe0 mload               // rpt                     | [rpt, rptUser]
-    // accrue iff rptUser < rpt; cond: top=rptUser second=rpt.
-    // dup1 copies rptUser (top), dup3 copies rpt underneath: lt(rptUser, rpt).
-    dup1 dup3 lt             // rptUser < rpt           | [c, rpt, rptUser]
-    st_accrue jumpi
-    pop pop                  // drop rpt, rptUser       | []
-    st_wru jump
-    st_accrue:               //                         | [rpt, rptUser]
-    sub                      // diff = rpt - rptUser (top was rpt)
-                             //                         | [diff]
-    // bal = staked[acct]
-    0xc0 mload 0x03 swap1 MAP_SLOT() sload [U128M] and   // [bal, diff]
-    CMUL()                   // bal*diff                | [p]
-    [RPT_SCALE] swap1 div    // newly = p/1e18          | [newly]
-    [U128M] and              // uint128 TRUNCATING cast | [n128]
-    // rewards[acct] + n128 — checked uint128 add
-    0xc0 mload 0x05 swap1 MAP_SLOT()          //          | [rewslot, n128]
-    dup1 0x120 mstore        // stash rewslot           | [rewslot, n128]
-    sload [U128M] and        //                         | [rew, n128]
-    add                      //                         | [sum]
-    dup1 0x80 shr st_bad jumpi   // nonzero high bits -> u128 overflow
-    0x120 mload              //                         | [rewslot, sum]
-    sstore                   // key top, value second   | []
-    st_wru:
-    // userRPT[acct] = rpt (unconditional for account != 0)
-    0xc0 mload 0x04 swap1 MAP_SLOT()          //          | [uslot]
-    0xe0 mload               //                         | [rpt, uslot]
-    swap1                    //                         | [uslot, rpt]
-    sstore                   //                         | []
-    st_done jump
-    st_bad:
-    0x00 dup1 revert
-    st_done:
-}
-
-// ---------------------------------------------------------------------------
-// Constructor. Args appended to CREATION CODE (last 128 bytes):
-// abi.encode(seatToken, feeRouter, minStakeWad, bountyReserve).
-// callvalue reverts. No storage writes. Returns MAIN ++ args128.
+// Constructor. Args appended to CREATION CODE (last 64 bytes):
+// abi.encode(seatToken, minStakeWad).
 // ---------------------------------------------------------------------------
 #define macro CONSTRUCTOR() = takes(0) returns(0) {
     callvalue
     ctor_bad jumpi
 
-    // M = codesize - 128 - len(MAIN)
-    0x80
+    // M = codesize - 64 - len(MAIN)
+    0x40
     codesize sub
     __codesize(MAIN)
     swap1 sub                //            | [M]
 
-    // copy args (128 bytes at code offset M+len) to mem[len..len+128)
+    // copy args (64 bytes at code offset M+len) to mem[len..len+64)
     dup1
     __codesize(MAIN) add     // src
-    0x80                     // size
-    swap1                    // [src, 0x80, M]
-    __codesize(MAIN)         // memOff = len
+    0x40                     // size
+    swap1
+    __codesize(MAIN)
     codecopy                 // | [M]
 
     // copy MAIN template to mem[0..len)
     dup1
     __codesize(MAIN)
-    swap1                    // [M, len, M]
+    swap1
     0x00
-    codecopy                 // | [M]
+    codecopy
     pop
 
     // validate seatToken (word 0): clean 160-bit nonzero
@@ -514,25 +139,14 @@
     dup1 0xa0 shr ctor_bad jumpi
     dup1 iszero ctor_bad jumpi
     pop
-    // validate feeRouter (word 1): clean 160-bit nonzero
+    // validate minStakeWad (word 1): exact 256-bit equality to 0.1e18
     0x20 __codesize(MAIN) add mload
-    dup1 0xa0 shr ctor_bad jumpi
-    dup1 iszero ctor_bad jumpi
-    pop
-    // validate minStakeWad (word 2): exact 256-bit equality to 0.1e18
-    0x40 __codesize(MAIN) add mload
     [MIN_STAKE] eq
     ctor_minok jumpi
     0x00 dup1 revert
     ctor_minok:
-    // validate bountyReserve (word 3): clean 160-bit nonzero
-    0x60 __codesize(MAIN) add mload
-    dup1 0xa0 shr ctor_bad jumpi
-    dup1 iszero ctor_bad jumpi
-    pop
-
-    // return(0, len(MAIN) + 128): deployed = MAIN ++ args128
-    0x80
+    // return(0, len(MAIN) + 64): deployed = MAIN ++ args64
+    0x40
     __codesize(MAIN) add
     0x00
     return
@@ -546,69 +160,38 @@
     // NO receive(): empty calldata reverts; 1..3 bytes revert
     calldatasize
     d_nonempty jumpi
-    0x00 dup1 revert         // empty calldata (plain ETH transfer reverts)
+    0x00 dup1 revert
     d_nonempty:
     0x04 calldatasize lt
     iszero d_len4 jumpi
-    0x00 dup1 revert         // 1..3 bytes
+    0x00 dup1 revert
     d_len4:
 
     0x00 calldataload 0xe0 shr       // selector
 
-    // notifyReward FIRST: the only payable function — before the value gate
-    dup1 0x5d54bda4 eq fn_notify jumpi
-
-    // every other function non-payable
+    // every function non-payable
     callvalue
     iszero d_novalue jumpi
     0x00 dup1 revert
     d_novalue:
 
-    dup1 0x2a129169 eq fn_drip_duration jumpi
     dup1 0x9a348d9b eq fn_seat_token jumpi
-    dup1 0xf29ebf61 eq fn_fee_router jumpi
-    dup1 0xcb1c2b5c eq fn_min_stake_cap jumpi
     dup1 0x375b3c0a eq fn_min_stake jumpi
+    dup1 0xcb1c2b5c eq fn_min_stake jumpi // MIN_STAKE() constant getter, reference parity
     dup1 0x817b1cd2 eq fn_total_staked jumpi
-    dup1 0xdf136d65 eq fn_rpt_stored jumpi
-    dup1 0xebe2b12b eq fn_period_finish jumpi
-    dup1 0x7b0a47ee eq fn_reward_rate jumpi
-    dup1 0xc8f33c91 eq fn_last_update jumpi
     dup1 0x98807d84 eq fn_staked jumpi
-    dup1 0x254a7b15 eq fn_user_rpt jumpi
-    dup1 0x0700037d eq fn_rewards jumpi
-    dup1 0xcd3daf9d eq fn_rpt_view jumpi
-    dup1 0x008cc262 eq fn_earned jumpi
-    dup1 0xc1b9f177 eq fn_bounty_reserve jumpi
-    dup1 0x89f12b6e eq fn_total_notified jumpi
-    dup1 0xd54ad2a1 eq fn_total_claimed jumpi
     dup1 0xa694fc3a eq fn_stake jumpi
     dup1 0x2e17de78 eq fn_unstake jumpi
-    dup1 0x4e71d92d eq fn_claim jumpi
-    dup1 0x855bd22d eq fn_sweep jumpi
 
     // unknown selector
     0x00 dup1 revert
 // ---------------------------------------------------------------------------
-// Function bodies. Each consumes the selector word first and ends in
-// return/revert/stop; none fall through.
+// Function bodies.
 // ---------------------------------------------------------------------------
 
-// shared return-one-word: in [value]; never returns to caller
 ret40:
     0x00 mstore
     0x20 0x00 return
-
-// ---- constants / immutables ----
-fn_drip_duration:
-    pop
-    [DRIP]
-    ret40 jump
-
-fn_min_stake_cap:
-    pop
-    [MIN_STAKE]
-    ret40 jump
 
 fn_min_stake:
     pop
@@ -620,81 +203,19 @@ fn_seat_token:
     0x00 LOAD_IMM()
     ret40 jump
 
-fn_fee_router:
-    pop
-    0x01 LOAD_IMM()
-    ret40 jump
-
-fn_bounty_reserve:
-    pop
-    0x03 LOAD_IMM()
-    ret40 jump
-
-// ---- sweep ledger getters (uint128 masked, trailing calldata ignored) ----
-fn_total_notified:
-    pop
-    0x06 sload [U128M] and
-    ret40 jump
-
-fn_total_claimed:
-    pop
-    0x06 sload 0x80 shr [U128M] and
-    ret40 jump
-
-// ---- storage getters (masked per §3.6 packing) ----
 fn_total_staked:
     pop
     0x00 sload [U128M] and
     ret40 jump
 
-fn_rpt_stored:
-    pop
-    0x01 sload
-    ret40 jump
-
-fn_period_finish:
-    pop
-    0x02 sload [U64M] and
-    ret40 jump
-
-fn_reward_rate:
-    pop
-    0x02 sload 0x40 shr [U128M] and
-    ret40 jump
-
-fn_last_update:
-    pop
-    0x02 sload 0xc0 shr
-    ret40 jump
-
-// ---- mapping getters: dirty address high bits revert (decoder validates,
-// does not mask); truncated (< 0x24) reverts; trailing bytes ignored ----
+// ---- mapping getter: dirty address high bits revert; truncated reverts;
+// trailing bytes ignored ----
 fn_staked:
     pop
     0x24 calldatasize lt mp_bad jumpi
     0x04 calldataload
     dup1 0xa0 shr mp_bad jumpi
-    0x03 swap1
-    MAP_SLOT()
-    sload [U128M] and
-    ret40 jump
-
-fn_user_rpt:
-    pop
-    0x24 calldatasize lt mp_bad jumpi
-    0x04 calldataload
-    dup1 0xa0 shr mp_bad jumpi
-    0x04 swap1
-    MAP_SLOT()
-    sload
-    ret40 jump
-
-fn_rewards:
-    pop
-    0x24 calldatasize lt mp_bad jumpi
-    0x04 calldataload
-    dup1 0xa0 shr mp_bad jumpi
-    0x05 swap1
+    0x01 swap1
     MAP_SLOT()
     sload [U128M] and
     ret40 jump
@@ -702,29 +223,13 @@ fn_rewards:
     mp_bad:
     0x00 dup1 revert
 
-// ---- rewardPerToken() view ----
-fn_rpt_view:
-    pop
-    RPT()
-    ret40 jump
-
-// ---- earned(address) view ----
-fn_earned:
-    pop
-    0x24 calldatasize lt mp_bad jumpi
-    0x04 calldataload
-    dup1 0xa0 shr mp_bad jumpi   // dirty high bits revert
-    EARNED()
-    ret40 jump
-
 // ---------------------------------------------------------------------------
 // stake(uint256 amount) — exact 36 bytes.
-//   amount >= 0.1e18; amount <= uint128 max; SETTLE(caller) on OLD balance;
-//   staked += amount (checked u128); totalStaked += amount (checked u128);
-//   emit Staked(caller, amount);
-//   balBefore = balanceOf(this); transferFrom(caller, this, amount) must
-//   return exactly bool-true; custody balanceOf(this) - balBefore == amount
-//   (checked sub — balance DECREASE reverts).
+//   amount >= 0.1e18; amount <= uint128 max; staked += amount (checked);
+//   totalStaked += amount (checked); emit Staked(caller, amount);
+//   balBefore = balanceOf(this); transferFrom(caller, this, amount)
+//   must return exactly bool-true; custody balanceOf(this) - balBefore ==
+//   amount (checked sub).
 // ---------------------------------------------------------------------------
 fn_stake:
     pop
@@ -732,69 +237,58 @@ fn_stake:
     0x00 dup1 revert
     stk_lenok:
     0x04 calldataload        //            | [amt]
-    dup1 0xa0 mstore         // stash amt  | [amt]
-    // amount >= MIN_STAKE: revert iff amt < MIN. cond: top=amt second=MIN
+    dup1 0xa0 mstore         // stash amt
     [MIN_STAKE] dup2 lt      // amt < MIN  | [c, amt]
     stk_bad jumpi
-    // amount <= uint128 max: revert iff U128M < amt. cond: top=U128M second=amt
-    dup1 [U128M] lt          // U128M<amt  | [c, amt]
+    dup1 [U128M] lt          // U128M < amt | [c, amt]
     stk_bad jumpi
-    pop                      //            | []
-    // SETTLE on the OLD balance
-    caller SETTLE()
-    // staked[caller] += amount (checked u128; amount <= max so cast identity)
-    caller 0x03 swap1 MAP_SLOT()         //  | [sslot]
-    dup1 0x140 mstore        //            | [sslot]
-    sload [U128M] and        //            | [cur]
-    0xa0 mload               //            | [amt, cur]
-    add                      //            | [sum]
-    dup1 0x80 shr stk_bad jumpi          // u128 overflow
-    0x140 mload              //            | [sslot, sum]
-    sstore                   // key top    | []
-    // totalStaked += amount (checked u128)
-    0x00 sload [U128M] and   //            | [tot]
-    0xa0 mload               //            | [amt, tot]
-    add                      //            | [tsum]
+    pop
+    // staked[caller] += amount (checked u128)
+    caller 0x01 swap1 MAP_SLOT()
+    dup1 0x140 mstore
+    sload [U128M] and
+    0xa0 mload
+    add
     dup1 0x80 shr stk_bad jumpi
-    0x00                     // key        | [key0, tsum]
-    sstore                   //            | []
-    // emit Staked(caller, amount): topic1 = caller, data = amount word
+    0x140 mload
+    sstore
+    // totalStaked += amount (checked u128)
+    0x00 sload [U128M] and
+    0xa0 mload
+    add
+    dup1 0x80 shr stk_bad jumpi
+    0x00
+    sstore
+    // emit Staked(caller, amount)
     0xa0 mload 0x00 mstore
     caller
     [STAKED_TOPIC]
     0x20
     0x00
-    log2                     //            | []
+    log2
     // balBefore = balanceOf(this)
-    address HL_BALOF()       //            | [bb]
-    0x80 mstore              //            | []
-    // transferFrom(caller, this, amount) — input sel@0, from@0x04,
-    // to@0x24, amount@0x44; 0x64 bytes.
-    // CRITICAL: LOAD_IMM's codecopy scratch is mem[0x60-0x7f], which
-    // OVERLAPS the low bytes of the amount word at mem[0x44-0x63].
-    // Therefore LOAD_IMM must run BEFORE any input write: load the token
-    // first and stash it at 0x120, write the input, then build operands.
-    0x00 LOAD_IMM()          // token      | [token]
-    0x120 mstore             // stash      | []
-    [TFROM_SEL] 0x00 mstore  // selector (zeroes mem 0x04-0x1f)
-    caller 0x04 mstore       // from
-    address 0x24 mstore      // to
-    0xa0 mload 0x44 mstore   // amount
-    // call(gas, token, 0, 0x00, 0x64, 0x00, 0x20)
-    0x20                     // retSize
-    0x00                     // retOff
-    0x64                     // argsSize
-    0x00                     // argsOff
-    0x00                     // value
-    0x120 mload              // token      | [addr, v, ao, as, ro, rs]
+    address HL_BALOF()
+    0x80 mstore
+    // transferFrom(caller, this, amount)
+    0x00 LOAD_IMM()
+    0x120 mstore
+    [TFROM_SEL] 0x00 mstore
+    caller 0x04 mstore
+    address 0x24 mstore
+    0xa0 mload 0x44 mstore
+    0x20
+    0x00
+    0x64
+    0x00
+    0x00
+    0x120 mload
     dup1 extcodesize
     stk_xcode jumpi
     0x00 dup1 revert
     stk_xcode:
     gas
-    call                     //            | [ok]
+    call
     stk_xok jumpi
-    // failure: bubble returndata verbatim
     returndatasize
     0x00
     0x00
@@ -804,20 +298,18 @@ fn_stake:
     revert
     stk_xok:
     0x20 returndatasize lt
-    stk_bad jumpi            // short/empty return -> revert
-    0x00 mload               // bool word (call wrote it at retOff 0)
+    stk_bad jumpi
+    0x00 mload
     0x01 eq stk_xt jumpi
-    stk_bad jump             // false or dirty bool
+    stk_bad jump
     stk_xt:
     // custody: balanceOf(this) - balBefore == amount, checked sub
-    // underflow iff balAfter < balBefore (cond: top=bb second=ba -> bb>ba)
-    address HL_BALOF()       //            | [ba]
-    0x80 mload               //            | [bb, ba]
-    dup2 dup2 gt             // bb > ba    | [c, bb, ba]
+    address HL_BALOF()
+    0x80 mload
+    dup2 dup2 gt
     stk_bad jumpi
-    // diff = ba - bb: need top=ba -> swap
-    swap1 sub                //            | [diff]
-    0xa0 mload               //            | [amt, diff]
+    swap1 sub
+    0xa0 mload
     eq stk_custodyok jumpi
     stk_bad jump
     stk_custodyok:
@@ -827,84 +319,69 @@ fn_stake:
 
 // ---------------------------------------------------------------------------
 // unstake(uint256 amount) — exact 36 bytes.
-//   amount > 0; staked[caller] >= amount (uint256 compare);
-//   SETTLE(caller); staked -= amount; totalStaked -= amount;
-//   emit Unstaked(caller, amount);
+//   amount > 0; staked[caller] >= amount; staked -= amount;
+//   totalStaked -= amount; emit Unstaked(caller, amount);
 //   balBefore; transfer(caller, amount) bool-true;
-//   custody balBefore - balanceOf(this) == amount (checked sub — balance
-//   INCREASE reverts).
+//   custody balBefore - balanceOf(this) == amount (checked sub).
 // ---------------------------------------------------------------------------
 fn_unstake:
     pop
     0x24 calldatasize eq un_lenok jumpi
     0x00 dup1 revert
     un_lenok:
-    0x04 calldataload        //            | [amt]
-    dup1 0xa0 mstore         //            | [amt]
-    dup1 un_pos jumpi        // amount > 0 required
+    0x04 calldataload
+    dup1 0xa0 mstore
+    dup1 un_pos jumpi
     0x00 dup1 revert
-    un_pos:                  //            | [amt]
-    pop                      //            | []
-    // require staked[caller] >= amount: revert iff cur < amt
-    caller 0x03 swap1 MAP_SLOT()         //  | [sslot]
-    dup1 0x140 mstore        // stash sslot| [sslot]
-    sload [U128M] and        //            | [cur]
-    dup1 0x1e0 mstore        // stash cur  | [cur]
-    0xa0 mload               //            | [amt, cur]
-    swap1 lt                 // cur < amt  | [c]
+    un_pos:
+    pop
+    // require staked[caller] >= amount
+    caller 0x01 swap1 MAP_SLOT()
+    dup1 0x140 mstore
+    sload [U128M] and
+    dup1 0x1e0 mstore
+    0xa0 mload
+    swap1 lt
     un_bad jumpi
-    // vote-lock (SR-1), BEFORE settle: remaining = cur - amount (no wrap,
-    // cur >= amt proven); require remaining >= lockedWeight(caller).
-    // locked is uint256 — any word value valid, no dirty check.
-    0x1e0 mload              //            | [cur]
-    0xa0 mload               //            | [amt, cur]
-    swap1 sub                // cur - amt  | [rem]
-    caller HL_LOCKED()       //            | [locked, rem]
-    swap1 lt                 // rem < locked            | [c]
-    un_bad jumpi             // vote locked -> revert, state untouched
-    // SETTLE on the OLD balance
-    caller SETTLE()
-    // staked[caller] -= amount — cur - amt, no wrap (cur >= amt proven)
-    0xa0 mload               //            | [amt]
-    0x140 mload sload [U128M] and        //  | [cur2, amt]
-    sub                      // cur2 - amt | [newstaked]
-    0x140 mload              //            | [sslot, newstaked]
-    sstore                   //            | []
-    // totalStaked -= amount — tot >= amt guaranteed
-    // (tot >= staked[caller] >= amt), computed exact
-    0x00 sload [U128M] and   //            | [tot]
-    0xa0 mload               //            | [amt, tot]
-    swap1                    //            | [tot, amt]
-    sub                      // tot - amt  | [newtot]
-    0x00                     //            | [key0, newtot]
-    sstore                   //            | []
+    // staked[caller] -= amount
+    0xa0 mload
+    0x140 mload sload [U128M] and
+    sub
+    0x140 mload
+    sstore
+    // totalStaked -= amount
+    0x00 sload [U128M] and
+    0xa0 mload
+    swap1
+    sub
+    0x00
+    sstore
     // emit Unstaked(caller, amount)
     0xa0 mload 0x00 mstore
     caller
     [UNSTAKED_TOPIC]
     0x20
     0x00
-    log2                     //            | []
+    log2
     // balBefore = balanceOf(this)
-    address HL_BALOF()       //            | [bb]
-    0x80 mstore              //            | []
-    // transfer(caller, amount) — input sel@0, to@0x04, amount@0x24
+    address HL_BALOF()
+    0x80 mstore
+    // transfer(caller, amount)
     [TRANS_SEL] 0x00 mstore
     caller 0x04 mstore
     0xa0 mload 0x24 mstore
-    // call(gas, token, 0, 0x00, 0x44, 0x00, 0x20)
     0x20
     0x00
     0x44
     0x00
     0x00
-    0x00 LOAD_IMM()          // token      | [addr, v, ao, as, ro, rs]
+    0x00 LOAD_IMM()
     dup1 extcodesize
     un_xcode jumpi
     0x00 dup1 revert
     un_xcode:
     gas
-    call                     //            | [ok]
+    call
     un_xok jumpi
     returndatasize
     0x00
@@ -920,215 +397,17 @@ fn_unstake:
     0x01 eq un_xt jumpi
     un_bad jump
     un_xt:
-    // custody: balBefore - balanceOf(this) == amount, checked sub.
-    // underflow iff balBefore < balAfter (cond: top=bb second=ba)
-    address HL_BALOF()       //            | [ba]
-    0x80 mload               //            | [bb, ba]
-    dup2 dup2 lt             // bb < ba <=> underflow   | [c, bb, ba]
+    // custody: balBefore - balanceOf(this) == amount, checked sub
+    address HL_BALOF()
+    0x80 mload
+    dup2 dup2 lt
     un_bad jumpi
-    sub                      // bb - ba (bb top)        | [diff]
-    0xa0 mload               //            | [amt, diff]
+    sub
+    0xa0 mload
     eq un_custodyok jumpi
     un_bad jump
     un_custodyok:
     stop
     un_bad:
-    0x00 dup1 revert
-
-// ---------------------------------------------------------------------------
-// claim() — exact 4 bytes. SETTLE first; amount = rewards[caller];
-// require amount > 0; rewards zeroed BEFORE the send; emit Claimed;
-// sender.call{value:amount}("") all gas, failure reverts everything.
-// ---------------------------------------------------------------------------
-fn_claim:
-    pop
-    0x04 calldatasize eq cl_lenok jumpi
-    0x00 dup1 revert
-    cl_lenok:
-    caller SETTLE()
-    caller 0x05 swap1 MAP_SLOT()         //  | [rslot]
-    dup1 0x140 mstore        //            | [rslot]
-    sload [U128M] and        //            | [amount]
-    dup1 cl_pos jumpi        // amount > 0 required
-    0x00 dup1 revert         // nothing to claim
-    cl_pos:                  //            | [amount]
-    // rewards[caller] = 0 BEFORE the send
-    0x00
-    0x140 mload              //            | [rslot, zero, amount]
-    sstore                   // key top    | [amount]
-    // totalClaimed += amount — CHECKED uint128 add, slot 0x06 upper half
-    // (reference order: after rewards zeroed, before Claimed event/send)
-    0x06 sload               //            | [s6, amount]
-    dup1 0x80 shr            // claimed    | [claimed, s6, amount]
-    dup3                     // amount     | [amt, claimed, s6, amount]
-    add                      //            | [sum, s6, amount]
-    dup1 0x80 shr cl_of jumpi   // nonzero high bits -> u128 overflow
-    0x80 shl                 // sum<<128   | [sumHi, s6, amount]
-    swap1                    //            | [s6, sumHi, amount]
-    [U128M] and              // notified low bits       | [notif, sumHi, amount]
-    or                       // disjoint bits           | [packed6, amount]
-    0x06                     //            | [key6, packed6, amount]
-    sstore                   //            | [amount]
-    cl_after jump
-    cl_of:
-    0x00 dup1 revert
-    cl_after:
-    // emit Claimed(caller, amount)
-    dup1 0x00 mstore         //            | [amount]
-    caller
-    [CLAIMED_TOPIC]
-    0x20
-    0x00
-    log2                     //            | [amount]
-    // call(gas, caller, amount, 0, 0, 0, 0)
-    0x00                     // retSize    | [rs, amount]
-    0x00                     // retOff     | [ro, rs, amount]
-    0x00                     // argsSize   | [as, ro, rs, amount]
-    0x00                     // argsOff    | [ao, as, ro, rs, amount]
-    dup5                     // value      | [v, ao, as, ro, rs, amount]
-    caller                   // addr       | [addr, v, ao, as, ro, rs, amount]
-    gas
-    call                     //            | [ok, amount]
-    cl_ok jumpi
-    0x00 dup1 revert         // send failed -> everything reverts
-    cl_ok:
-    stop
-
-// ---------------------------------------------------------------------------
-// sweepSurplus() — exact 4 bytes, non-payable (value gate in dispatcher).
-//   obligations = totalNotified - totalClaimed   (CHECKED sub)
-//   bal = selfbalance; require bal > obligations
-//   surplus = bal - obligations
-//   feeRouter.call{value: surplus}("") all gas; failure reverts EMPTY
-//   (returndata discarded — no bubble); emit SurplusSwept(surplus) AFTER.
-// ---------------------------------------------------------------------------
-fn_sweep:
-    pop
-    0x04 calldatasize eq sw_lenok jumpi
-    0x00 dup1 revert
-    sw_lenok:
-    0x06 sload               //                        | [s6]
-    dup1 [U128M] and         // notified               | [n, s6]
-    swap1 0x80 shr           // claimed                | [c, n]
-    dup1 dup3 lt             // n < c                  | [u, c, n]
-    sw_bad jumpi             // checked sub underflow -> revert empty
-    swap1 sub                // n - c                  | [oblig]
-    selfbalance              //                        | [bal, oblig]
-    dup2 dup2 gt             // bal > oblig            | [ok, bal, oblig]
-    sw_has jumpi
-    0x00 dup1 revert         // no surplus
-    sw_has:                  //                        | [bal, oblig]
-    sub                      // bal - oblig (bal top)  | [surplus]
-    dup1 0x1a0 mstore        // stash surplus          | [surplus]
-    pop                      //                        | []
-    // call(gas, feeRouter, surplus, 0, 0, 0, 0)
-    0x00                     // retSize
-    0x00                     // retOff
-    0x00                     // argsSize
-    0x00                     // argsOff
-    0x1a0 mload              // value                  | [v, ao, as, ro, rs]
-    0x01 LOAD_IMM()          // feeRouter              | [addr, v, ao, as, ro, rs]
-    gas
-    call                     //                        | [ok]
-    sw_ok jumpi
-    0x00 dup1 revert         // sweep failed -> empty, returndata DISCARDED
-    sw_ok:
-    // emit SurplusSwept(surplus) AFTER the call — one data word, log1
-    0x1a0 mload 0x00 mstore
-    [SURPLUS_TOPIC]
-    0x20
-    0x00
-    log1                     //                        | []
-    stop
-    sw_bad:
-    0x00 dup1 revert
-
-// ---------------------------------------------------------------------------
-// notifyReward() payable — exact 4 bytes; feeRouter only.
-//   SETTLE(0) FIRST (accumulator updated at old rate);
-//   now = uint64(timestamp) truncated;
-//   now >= pf:   newRate = uint128(value / 2592000)
-//   else:        newRate = uint128((value + (pf - now)*rate) / 2592000)
-//     — checked mul/add, cast TRUNCATES
-//   require newRate > 0;
-//   rate = newRate; lut = now; pf = now + 2592000 (uint64 CHECKED add);
-//   emit RewardNotified(msg.value, newRate).
-// ---------------------------------------------------------------------------
-fn_notify:
-    pop
-    0x04 calldatasize eq nt_lenok jumpi
-    0x00 dup1 revert
-    nt_lenok:
-    // caller must be the hardcoded feeRouter
-    0x01 LOAD_IMM()          //            | [router]
-    caller                   //            | [caller, router]
-    eq nt_routerok jumpi
-    0x00 dup1 revert
-    nt_routerok:
-    // SETTLE(address(0)) FIRST — no per-user update, old rate
-    0x00 SETTLE()
-    // now64 = uint64(timestamp) truncated, stashed (sub consumes copies)
-    timestamp [U64M] and     //            | [now]
-    dup1 0xa0 mstore         //            | [now]
-    // if now < pf -> roll-forward path
-    0x02 sload [U64M] and    //            | [pf, now]
-    dup1 dup3 lt             // now < pf   | [c, pf, now]
-    nt_roll jumpi
-    // expired path: newRate = uint128(value / DRIP); drop pf, now
-    pop pop                  //            | []
-    callvalue                //            | [v]
-    [DRIP] swap1 div         // v/DRIP     | [rate]
-    nt_haverate jump
-    nt_roll:                 //            | [pf, now]
-    // remaining = pf - now — sub = top-second; top IS pf -> direct
-    sub                      //            | [remaining]
-    0x02 sload 0x40 shr [U128M] and        // rate      | [rate, remaining]
-    CMUL()                   // leftover   | [lo]
-    callvalue                //            | [v, lo]
-    CADD()                   // v + lo     | [sum]
-    [DRIP] swap1 div         // sum/DRIP   | [rate]
-    nt_haverate:             //            | [rate]
-    // uint128 cast TRUNCATES silently (reference behavior)
-    [U128M] and              //            | [r128]
-    // require newRate > 0
-    dup1 nt_pos jumpi
-    0x00 dup1 revert         // rate dust
-    nt_pos:                  //            | [r128]
-    // totalNotified += uint128(msg.value) — truncating cast, CHECKED u128
-    // add. Slot 0x06 low half; totalClaimed high half preserved exactly.
-    0x06 sload               //            | [s6, r128]
-    dup1 [U128M] and         // notified   | [notif, s6, r128]
-    callvalue [U128M] and    // v128 truncating cast    | [v128, notif, s6, r128]
-    add                      //            | [sum, s6, r128]
-    dup1 0x80 shr nt_bad jumpi  // u128 overflow -> revert empty
-    swap1                    //            | [s6, sum, r128]
-    dup1 0x80 shr 0x80 shl   // claimed high half only  | [hi, s6, sum, r128]
-    swap1 pop                // drop s6    | [hi, sum, r128]
-    or                       // disjoint bits           | [packed6, r128]
-    0x06                     //            | [key6, packed6, r128]
-    sstore                   //            | [r128]
-    // slot2' = pfNew | rate<<64 | now<<192
-    // pfNew = now + DRIP (uint64 CHECKED add)
-    dup1 0x110 mstore        // stash rate | [r128]
-    0x40 shl                 // rate<<64   | [rateHi]
-    0xa0 mload               // now        | [now, rateHi]
-    dup1 0xc0 shl            // now<<192   | [hiN, now, rateHi]
-    swap1                    //            | [now, hiN, rateHi]
-    [DRIP] add               // pfNew      | [pfNew, hiN, rateHi]
-    dup1 0x40 shr nt_bad jumpi   // u64 overflow (bits above 64 nonzero)
-    add                      // pfNew + rateHi (disjoint bits: pf<2^64,
-                             // rateHi zero below 64)  | [lo2, hiN]
-    add                      //            | [packed]
-    0x02                     //            | [key2, packed]
-    sstore                   //            | []
-    // emit RewardNotified(msg.value, newRate): two data words, no indexed
-    callvalue 0x00 mstore
-    0x110 mload 0x20 mstore
-    [NOTIFIED_TOPIC]
-    0x40
-    0x00
-    log1                     //            | []
-    stop
-    nt_bad:
     0x00 dup1 revert
 }

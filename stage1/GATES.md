@@ -107,8 +107,11 @@ by enthusiasm:
    stack call (go-libp2p vs rust-libp2p) locked by then, not
    assumed.
 4. **Settlement contract**: reference implementation, differential
-   fuzzing, Sepolia rehearsal. Successor election is a separate,
-   later, public process — never bundled with deployment.
+   fuzzing, Sepolia rehearsal. No successor election exists (Wolf
+   rulings 2026-12-18/19): there is no reserve contract in genesis
+   (reserve share 0%), so a future settlement contract is a separate
+   immutable deployment with no access to Stage 0 funds beyond its
+   own escrow.
 5. **Parameter locks**: every `PROPOSED` parameter that becomes
    immutable is locked explicitly, one decision at a time.
 6. **Operator tooling honest enough for PROVIDER_RISK.md's

@@ -17,15 +17,14 @@ pragma solidity ^0.8.26;
 // TODO-marked; arrange/assert bodies are complete wherever the reference
 // contracts suffice.
 //
-// Constructor wiring convention (shared, cross-contract):
+// Constructor wiring convention (shared, cross-contract; Wolf 2026-12-19):
 //   SeatToken(auction, vesting, seeder, seederCarveWad)
-//   SeatAuction(seatToken, vesting, reserve, seeder, startTime)
+//   SeatAuction(seatToken, vesting, seeder, startTime)
 //   SponsorshipVault(feeRouter, escrowCapWei)
-//   FeeRouter(founder, reserve, staking, decayBounds[4])
+//   FeeRouter(founder, seeder, mdinuTreasury, decayBounds[4])
 //   FounderVesting(beneficiary, seatToken, vestingSeconds)
-//   SeatStaking(seatToken, feeRouter, minStakeWad)
-//   BountyReserve(seatStaking)
-//   LiquiditySeeder(seatToken, seatAuction, uniswapFactory)
+//   SeatStaking(seatToken, minStakeWad)
+//   LiquiditySeeder(seatToken, seatAuction, factory, router, weth)
 // ============================================================================
 
 import "forge-std/Test.sol";
@@ -36,7 +35,6 @@ import "../reference/SponsorshipVault.sol";
 import "../reference/FeeRouter.sol";
 import "../reference/FounderVesting.sol";
 import "../reference/SeatStaking.sol";
-import "../reference/BountyReserve.sol";
 
 // ---------------------------------------------------------------------------
 // Handler: bounded random multi-actor sequences.
@@ -50,7 +48,6 @@ contract ModelNetHandler is Test {
     FeeRouter router;
     FounderVesting vesting;
     SeatStaking staking;
-    BountyReserve reserve;
 
     address[] actors;
     bytes32[] artifactIds;
@@ -61,23 +58,19 @@ contract ModelNetHandler is Test {
     uint256 public ghost_feesDeposited;      // sum of 3% fees skimmed at sponsor
     uint256 public ghost_netDeposited;       // sum of net escrow principal
     uint256 public ghost_withdrawn;          // sum of withdrawn principal
-    uint256 public ghost_rewardsNotified;    // ETH pushed into staking drip
-    uint256 public ghost_claimedStaking;     // sum of staking claims
-    uint256 public ghost_reserveReleased;
     uint256 public ghost_founderClaimed;
     uint256 public ghost_vestingEthIn;       // ETH pushed to vesting by buys
-    uint256 public ghost_reserveAuctionIn;   // auction 35% to reserve (excl. fee share)
-    uint256 public ghost_seederEthIn;        // seeder share ledger (via auction events)
+    uint256 public ghost_seederEthIn;        // auction 65% remainder to seeder
+    uint256 public ghost_depthPushed;        // FeeRouter depth pushes to seeder
 
     uint256 constant LAUNCH = 1798156800;
 
     constructor(
         SeatToken _token, SeatAuction _auction, SponsorshipVault _vault,
-        FeeRouter _router, FounderVesting _vesting, SeatStaking _staking,
-        BountyReserve _reserve
+        FeeRouter _router, FounderVesting _vesting, SeatStaking _staking
     ) {
         token = _token; auction = _auction; vault = _vault; router = _router;
-        vesting = _vesting; staking = _staking; reserve = _reserve;
+        vesting = _vesting; staking = _staking;
         for (uint256 i = 0; i < 5; i++) {
             actors.push(address(uint160(0x1000 + i)));
             vm.deal(actors[i], 10_000 ether);
@@ -108,8 +101,7 @@ contract ModelNetHandler is Test {
         ghost_totalBought += qty;
         ghost_totalCostPaid += cost;
         ghost_vestingEthIn += cost * 35 / 100;
-        ghost_reserveAuctionIn += cost * 35 / 100;
-        ghost_seederEthIn += cost - 2 * (cost * 35 / 100); // remainder share (§4.3)
+        ghost_seederEthIn += cost - (cost * 35 / 100); // 65% remainder share (§4.3)
     }
 
     function sponsor(uint256 actorSeed, uint256 artSeed, uint256 amountSeed) external {
@@ -155,21 +147,18 @@ contract ModelNetHandler is Test {
         staking.unstake(amount);
     }
 
-    function claim(uint256 actorSeed) external {
-        address a = _actor(actorSeed);
-        uint256 due = staking.earned(a);
-        vm.prank(a);
-        staking.claim();
-        // NOTE: reference claim pays accrued earned; exact paid amount should
-        // be read from the Claimed event or balance delta in the fuzz lane.
-        ghost_claimedStaking += due; // upper-bound ghost; invariant uses ≤
+    function claimFounder() external {
+        uint256 amount = router.founderClaimable();
+        if (amount == 0) return;
+        router.claimFounder();
+        ghost_founderClaimed += amount;
     }
 
     function distribute() external {
         // anyone may crank; donations modeled by direct sends in donate()
-        uint256 before = address(staking).balance;
+        uint256 before = router.seeder().balance;
         router.distribute();
-        ghost_rewardsNotified += address(staking).balance - before;
+        ghost_depthPushed += router.seeder().balance - before;
     }
 
     function donate(uint256 amountSeed) external {
@@ -192,11 +181,10 @@ contract ModelNetHandler is Test {
         vm.roll(block.number + jump / 12);
     }
 
-    // TODO(huff-fuzz): proposeSuccessor/voteSuccessor/release successor-flow
-    // handlers — depend on Dec 13 successor-mechanism decision (pure endowment
-    // vs capped vote); wire once the reference BountyReserve surface is final.
-    // TODO(huff-fuzz): seeder seed()/addLiquidity handlers — need a Uniswap
-    // V2 factory mock; LP-burn invariant #9 asserted there.
+    // Wolf ruling 2026-12-19: BountyReserve is deleted from genesis;
+    // SeatStaking has no reward/ETH path. TODO(fuzz-lane): seeder
+    // seed()/addLiquidity()/buybackBurn() handlers with a Uniswap V2 mock;
+    // LP-burn and buyback invariants asserted in Attacks2Seeder.
 }
 
 // ---------------------------------------------------------------------------
@@ -221,30 +209,24 @@ contract InvariantsTest is Test {
     FeeRouter router;
     FounderVesting vesting;
     SeatStaking staking;
-    BountyReserve reserve;
     ModelNetHandler handler;
 
     uint64[4] decayBounds = [uint64(1861315200), uint64(1955923200), uint64(2113776000), uint64(2587075200)];
 
     function setUp() public {
         uint64 n = vm.getNonce(address(this));
-        address preAuction = vm.computeCreateAddress(address(this), n + 5);
-        address preVesting = vm.computeCreateAddress(address(this), n + 4);
-        address preStaking = vm.computeCreateAddress(address(this), n + 3);
-        address preRouter = vm.computeCreateAddress(address(this), n + 2);
+        address preAuction = vm.computeCreateAddress(address(this), n + 4);
+        address preVesting = vm.computeCreateAddress(address(this), n + 3);
         address preSeeder = seederAddr;
         token = new SeatToken(preAuction, preVesting, preSeeder, SEEDER_CARVE);
-        reserve = new BountyReserve(preStaking, preRouter);
-        router = new FeeRouter(founder, address(reserve), preStaking, address(0x1071), decayBounds);
-        require(address(router) == preRouter, "wiring: router");
-        staking = new SeatStaking(address(token), address(router), MIN_STAKE, address(reserve));
-        require(address(staking) == preStaking, "wiring: staking");
+        router = new FeeRouter(founder, preSeeder, address(0x1071), decayBounds);
+        staking = new SeatStaking(address(token), MIN_STAKE);
         vesting = new FounderVesting(founder, address(token), LAUNCH, VESTING_SECONDS);
         require(address(vesting) == preVesting, "wiring: vesting");
-        auction = new SeatAuction(address(token), address(vesting), address(reserve), preSeeder, LAUNCH);
+        auction = new SeatAuction(address(token), address(vesting), preSeeder, LAUNCH);
         require(address(auction) == preAuction, "wiring: auction");
         vault = new SponsorshipVault(address(router), ESCROW_CAP);
-        handler = new ModelNetHandler(token, auction, vault, router, vesting, staking, reserve);
+        handler = new ModelNetHandler(token, auction, vault, router, vesting, staking);
         // start warped just past launch so buy paths are live
         vm.warp(LAUNCH + 1 hours);
 
@@ -255,7 +237,7 @@ contract InvariantsTest is Test {
         selectors[2] = ModelNetHandler.withdraw.selector;
         selectors[3] = ModelNetHandler.stake.selector;
         selectors[4] = ModelNetHandler.unstake.selector;
-        selectors[5] = ModelNetHandler.claim.selector;
+        selectors[5] = ModelNetHandler.claimFounder.selector;
         selectors[6] = ModelNetHandler.distribute.selector;
         selectors[7] = ModelNetHandler.donate.selector;
         selectors[8] = ModelNetHandler.release.selector;
@@ -287,16 +269,18 @@ contract InvariantsTest is Test {
 
     // ---- §8.3 proceeds conservation ------------------------------------------
     function invariant_proceedsConservation() public view {
-        // founderSent + reserveSent + seederSent == totalProceeds.
-        // vesting/reserve receipts are observable; seeder share is the
-        // remainder by construction (§4.3). Ghost ledger cross-check:
+        // founderSent + seederSent == totalProceeds (35% floor + remainder).
         assertLe(handler.ghost_vestingEthIn(), address(vesting).balance + vesting.ethReleased(),
                  "INV3: vesting receipts inconsistent with ghost ledger");
-        // exact conservation is asserted in Gate0 A111 per-buy; here the
-        // aggregate must never exceed totalProceeds:
-        assertLe(handler.ghost_vestingEthIn() + handler.ghost_reserveAuctionIn() + handler.ghost_seederEthIn(),
-                 auction.totalProceeds() + 1, // +1 slack: rounding to be tightened by fuzz lane
-                 "INV3: proceeds split exceeds totalProceeds");
+        assertEq(handler.ghost_vestingEthIn() + handler.ghost_seederEthIn(),
+                 auction.totalProceeds(),
+                 "INV3: 35/65 split does not conserve totalProceeds");
+        assertEq(address(vesting).balance + vesting.ethReleased(),
+                 handler.ghost_vestingEthIn(),
+                 "INV3: vesting ETH != 35% share");
+        assertEq(seederAddr.balance,
+                 handler.ghost_seederEthIn() + handler.ghost_depthPushed(),
+                 "INV3: seeder ETH != 65% remainder + fee depth");
     }
 
     // ---- §8.4 vault ledger consistency ---------------------------------------
@@ -312,13 +296,13 @@ contract InvariantsTest is Test {
 
     // ---- §8.5 fee router conservation -----------------------------------------
     function invariant_feeRouterConservation() public view {
-        // founderClaimable + already-distributed-out == total fees received.
-        // Distributed portions leave the router (pushed) except the founder
-        // pull share. Conservation form: everything the router ever received
-        // is either still inside (pendingFees/founderClaimable) or verifiably
-        // pushed to reserve/staking/founder. Fuzz-lane: track via events.
-        assertLe(router.founderClaimable() + router.pendingFees(), address(router).balance,
+        // Router obligations (pending + founder + mdinu pull) <= balance;
+        // depth shares are pushed to the seeder and never held at router.
+        uint256 obligations = uint256(router.founderClaimable()) +
+            uint256(router.mdinuClaimable()) + uint256(router.pendingFees());
+        assertLe(obligations, address(router).balance,
                  "INV5: router ledgers exceed balance");
+        assertEq(address(staking).balance, 0, "INV5: staking ETH path removed");
     }
 
     // ---- §8.6 vesting monotonicity --------------------------------------------
@@ -336,17 +320,17 @@ contract InvariantsTest is Test {
     function invariant_stakingConservation() public view {
         assertEq(token.balanceOf(address(staking)), staking.totalStaked(),
                  "INV7: staking token balance != totalStaked");
-        assertLe(handler.ghost_claimedStaking(), handler.ghost_rewardsNotified() + address(staking).balance + 1e18,
-                 "INV7: claims exceed notified rewards (loose bound; tighten with event tracking)");
+        assertEq(address(staking).balance, 0, "INV7: staking holds no ETH");
     }
 
-    // ---- §8.8 reserve window cap -------------------------------------------------
-    function invariant_reserveWindowCap() public view {
-        assertLe(reserve.totalReleased(), reserve.totalReceived(),
-                 "INV8: reserve released exceeds received");
-        // 2%/30d window cap enforced inside release(); cross-check the window
-        // ledger exposure the reference publishes. TODO(fuzz-lane): assert
-        // releasedThisWindow ≤ balance/50 once the reference exposes the view.
+    // ---- §8.8 no reserve vault remains (ruling 2026-12-19) ---------------------
+    function invariant_noReserveVault() public view {
+        assertEq(address(staking).balance, 0, "INV8: staking ETH path removed");
+        assertEq(address(auction).balance, 0, "INV8: auction holds no residual ETH");
+        assertEq(address(router).balance,
+                 uint256(router.founderClaimable()) + uint256(router.mdinuClaimable()) +
+                 uint256(router.pendingFees()),
+                 "INV8: router balance != accounted obligations");
     }
 
     // ---- §8.9 seeder LP burn -------------------------------------------------------
@@ -363,8 +347,10 @@ contract InvariantsTest is Test {
     function invariant_masterSolvency() public view {
         // no contract's ledger obligations exceed its holdings
         assertLe(vault.totalEscrow(), address(vault).balance, "INV10: vault insolvent");
-        assertLe(router.founderClaimable() + router.pendingFees(), address(router).balance, "INV10: router insolvent");
-        assertLe(reserve.totalReleased(), reserve.totalReceived(), "INV10: reserve insolvent");
+        assertLe(uint256(router.founderClaimable()) + uint256(router.mdinuClaimable()) +
+                 uint256(router.pendingFees()),
+                 address(router).balance, "INV10: router insolvent");
+        assertEq(address(staking).balance, 0, "INV10: staking ETH path removed");
         assertLe(token.balanceOf(address(staking)), TOTAL_SUPPLY, "INV10: staking over-allocated");
     }
 

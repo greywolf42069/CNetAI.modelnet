@@ -8,39 +8,27 @@ import "../reference/SponsorshipVault.sol";
 import "../reference/FeeRouter.sol";
 import "../reference/FounderVesting.sol";
 import "../reference/SeatStaking.sol";
-import "../reference/BountyReserve.sol";
 
-/// Batch-3 adversary tests (A121-A160 subset executable against reference).
-contract ReentrantClaimer {
-    FeeRouter router;
-    bool armed = true;
-    constructor(FeeRouter r) { router = r; }
-    function attack() external { router.claimFounder(); }
-    receive() external payable {
-        if (armed) { armed = false; try router.claimFounder() {} catch {} }
-    }
-}
-
+/// Batch-3 adversary tests (A121-A160 subset executable against reference),
+/// updated for the Wolf 2026-12-19 split ruling.
 contract AttacksTest is Test {
     uint64 constant LAUNCH = 1798156800;
     address founder = address(0xF00D);
     address mdinu = address(0x1071);
+    address constant DEPTH = address(0x5EED);
     SeatToken token; SeatAuction auction; SponsorshipVault vault;
-    FeeRouter router; FounderVesting vesting; SeatStaking staking; BountyReserve reserve;
+    FeeRouter router; FounderVesting vesting; SeatStaking staking;
     uint64[4] decayBounds = [uint64(1861315200), uint64(1955923200), uint64(2113776000), uint64(2587075200)];
 
     function setUp() public {
         uint64 n = vm.getNonce(address(this));
-        address preAuction = vm.computeCreateAddress(address(this), n + 5);
-        address preVesting = vm.computeCreateAddress(address(this), n + 4);
-        address preStaking = vm.computeCreateAddress(address(this), n + 3);
-        address preRouter = vm.computeCreateAddress(address(this), n + 2);
-        token = new SeatToken(preAuction, preVesting, address(0x5EED), 222e18);
-        reserve = new BountyReserve(preStaking, preRouter);
-        router = new FeeRouter(founder, address(reserve), preStaking, mdinu, decayBounds);
-        staking = new SeatStaking(address(token), address(router), 0.1e18, address(reserve));
+        address preAuction = vm.computeCreateAddress(address(this), n + 4);
+        address preVesting = vm.computeCreateAddress(address(this), n + 3);
+        token = new SeatToken(preAuction, preVesting, DEPTH, 222e18);
+        router = new FeeRouter(founder, DEPTH, mdinu, decayBounds);
+        staking = new SeatStaking(address(token), 0.1e18);
         vesting = new FounderVesting(founder, address(token), LAUNCH, 78_883_200);
-        auction = new SeatAuction(address(token), address(vesting), address(reserve), address(0x5EED), LAUNCH);
+        auction = new SeatAuction(address(token), address(vesting), DEPTH, LAUNCH);
         vault = new SponsorshipVault(address(router), 500 ether);
         vm.warp(LAUNCH + 1 hours);
         vm.deal(address(this), 10000 ether);
@@ -51,16 +39,17 @@ contract AttacksTest is Test {
         auction.buy{value: cost}(qty, cost, block.timestamp + 100);
     }
 
-    // A121 MDINU split exactness: 10.71% of founder gross, reserve/staking untouched
+    // A121 MDINU split exactness: 10.71% of founder gross, remainder depth.
     function test_A121_mdinuSplitExact() public {
+        uint256 depthBefore = DEPTH.balance;
         (bool ok,) = address(router).call{value: 100 ether}("");
         assertTrue(ok);
         router.distribute();
         // founder gross 40, mdinu 40*1071/10000 = 4.284, founder keeps 35.716
         assertEq(router.mdinuClaimable(), 4.284 ether);
         assertEq(router.founderClaimable(), 35.716 ether);
-        assertEq(reserve.totalReceived(), 40 ether);
-        assertEq(router.stakingAccrued(), 20 ether);
+        assertEq(DEPTH.balance - depthBefore, 60 ether);
+        assertEq(address(staking).balance, 0);
         router.claimMdinu();
         assertEq(mdinu.balance, 4.284 ether);
         assertEq(router.mdinuClaimable(), 0);
@@ -76,7 +65,6 @@ contract AttacksTest is Test {
 
     // A123 reentrant founder claim pays once
     function test_A123_reentrantClaim() public {
-        // founder is EOA here; use mdinu path analog via claimFounder CEI:
         (bool ok,) = address(router).call{value: 10 ether}("");
         assertTrue(ok);
         router.distribute();
@@ -96,13 +84,19 @@ contract AttacksTest is Test {
         assertEq(router.pendingFees(), 50 ether);
     }
 
-    // A125 buy protections: maxCost + deadline enforced
+    // A125 buy protections: maxCost + deadline enforced; proceeds split 35/65
     function test_A125_buyGuards() public {
         uint256 cost = auction.quote(1e18);
         vm.expectRevert();
         auction.buy{value: cost}(1e18, cost - 1, block.timestamp + 100);
         vm.expectRevert();
         auction.buy{value: cost}(1e18, cost, block.timestamp - 1);
+
+        uint256 vBefore = address(vesting).balance;
+        uint256 dBefore = DEPTH.balance;
+        auction.buy{value: cost}(1e18, cost, block.timestamp + 100);
+        assertEq(address(vesting).balance - vBefore, cost * 35 / 100);
+        assertEq(DEPTH.balance - dBefore, cost - (cost * 35 / 100));
     }
 
     // A126 integral > spot*qty ahead of schedule (A001 executable)
@@ -124,24 +118,44 @@ contract AttacksTest is Test {
         assertEq(address(this).balance - before, 0.97 ether);
     }
 
-    // A128 flash stake earns ~zero of drip
-    function test_A128_flashStake() public {
+    // A128 locking MNST earns nothing; fee depth goes to seeder sink.
+    function test_A128_lockingEarnsNothing() public {
         buySeats(10e18);
         token.approve(address(staking), 10e18);
         staking.stake(10e18);
+        assertEq(staking.totalStaked(), 10e18);
+        assertEq(address(staking).balance, 0);
+        uint256 depthBefore = DEPTH.balance;
         (bool ok,) = address(router).call{value: 100 ether}("");
         assertTrue(ok);
-        router.distribute(); // 20 ETH drip over 30d
-        // immediate claim: essentially nothing accrued
-        assertLt(staking.earned(address(this)), 0.001 ether);
-        vm.warp(block.timestamp + 30 days);
-        assertGt(staking.earned(address(this)), 19 ether);
+        router.distribute(); // 60% depth at X=40
+        assertEq(DEPTH.balance - depthBefore, 60 ether);
+        assertEq(address(staking).balance, 0);
+        // Immediate full unstake, no lockup, no reward claim surface.
+        staking.unstake(10e18);
+        assertEq(token.balanceOf(address(this)), 10e18);
+        assertEq(staking.totalStaked(), 0);
     }
 
-    // A129 notifyReward caller restriction
-    function test_A129_notifyOnlyRouter() public {
-        vm.expectRevert();
-        staking.notifyReward{value: 1 ether}();
+    // A129 removed reward/dispatch selectors and no payable path.
+    function test_A129_noRewardSurface() public {
+        (bool ok,) = address(staking).call{value: 1 ether}(
+            abi.encodeWithSignature("notifyReward()")
+        );
+        assertFalse(ok, "notifyReward removed");
+        (ok,) = address(staking).call{value: 1 ether}("");
+        assertFalse(ok, "staking has no receive");
+        bytes[5] memory cds = [
+            abi.encodeWithSignature("earned(address)", address(this)),
+            abi.encodeWithSignature("claim()"),
+            abi.encodeWithSignature("rewardRate()"),
+            abi.encodeWithSignature("feeRouter()"),
+            abi.encodeWithSignature("sweepSurplus()")
+        ];
+        for (uint256 i = 0; i < cds.length; i++) {
+            (ok,) = address(staking).staticcall(cds[i]);
+            assertFalse(ok, "removed staking selector must revert");
+        }
     }
 
     // A130 vesting: nothing before start+elapsed fraction, linear

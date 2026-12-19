@@ -9,14 +9,19 @@ pragma solidity ^0.8.26;
 // Known intentional divergence: revert DATA (reference has reason strings,
 // Huff reverts empty). Success/failure must still match exactly; revert
 // data is NEVER compared.
+//
+// Genesis splits (Wolf rulings 2026-12-18/19): founder decay
+// 40/25/15/10/5 (MDINU 10.71% of the founder slice), depth remainder
+// (100-X)% pushed to LiquiditySeeder. Reserve share 0% (BountyReserve
+// deleted, no voting at all), staking reward share 0% (no
+// stakingAccrued ledger, no hold/dust delivery path).
 
 import "forge-std/Test.sol";
 import "ref/reference/FeeRouter.sol";
 
 interface IFeeRouterMin {
     function founder() external view returns (address);
-    function reserve() external view returns (address);
-    function staking() external view returns (address);
+    function seeder() external view returns (address);
     function mdinuTreasury() external view returns (address);
     function decayBound0() external view returns (uint64);
     function decayBound1() external view returns (uint64);
@@ -24,7 +29,6 @@ interface IFeeRouterMin {
     function decayBound3() external view returns (uint64);
     function MDINU_BPS_OF_FOUNDER() external view returns (uint256);
     function founderClaimable() external view returns (uint128);
-    function stakingAccrued() external view returns (uint128);
     function lastDistribute() external view returns (uint64);
     function pendingFees() external view returns (uint128);
     function mdinuClaimable() external view returns (uint128);
@@ -35,58 +39,7 @@ interface IFeeRouterMin {
     function sweepSurplus() external;
 }
 
-/// @dev Mock SeatStaking sibling. totalStaked configurable; notifyReward
-///      records receipt and can reenter (target+data armed, disarmed before
-///      the inner call).
-contract MockStaking {
-    uint128 public totalStaked_;
-    bool public revertTotal;
-    bool public revertNotify;
-
-    uint256 public notifyTotal;
-    uint256 public notifyCount;
-
-    address public reenterTarget;
-    bytes public reenterData;
-    bool public reenterArmed;
-    bool public innerOk;
-
-    function setTotalStaked(uint128 v) external {
-        totalStaked_ = v;
-    }
-
-    function setRevertTotal(bool v) external {
-        revertTotal = v;
-    }
-
-    function setRevertNotify(bool v) external {
-        revertNotify = v;
-    }
-
-    function armReenter(address target, bytes memory data) external {
-        reenterTarget = target;
-        reenterData = data;
-        reenterArmed = true;
-    }
-
-    function totalStaked() external view returns (uint128) {
-        require(!revertTotal, "totalStaked revert");
-        return totalStaked_;
-    }
-
-    function notifyReward() external payable {
-        require(!revertNotify, "notify revert");
-        notifyTotal += msg.value;
-        notifyCount++;
-        if (reenterArmed) {
-            reenterArmed = false; // disarm BEFORE the inner call
-            (bool ok, ) = reenterTarget.call(reenterData);
-            innerOk = ok;
-        }
-    }
-}
-
-/// @dev Mock receiver for reserve/founder/mdinuTreasury. receive() records,
+/// @dev Mock receiver for seeder/founder/mdinuTreasury. receive() records,
 ///      can revert, can reenter (disarmed before the inner call).
 contract MockReceiver {
     bool public revertReceive;
@@ -131,8 +84,7 @@ contract Forcer {
 contract FeeRouterDiffTest is Test {
     address internal alice = makeAddr("alice");
     address internal bob = makeAddr("bob");
-    address internal eoaStaking = makeAddr("eoaStaking");
-    address internal eoaReserve = makeAddr("eoaReserve");
+    address internal eoaSeeder = makeAddr("eoaSeeder");
     address internal eoaFounder = makeAddr("eoaFounder");
     address internal eoaMdinu = makeAddr("eoaMdinu");
 
@@ -144,8 +96,7 @@ contract FeeRouterDiffTest is Test {
     struct Side {
         IFeeRouterMin router;
         MockReceiver founder;
-        MockReceiver reserve;
-        MockStaking staking;
+        MockReceiver seeder;
         MockReceiver mdinu;
     }
 
@@ -197,12 +148,11 @@ contract FeeRouterDiffTest is Test {
 
     function _deployHuff(
         address founder_,
-        address reserve_,
-        address staking_,
+        address seeder_,
         address mdinu_,
         uint64[4] memory bounds
     ) internal returns (address deployed) {
-        bytes memory init = abi.encodePacked(_creationCode(), abi.encode(founder_, reserve_, staking_, mdinu_, bounds));
+        bytes memory init = abi.encodePacked(_creationCode(), abi.encode(founder_, seeder_, mdinu_, bounds));
         assembly {
             deployed := create(0, add(init, 0x20), mload(init))
         }
@@ -219,19 +169,17 @@ contract FeeRouterDiffTest is Test {
         delete refSide;
         delete huffSide;
         refSide.founder = new MockReceiver();
-        refSide.reserve = new MockReceiver();
-        refSide.staking = new MockStaking();
+        refSide.seeder = new MockReceiver();
         refSide.mdinu = new MockReceiver();
         huffSide.founder = new MockReceiver();
-        huffSide.reserve = new MockReceiver();
-        huffSide.staking = new MockStaking();
+        huffSide.seeder = new MockReceiver();
         huffSide.mdinu = new MockReceiver();
         uint64[4] memory bounds = _defaultBounds();
         refSide.router = IFeeRouterMin(address(new FeeRouter(
-            address(refSide.founder), address(refSide.reserve), address(refSide.staking), address(refSide.mdinu), bounds
+            address(refSide.founder), address(refSide.seeder), address(refSide.mdinu), bounds
         )));
         address h = _deployHuff(
-            address(huffSide.founder), address(huffSide.reserve), address(huffSide.staking), address(huffSide.mdinu), bounds
+            address(huffSide.founder), address(huffSide.seeder), address(huffSide.mdinu), bounds
         );
         require(h != address(0), "huff deploy failed");
         huffSide.router = IFeeRouterMin(h);
@@ -242,10 +190,10 @@ contract FeeRouterDiffTest is Test {
     ///      SAME externally supplied addresses (EOAs have no per-side
     ///      identity). Mock fields keep stale pointers; mocksActive = false
     ///      guards the state compare.
-    function _deployBothCustom(address founder_, address reserve_, address staking_, address mdinu_) internal {
+    function _deployBothCustom(address founder_, address seeder_, address mdinu_) internal {
         uint64[4] memory bounds = _defaultBounds();
-        refSide.router = IFeeRouterMin(address(new FeeRouter(founder_, reserve_, staking_, mdinu_, bounds)));
-        address h = _deployHuff(founder_, reserve_, staking_, mdinu_, bounds);
+        refSide.router = IFeeRouterMin(address(new FeeRouter(founder_, seeder_, mdinu_, bounds)));
+        address h = _deployHuff(founder_, seeder_, mdinu_, bounds);
         require(h != address(0), "huff deploy failed");
         huffSide.router = IFeeRouterMin(h);
         mocksActive = false;
@@ -293,7 +241,6 @@ contract FeeRouterDiffTest is Test {
         IFeeRouterMin r = refSide.router;
         IFeeRouterMin h = huffSide.router;
         assertEq(h.founderClaimable(), r.founderClaimable(), "founderClaimable");
-        assertEq(h.stakingAccrued(), r.stakingAccrued(), "stakingAccrued");
         assertEq(h.lastDistribute(), r.lastDistribute(), "lastDistribute");
         assertEq(h.pendingFees(), r.pendingFees(), "pendingFees");
         assertEq(h.mdinuClaimable(), r.mdinuClaimable(), "mdinuClaimable");
@@ -301,54 +248,42 @@ contract FeeRouterDiffTest is Test {
         // Immutable-target balances equal across sides (meaningful always,
         // including custom EOA deploys).
         assertEq(r.founder().balance, h.founder().balance, "founder balance");
-        assertEq(r.reserve().balance, h.reserve().balance, "reserve balance");
-        assertEq(r.staking().balance, h.staking().balance, "staking balance");
+        assertEq(r.seeder().balance, h.seeder().balance, "seeder balance");
         assertEq(r.mdinuTreasury().balance, h.mdinuTreasury().balance, "mdinu balance");
-        // Huff spec-layout storage assertions (spec §3.4 is normative;
-        // the Solidity reference packs differently, so raw slots are
-        // checked against the HUFF layout using huff getter values only).
+        // Huff storage layout (Dec 19): slot0 founderClaimable low128 |
+        // lastDistribute <<128; slot1 pendingFees; slot2 mdinuClaimable.
+        // Raw slots checked against the HUFF layout using huff getters.
         assertEq(
             vm.load(address(h), bytes32(uint256(0))),
-            bytes32(uint256(h.founderClaimable())),
+            bytes32(uint256(h.founderClaimable()) | (uint256(h.lastDistribute()) << 128)),
             "huff slot0"
         );
         assertEq(
             vm.load(address(h), bytes32(uint256(1))),
-            bytes32(uint256(h.stakingAccrued()) | (uint256(h.lastDistribute()) << 128)),
+            bytes32(uint256(h.pendingFees())),
             "huff slot1"
         );
         assertEq(
             vm.load(address(h), bytes32(uint256(2))),
-            bytes32(uint256(h.pendingFees())),
-            "huff slot2"
-        );
-        assertEq(
-            vm.load(address(h), bytes32(uint256(3))),
             bytes32(uint256(h.mdinuClaimable())),
-            "huff slot3"
+            "huff slot2"
         );
         if (mocksActive) {
             assertEq(huffSide.founder.receivedTotal(), refSide.founder.receivedTotal(), "founder receivedTotal");
             assertEq(huffSide.founder.receivedCount(), refSide.founder.receivedCount(), "founder receivedCount");
-            assertEq(huffSide.reserve.receivedTotal(), refSide.reserve.receivedTotal(), "reserve receivedTotal");
-            assertEq(huffSide.reserve.receivedCount(), refSide.reserve.receivedCount(), "reserve receivedCount");
+            assertEq(huffSide.seeder.receivedTotal(), refSide.seeder.receivedTotal(), "seeder receivedTotal");
+            assertEq(huffSide.seeder.receivedCount(), refSide.seeder.receivedCount(), "seeder receivedCount");
             assertEq(huffSide.mdinu.receivedTotal(), refSide.mdinu.receivedTotal(), "mdinu receivedTotal");
             assertEq(huffSide.mdinu.receivedCount(), refSide.mdinu.receivedCount(), "mdinu receivedCount");
-            assertEq(huffSide.staking.notifyTotal(), refSide.staking.notifyTotal(), "staking notifyTotal");
-            assertEq(huffSide.staking.notifyCount(), refSide.staking.notifyCount(), "staking notifyCount");
         }
     }
 
     // ---- config helpers (apply to BOTH sides) --------------------------------
 
-    function _setStaked(uint128 v) internal {
-        refSide.staking.setTotalStaked(v);
-        huffSide.staking.setTotalStaked(v);
-    }
 
-    function _setReserveRevert(bool v) internal {
-        refSide.reserve.setRevertReceive(v);
-        huffSide.reserve.setRevertReceive(v);
+    function _setSeederRevert(bool v) internal {
+        refSide.seeder.setRevertReceive(v);
+        huffSide.seeder.setRevertReceive(v);
     }
 
     function _setFounderRevert(bool v) internal {
@@ -361,19 +296,11 @@ contract FeeRouterDiffTest is Test {
         huffSide.mdinu.setRevertReceive(v);
     }
 
-    function _setNotifyRevert(bool v) internal {
-        refSide.staking.setRevertNotify(v);
-        huffSide.staking.setRevertNotify(v);
-    }
 
-    function _setTotalRevert(bool v) internal {
-        refSide.staking.setRevertTotal(v);
-        huffSide.staking.setRevertTotal(v);
-    }
 
-    function _armReserveReenter(bytes memory data) internal {
-        refSide.reserve.armReenter(address(refSide.router), data);
-        huffSide.reserve.armReenter(address(huffSide.router), data);
+    function _armSeederReenter(bytes memory data) internal {
+        refSide.seeder.armReenter(address(refSide.router), data);
+        huffSide.seeder.armReenter(address(huffSide.router), data);
     }
 
     function _armFounderReenter(bytes memory data) internal {
@@ -386,10 +313,6 @@ contract FeeRouterDiffTest is Test {
         huffSide.mdinu.armReenter(address(huffSide.router), data);
     }
 
-    function _armStakingReenter(bytes memory data) internal {
-        refSide.staking.armReenter(address(refSide.router), data);
-        huffSide.staking.armReenter(address(huffSide.router), data);
-    }
 
     // ---- convenience calldata -------------------------------------------------
 
@@ -417,11 +340,10 @@ contract FeeRouterDiffTest is Test {
         IFeeRouterMin r = refSide.router;
         IFeeRouterMin h = huffSide.router;
         assertEq(h.founder(), address(huffSide.founder));
-        assertEq(h.reserve(), address(huffSide.reserve));
-        assertEq(h.staking(), address(huffSide.staking));
+        assertEq(h.seeder(), address(huffSide.seeder));
         assertEq(h.mdinuTreasury(), address(huffSide.mdinu));
         assertEq(r.founder(), address(refSide.founder));
-        assertEq(r.reserve(), address(refSide.reserve));
+        assertEq(r.seeder(), address(refSide.seeder));
         assertEq(h.decayBound0(), B0);
         assertEq(h.decayBound1(), B1);
         assertEq(h.decayBound2(), B2);
@@ -430,11 +352,10 @@ contract FeeRouterDiffTest is Test {
         // zero state
         assertEq(h.founderClaimable(), 0);
         assertEq(h.mdinuClaimable(), 0);
-        assertEq(h.stakingAccrued(), 0);
         assertEq(h.pendingFees(), 0);
         assertEq(h.lastDistribute(), 0);
-        // deployed code = runtime template + 256-byte immutable trailer
-        assertEq(address(h).code.length, _runtimeTemplateLen() + 256, "huff deployed codesize");
+        // deployed code = runtime template + 224-byte immutable trailer
+        assertEq(address(h).code.length, _runtimeTemplateLen() + 224, "huff deployed codesize");
     }
 
     // =========================================================================
@@ -444,46 +365,40 @@ contract FeeRouterDiffTest is Test {
     function test_ctor_reverts_zero_addresses() public {
         uint64[4] memory bounds = _defaultBounds();
         address f = address(refSide.founder);
-        address rv = address(refSide.reserve);
-        address st = address(refSide.staking);
+        address sd = address(refSide.seeder);
         address md = address(refSide.mdinu);
-        assertEq(_deployHuff(address(0), rv, st, md, bounds), address(0));
-        assertEq(_deployHuff(f, address(0), st, md, bounds), address(0));
-        assertEq(_deployHuff(f, rv, address(0), md, bounds), address(0));
-        assertEq(_deployHuff(f, rv, st, address(0), bounds), address(0));
+        assertEq(_deployHuff(address(0), sd, md, bounds), address(0));
+        assertEq(_deployHuff(f, address(0), md, bounds), address(0));
+        assertEq(_deployHuff(f, sd, address(0), bounds), address(0));
         vm.expectRevert();
-        new FeeRouter(address(0), rv, st, md, bounds);
+        new FeeRouter(address(0), sd, md, bounds);
         vm.expectRevert();
-        new FeeRouter(f, address(0), st, md, bounds);
+        new FeeRouter(f, address(0), md, bounds);
         vm.expectRevert();
-        new FeeRouter(f, rv, address(0), md, bounds);
-        vm.expectRevert();
-        new FeeRouter(f, rv, st, address(0), bounds);
+        new FeeRouter(f, sd, address(0), bounds);
     }
 
     function test_ctor_reverts_bad_bounds() public {
         address f = address(refSide.founder);
-        address rv = address(refSide.reserve);
-        address st = address(refSide.staking);
+        address sd = address(refSide.seeder);
         address md = address(refSide.mdinu);
         uint64[4] memory bad0 = [uint64(0), B1, B2, B3];
         uint64[4] memory badEq = [uint64(B0), B0, B2, B3];
         uint64[4] memory badOrd = [uint64(B0), B2, B1, B3]; // b1 > b2
-        assertEq(_deployHuff(f, rv, st, md, bad0), address(0));
-        assertEq(_deployHuff(f, rv, st, md, badEq), address(0));
-        assertEq(_deployHuff(f, rv, st, md, badOrd), address(0));
+        assertEq(_deployHuff(f, sd, md, bad0), address(0));
+        assertEq(_deployHuff(f, sd, md, badEq), address(0));
+        assertEq(_deployHuff(f, sd, md, badOrd), address(0));
         vm.expectRevert();
-        new FeeRouter(f, rv, st, md, bad0);
+        new FeeRouter(f, sd, md, bad0);
         vm.expectRevert();
-        new FeeRouter(f, rv, st, md, badEq);
+        new FeeRouter(f, sd, md, badEq);
         vm.expectRevert();
-        new FeeRouter(f, rv, st, md, badOrd);
+        new FeeRouter(f, sd, md, badOrd);
     }
 
     function test_ctor_reverts_dirty_words() public {
         bytes32 fw = bytes32(uint256(uint160(address(refSide.founder))));
-        bytes32 rw = bytes32(uint256(uint160(address(refSide.reserve))));
-        bytes32 sw = bytes32(uint256(uint160(address(refSide.staking))));
+        bytes32 rw = bytes32(uint256(uint160(address(refSide.seeder))));
         bytes32 mw = bytes32(uint256(uint160(address(refSide.mdinu))));
         bytes32 b0 = bytes32(uint256(B0));
         bytes32 b1 = bytes32(uint256(B1));
@@ -492,10 +407,10 @@ contract FeeRouterDiffTest is Test {
 
         // founder word with bit 200 set (dirty high bits)
         bytes32 dirtyF = bytes32((uint256(1) << 200) | uint256(uint160(address(refSide.founder))));
-        bytes memory argsDirtyF = abi.encodePacked(dirtyF, rw, sw, mw, b0, b1, b2, b3);
+        bytes memory argsDirtyF = abi.encodePacked(dirtyF, rw, mw, b0, b1, b2, b3);
         // bound0 word with bit 100 set (dirty uint64)
         bytes32 dirtyB0 = bytes32((uint256(1) << 100) | uint256(B0));
-        bytes memory argsDirtyB0 = abi.encodePacked(fw, rw, sw, mw, dirtyB0, b1, b2, b3);
+        bytes memory argsDirtyB0 = abi.encodePacked(fw, rw, mw, dirtyB0, b1, b2, b3);
 
         assertEq(_deployHuffRaw(argsDirtyF), address(0), "huff dirty founder deployed");
         assertEq(_deployHuffRaw(argsDirtyB0), address(0), "huff dirty b0 deployed");
@@ -530,8 +445,7 @@ contract FeeRouterDiffTest is Test {
         // fresh router, nothing pending: success, no state change
         assertTrue(_both(alice, _distributeData()));
         assertEq(refSide.router.lastDistribute(), 0);
-        // real distribute, then second is a no-op (staking delivered)
-        _setStaked(1 ether);
+        // real distribute, then second is a no-op (depth pushed)
         assertTrue(_both(alice, hex"", 100 ether));
         assertTrue(_both(alice, _distributeData()));
         uint64 ld = refSide.router.lastDistribute();
@@ -567,23 +481,21 @@ contract FeeRouterDiffTest is Test {
             uint256(1.071 ether),
             uint256(0.5355 ether)
         ];
-        uint256[5] memory reserveExp = [
-            uint256(40 ether),
-            uint256(55 ether),
-            uint256(65 ether),
-            uint256(70 ether),
-            uint256(75 ether)
+        uint256[5] memory depthExp = [
+            uint256(60 ether),
+            uint256(75 ether),
+            uint256(85 ether),
+            uint256(90 ether),
+            uint256(95 ether)
         ];
         for (uint256 i = 0; i < 5; i++) {
             _deployBoth();
             vm.warp(times[i]);
-            _setStaked(1 ether);
-            assertTrue(_both(alice, hex"", 100 ether));
+                assertTrue(_both(alice, hex"", 100 ether));
             assertTrue(_both(alice, _distributeData()));
             assertEq(refSide.router.founderClaimable(), founderExp[i], "founder share");
             assertEq(refSide.router.mdinuClaimable(), mdinuExp[i], "mdinu share");
-            assertEq(refSide.reserve.receivedTotal(), reserveExp[i], "reserve pushed");
-            assertEq(refSide.staking.notifyTotal(), 20 ether, "staking pushed");
+            assertEq(refSide.seeder.receivedTotal(), depthExp[i], "depth remainder pushed");
             // claims pay the mocks, claimables zero
             assertTrue(_both(bob, _claimFounderData()));
             assertTrue(_both(bob, _claimMdinuData()));
@@ -604,76 +516,66 @@ contract FeeRouterDiffTest is Test {
         ];
         for (uint256 i = 0; i < amounts.length; i++) {
             _deployBoth();
-            _setStaked(1 ether);
-            assertTrue(_both(alice, hex"", amounts[i]));
+                assertTrue(_both(alice, hex"", amounts[i]));
             assertTrue(_both(alice, _distributeData()));
             uint256 sum = uint256(refSide.router.founderClaimable())
                 + uint256(refSide.router.mdinuClaimable())
-                + refSide.reserve.receivedTotal()
-                + refSide.staking.notifyTotal()
-                + uint256(refSide.router.stakingAccrued());
+                + refSide.seeder.receivedTotal();
             assertEq(sum, amounts[i], "exactness identity violated");
         }
     }
 
     // =========================================================================
-    // 6. No-stakers hold + redelivery of the backlog
+    // 6. Depth remainder is always pushed; no hold/dust path exists
     // =========================================================================
 
-    function test_noStakers_hold_and_redeliver() public {
-        _setStaked(0);
+
+    function test_depth_pushed_no_hold() public {
+        // No stakers concept reaches FeeRouter: the full (100-X)% depth
+        // remainder is pushed on the first crank, nothing is held back.
         assertTrue(_both(alice, hex"", 100 ether));
         assertTrue(_both(alice, _distributeData()));
-        assertEq(refSide.reserve.receivedTotal(), 40 ether, "reserve pushed");
-        assertEq(refSide.router.stakingAccrued(), 20 ether, "staking held");
-        assertEq(refSide.staking.notifyTotal(), 0, "nothing notified");
-        // backlog-only crank: still held
+        assertEq(refSide.seeder.receivedTotal(), 60 ether, "depth pushed in full");
+        assertEq(refSide.seeder.receivedCount(), 1);
+        // second crank is a no-op: no double depth push
         assertTrue(_both(alice, _distributeData()));
-        assertEq(refSide.router.stakingAccrued(), 20 ether);
-        assertEq(refSide.staking.notifyTotal(), 0);
-        assertEq(refSide.reserve.receivedTotal(), 40 ether, "no double reserve push");
-        // stakers appear; new fees crank the backlog out
-        _setStaked(1 ether);
+        assertEq(refSide.seeder.receivedTotal(), 60 ether, "no double depth push");
+        assertEq(refSide.seeder.receivedCount(), 1);
+        // new fees push only their own depth remainder
         assertTrue(_both(alice, hex"", 50 ether));
         assertTrue(_both(alice, _distributeData()));
-        assertEq(refSide.staking.notifyTotal(), 30 ether, "20 backlog + 10 new");
-        assertEq(refSide.router.stakingAccrued(), 0);
+        assertEq(refSide.seeder.receivedTotal(), 90 ether, "60 + 30 new depth");
+    }
+
+    function test_depth_dust_pushed_not_held() public {
+        // Dust-sized fees: depth remainder is pushed immediately; there
+        // is no dust threshold and no staking delivery to wait for.
+        // 12,900,000 wei at X=40: founderGross 5,160,000, MDINU 552,636,
+        // founder 4,607,364, depth remainder 7,740,000.
+        assertTrue(_both(alice, hex"", 12_900_000));
+        assertTrue(_both(alice, _distributeData()));
+        assertEq(refSide.seeder.receivedTotal(), 7_740_000, "dust depth pushed");
+        assertEq(refSide.router.founderClaimable(), 4_607_364);
+        assertEq(refSide.router.mdinuClaimable(), 552_636);
+        assertEq(refSide.router.pendingFees(), 0);
+    }
+
+    function test_old_reserve_staking_surfaces_revert() public {
+        // Reserve share 0% / staking share 0%: the old getters and
+        // delivery surface must not exist on either implementation.
+        assertFalse(_both(alice, abi.encodeWithSignature("reserve()")));
+        assertFalse(_both(alice, abi.encodeWithSignature("staking()")));
+        assertFalse(_both(alice, abi.encodeWithSignature("stakingAccrued()")));
+        assertFalse(_both(alice, abi.encodeWithSignature("notifyReward()"), 1 ether));
     }
 
     // =========================================================================
-    // 7. Dust boundary + totalStaked short-circuit
+    // 7. (removed: dust boundary / totalStaked short-circuit — no staking
+    //    share exists in genesis)
     // =========================================================================
 
-    function test_dust_boundary_delivery() public {
-        _setStaked(1 ether);
-        assertTrue(_both(alice, hex"", 12_960_000));
-        assertTrue(_both(alice, _distributeData()));
-        assertEq(refSide.staking.notifyTotal(), 2_592_000, "exactly 30 days delivered");
-        assertEq(refSide.router.stakingAccrued(), 0);
-    }
 
-    function test_dust_below_boundary_held() public {
-        _setStaked(1 ether);
-        assertTrue(_both(alice, hex"", 12_900_000));
-        assertTrue(_both(alice, _distributeData()));
-        assertEq(refSide.staking.notifyTotal(), 0, "dust held despite stakers");
-        assertEq(refSide.router.stakingAccrued(), 2_580_000);
-    }
 
-    function test_dust_shortcircuits_totalStaked() public {
-        // staking share below dust threshold: totalStaked is never consulted,
-        // so a reverting totalStaked does not block distribute.
-        _setStaked(1 ether);
-        _setTotalRevert(true);
-        assertTrue(_both(alice, hex"", 12_900_000));
-        assertTrue(_both(alice, _distributeData()));
-        assertEq(refSide.router.stakingAccrued(), 2_580_000);
-        // large amount: stakingOut >= dust threshold -> totalStaked IS called
-        // -> reverting totalStaked bricks the whole distribute.
-        assertTrue(_both(alice, hex"", 100 ether));
-        assertFalse(_both(alice, _distributeData()));
-        assertEq(refSide.router.pendingFees(), 100 ether, "pending intact");
-    }
 
     // =========================================================================
     // 8. Claims
@@ -683,7 +585,6 @@ contract FeeRouterDiffTest is Test {
         // nothing accrued yet: both revert
         assertFalse(_both(alice, _claimFounderData()));
         assertFalse(_both(alice, _claimMdinuData()));
-        _setStaked(1 ether);
         assertTrue(_both(alice, hex"", 100 ether));
         assertTrue(_both(alice, _distributeData()));
         // random caller triggers; paid to the hardcoded mocks
@@ -699,7 +600,6 @@ contract FeeRouterDiffTest is Test {
     }
 
     function test_claim_recipient_reverts() public {
-        _setStaked(1 ether);
         assertTrue(_both(alice, hex"", 100 ether));
         assertTrue(_both(alice, _distributeData()));
         // founder revertReceive -> claim fails, claimable intact
@@ -723,27 +623,25 @@ contract FeeRouterDiffTest is Test {
     // =========================================================================
 
     function test_sweep_forced_eth() public {
-        _setStaked(1 ether);
         assertTrue(_both(alice, hex"", 10 ether));
         vm.deal(address(this), 20 ether); // fund the Forcer creations
         new Forcer{value: 7 ether}(address(refSide.router));
         new Forcer{value: 7 ether}(address(huffSide.router));
         assertTrue(_both(alice, _distributeData()));
-        // only the 10 ether of pending was split
-        assertEq(refSide.reserve.receivedTotal(), 4 ether);
+        // only the 10 ether of pending was split (depth = 60% at X=40)
+        assertEq(refSide.seeder.receivedTotal(), 6 ether);
         assertEq(refSide.router.pendingFees(), 0);
         // forced 7 ether is inert surplus; sweep moves it to pending
         assertTrue(_both(alice, _sweepData()));
         assertEq(refSide.router.pendingFees(), 7 ether);
         assertTrue(_both(alice, _distributeData()));
-        assertEq(refSide.reserve.receivedTotal(), 4 ether + 2.8 ether, "7 split x=40");
+        assertEq(refSide.seeder.receivedTotal(), 6 ether + 4.2 ether, "7 split x=40 depth 60%");
         assertEq(refSide.router.pendingFees(), 0);
         // no surplus left
         assertFalse(_both(alice, _sweepData()));
     }
 
     function test_sweep_with_obligations() public {
-        _setStaked(1 ether);
         assertTrue(_both(alice, hex"", 100 ether));
         assertTrue(_both(alice, _distributeData()));
         // founder/mdinu claimables outstanding; force extra ETH on top
@@ -759,78 +657,63 @@ contract FeeRouterDiffTest is Test {
     }
 
     // =========================================================================
-    // 10. Reserve push failure rolls back everything
+    // 10. Seeder depth push failure rolls back everything
     // =========================================================================
 
-    function test_reserve_push_failure() public {
-        _setStaked(1 ether);
-        _setReserveRevert(true);
+    function test_seeder_push_failure() public {
+        _setSeederRevert(true);
         assertTrue(_both(alice, hex"", 100 ether));
         assertFalse(_both(alice, _distributeData()));
         assertEq(refSide.router.pendingFees(), 100 ether, "pending intact");
-        assertEq(refSide.reserve.receivedTotal(), 0);
+        assertEq(refSide.seeder.receivedTotal(), 0);
         assertEq(refSide.router.founderClaimable(), 0, "full rollback");
-        _setReserveRevert(false);
+        _setSeederRevert(false);
         assertTrue(_both(alice, _distributeData()));
-        assertEq(refSide.reserve.receivedTotal(), 40 ether);
+        assertEq(refSide.seeder.receivedTotal(), 60 ether);
     }
 
     // =========================================================================
-    // 11. notifyReward failure rolls back everything
+    // 11. Depth push happens exactly once per crank
     // =========================================================================
 
-    function test_notify_failure() public {
-        _setStaked(1 ether);
-        _setNotifyRevert(true);
+    function test_depth_push_exactly_once() public {
         assertTrue(_both(alice, hex"", 100 ether));
-        assertFalse(_both(alice, _distributeData()));
-        assertEq(refSide.reserve.receivedTotal(), 0, "reserve push rolled back");
-        assertEq(refSide.router.pendingFees(), 100 ether, "pending intact");
-        _setNotifyRevert(false);
         assertTrue(_both(alice, _distributeData()));
-        assertEq(refSide.staking.notifyTotal(), 20 ether);
+        assertEq(refSide.seeder.receivedTotal(), 60 ether);
+        assertEq(refSide.seeder.receivedCount(), 1);
+        assertTrue(_both(alice, _distributeData()));
+        assertEq(refSide.seeder.receivedCount(), 1, "empty crank pushes nothing");
     }
+
 
     // =========================================================================
     // 12. EOA siblings
     // =========================================================================
 
-    function test_eoa_staking_reverts_on_delivery() public {
-        _deployBothCustom(eoaFounder, eoaReserve, eoaStaking, eoaMdinu);
+
+
+    function test_eoa_seeder_receives_depth_push() public {
+        _deployBothCustom(eoaFounder, eoaSeeder, eoaMdinu);
         assertTrue(_both(alice, hex"", 100 ether));
-        assertFalse(_both(alice, _distributeData()));
-        assertEq(refSide.router.pendingFees(), 100 ether);
+        uint256 before = eoaSeeder.balance;
+        assertTrue(_both(alice, _distributeData()));
+        // x=40: depth remainder = 60 ether pushed to the plain EOA
+        // (low-level call, no extcodesize requirement). NOTE: both the
+        // Huff and the reference router share this one EOA address
+        // (_deployBothCustom), so the delta is 2x the single-side push.
+        assertEq(eoaSeeder.balance - before, 120 ether, "EOA seeder paid by both sides");
     }
 
-    function test_eoa_staking_dust_held_succeeds() public {
-        _deployBothCustom(eoaFounder, eoaReserve, eoaStaking, eoaMdinu);
+    function test_eoa_seeder_dust_depth_pushed() public {
+        _deployBothCustom(eoaFounder, eoaSeeder, eoaMdinu);
         assertTrue(_both(alice, hex"", 12_900_000));
-        // dust share: totalStaked never called -> EOA staking irrelevant
+        uint256 before = eoaSeeder.balance;
         assertTrue(_both(alice, _distributeData()));
-        assertEq(refSide.router.stakingAccrued(), 2_580_000);
-    }
-
-    function test_eoa_reserve_receives_push() public {
-        // Shared staking mock for both routers (custom deploy disables the
-        // mock-counter compare; staking mock state is configurationally
-        // identical for both sides throughout this test).
-        MockStaking shared = new MockStaking();
-        shared.setTotalStaked(1 ether);
-        _deployBothCustom(eoaFounder, eoaReserve, address(shared), eoaMdinu);
-        assertTrue(_both(alice, hex"", 100 ether));
-        uint256 before = eoaReserve.balance;
-        assertTrue(_both(alice, _distributeData()));
-        // x=40: reserve share = 40 ether pushed to the plain EOA (low-level
-        // call, no extcodesize requirement). NOTE: both the Huff and the
-        // reference router share this one EOA address (_deployBothCustom),
-        // so the measured delta is 2x the single-side payment.
-        assertEq(eoaReserve.balance - before, 80 ether, "EOA reserve paid by both sides");
+        assertEq(eoaSeeder.balance - before, 2 * 7_740_000, "dust depth to EOA, both sides");
     }
 
     function test_eoa_founder_claim() public {
-        MockStaking shared = new MockStaking();
-        shared.setTotalStaked(1 ether);
-        _deployBothCustom(eoaFounder, eoaReserve, address(shared), eoaMdinu);
+        _deployBothCustom(eoaFounder, eoaSeeder, eoaMdinu);
         assertTrue(_both(alice, hex"", 100 ether));
         assertTrue(_both(alice, _distributeData()));
         uint256 before = eoaFounder.balance;
@@ -845,31 +728,17 @@ contract FeeRouterDiffTest is Test {
     // 13. Reentrancy
     // =========================================================================
 
-    function test_reenter_reserve_distribute_deliver_case() public {
-        _setStaked(1 ether);
-        _armReserveReenter(_distributeData());
+    function test_reenter_seeder_distribute() public {
+        _armSeederReenter(_distributeData());
         assertTrue(_both(alice, hex"", 100 ether));
         assertTrue(_both(alice, _distributeData()));
         // inner distribute: pending already zero -> early return; paid once
-        assertEq(refSide.reserve.receivedTotal(), 40 ether);
-        assertEq(refSide.reserve.receivedCount(), 1);
-        assertEq(refSide.staking.notifyTotal(), 20 ether);
+        assertEq(refSide.seeder.receivedTotal(), 60 ether);
+        assertEq(refSide.seeder.receivedCount(), 1);
     }
 
-    function test_reenter_reserve_distribute_hold_case() public {
-        _setStaked(0);
-        _armReserveReenter(_distributeData());
-        assertTrue(_both(alice, hex"", 100 ether));
-        assertTrue(_both(alice, _distributeData()));
-        // inner crank sees the 20 ether backlog but zero stakers: still held,
-        // no double reserve push.
-        assertEq(refSide.reserve.receivedTotal(), 40 ether);
-        assertEq(refSide.reserve.receivedCount(), 1);
-        assertEq(refSide.router.stakingAccrued(), 20 ether);
-    }
 
     function test_reenter_founder_claimFounder() public {
-        _setStaked(1 ether);
         assertTrue(_both(alice, hex"", 100 ether));
         assertTrue(_both(alice, _distributeData()));
         _armFounderReenter(_claimFounderData());
@@ -881,7 +750,6 @@ contract FeeRouterDiffTest is Test {
     }
 
     function test_reenter_mdinu_claimMdinu() public {
-        _setStaked(1 ether);
         assertTrue(_both(alice, hex"", 100 ether));
         assertTrue(_both(alice, _distributeData()));
         _armMdinuReenter(_claimMdinuData());
@@ -891,28 +759,17 @@ contract FeeRouterDiffTest is Test {
         assertEq(refSide.mdinu.receivedTotal(), 4.284 ether);
     }
 
-    function test_reenter_staking_notify_distribute() public {
-        _setStaked(1 ether);
-        _armStakingReenter(_distributeData());
-        assertTrue(_both(alice, hex"", 100 ether));
-        assertTrue(_both(alice, _distributeData()));
-        // inner distribute early-returns; everything paid exactly once
-        assertEq(refSide.staking.notifyTotal(), 20 ether);
-        assertEq(refSide.staking.notifyCount(), 1);
-        assertEq(refSide.reserve.receivedTotal(), 40 ether);
-    }
 
-    function test_reenter_reserve_claimFounder() public {
-        _setStaked(1 ether);
+    function test_reenter_seeder_claimFounder() public {
         // seed a founder claimable in a first crank
         assertTrue(_both(alice, hex"", 100 ether));
         assertTrue(_both(alice, _distributeData()));
         assertEq(refSide.router.founderClaimable(), 35.716 ether);
-        // second crank: reserve reenters claimFounder mid-distribute
-        _armReserveReenter(_claimFounderData());
+        // second crank: seeder reenters claimFounder mid-distribute
+        _armSeederReenter(_claimFounderData());
         assertTrue(_both(alice, hex"", 50 ether));
         assertTrue(_both(alice, _distributeData()));
-        // effects precede the reserve push: the inner claim pays the
+        // effects precede the depth push: the inner claim pays the
         // COMBINED claimable (36 accrued + 18 new x=40 gross*0.8929
         // precisely: 50e18*40/100 = 20e18 gross, minus 10.71% -> 17.858e18)
         // exactly once; final claimable is zero.
@@ -1014,7 +871,6 @@ contract FeeRouterDiffTest is Test {
     // =========================================================================
 
     function test_lastDistribute() public {
-        _setStaked(1 ether);
         assertTrue(_both(alice, hex"", 1 ether));
         uint256 t0 = block.timestamp;
         assertTrue(_both(alice, _distributeData()));
@@ -1055,7 +911,7 @@ contract FeeRouterDiffTest is Test {
     // 18. Fuzz: arbitrary split
     // =========================================================================
 
-    function testFuzz_split(uint256 amount, uint8 tier, bool staked) public {
+    function testFuzz_split(uint256 amount, uint8 tier) public {
         amount = bound(amount, 0, 1000 ether);
         uint256[5] memory times = [
             uint256(B0) - 1,
@@ -1065,14 +921,11 @@ contract FeeRouterDiffTest is Test {
             uint256(B3)
         ];
         vm.warp(times[uint256(tier) % 5]);
-        _setStaked(staked ? 1 ether : 0);
         if (amount > 0) assertTrue(_both(alice, hex"", amount));
         assertTrue(_both(alice, _distributeData()));
         uint256 sum = uint256(refSide.router.founderClaimable())
             + uint256(refSide.router.mdinuClaimable())
-            + refSide.reserve.receivedTotal()
-            + refSide.staking.notifyTotal()
-            + uint256(refSide.router.stakingAccrued());
+            + refSide.seeder.receivedTotal();
         assertEq(sum, amount, "exactness identity violated");
         if (refSide.router.founderClaimable() > 0) assertTrue(_both(bob, _claimFounderData()));
         if (refSide.router.mdinuClaimable() > 0) assertTrue(_both(bob, _claimMdinuData()));
@@ -1084,7 +937,7 @@ contract FeeRouterDiffTest is Test {
 
     function testFuzz_sequence(uint256 seed) public {
         uint256 s = seed;
-        bool staked;
+        bool seederReverts;
         for (uint256 i = 0; i < 8; i++) {
             s = uint256(keccak256(abi.encode(s, i)));
             uint256 op = s % 7;
@@ -1102,8 +955,8 @@ contract FeeRouterDiffTest is Test {
             } else if (op == 5) {
                 vm.warp(block.timestamp + 40 days);
             } else {
-                staked = !staked;
-                _setStaked(staked ? 1 ether : 0);
+                seederReverts = !seederReverts;
+                _setSeederRevert(seederReverts);
             }
         }
     }

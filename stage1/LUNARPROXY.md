@@ -139,7 +139,7 @@ Complementary, not competing — they buy different things:
 
 | | zkAPI | MNST seat |
 |---|---|---|
-| Buys | one inference request, privately | citizenship: fee share, reward multiplier, job priority, succession vote |
+| Buys | one inference request, privately | citizenship: forum gating, future host-pay multiplier, job priority (pure staking earns zero; Stage 0 has no voting at all) |
 | Privacy | payer unlinkable per request (notes/leases) | holder is public on-chain by design |
 | Cadence | per-token/per-request, consumable | 1,071 ever, held |
 | Failure mode it fixes | "provider knows who asked" | "nobody is paid to keep weights alive" |

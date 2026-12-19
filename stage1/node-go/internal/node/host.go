@@ -146,7 +146,7 @@ func New(ctx context.Context, id *identity.Identity, cfg Config, handlers *trans
 	n := &Node{Host: h, Identity: id, Handlers: handlers, cfg: cfg, ctx: nodeCtx, cancel: cancel,
 		solicit: newSolicitationLimiter()}
 
-	for _, proto := range []string{transport.ProtoChunk, transport.ProtoManifest, transport.ProtoHave} {
+	for _, proto := range []string{transport.ProtoChunk, transport.ProtoManifest, transport.ProtoHave, transport.ProtoChallenge} {
 		h.SetStreamHandler(protocol.ID(proto), n.streamHandler)
 	}
 
@@ -289,6 +289,34 @@ func (n *Node) FetchHave(ctx context.Context, peerID string, artifactID []byte) 
 	return transport.DecodeHaveResponse(respBytes)
 }
 
+// ChallengePeer is the challenger side of /modelnet/challenge/1.0.0:
+// one stream, one seed-bound possession challenge. req.PeerID may be
+// left empty (filled from peerID) but must not name a different peer.
+// The response is NOT evidence until transport.VerifyChallengeResponse
+// passes against the manifest file root — and one verified response
+// is possession at one instant, not custody (see challenge.go limits).
+func (n *Node) ChallengePeer(ctx context.Context, peerID string, req transport.ChallengeRequest) (transport.ChallengeResponse, error) {
+	pid, err := peer.Decode(peerID)
+	if err != nil {
+		return transport.ChallengeResponse{}, err
+	}
+	if len(req.PeerID) == 0 {
+		req.PeerID = []byte(pid)
+	} else if string(req.PeerID) != string(pid) {
+		return transport.ChallengeResponse{}, fmt.Errorf("node: challenge addressed to a different peer than %s", peerID)
+	}
+	reqBytes, err := transport.EncodeChallengeRequest(req)
+	if err != nil {
+		return transport.ChallengeResponse{}, err
+	}
+	respBytes, err := n.roundTrip(ctx, pid, transport.ProtoChallenge, reqBytes,
+		transport.MaxChallengeResponseBytes+4096)
+	if err != nil {
+		return transport.ChallengeResponse{}, err
+	}
+	return transport.DecodeChallengeResponse(respBytes)
+}
+
 func (n *Node) roundTrip(ctx context.Context, pid peer.ID, proto string, req []byte, maxResp int) ([]byte, error) {
 	// Bound the whole exchange even if the caller passed no deadline:
 	// a peer that never answers must not hold the caller forever (M7).
@@ -396,7 +424,7 @@ func newResourceManager() (network.ResourceManager, error) {
 	// concurrent serves node-wide, 8 per peer.
 	appLimit := rcmgr.BaseLimit{StreamsInbound: 64, StreamsOutbound: 64, Streams: 128, Memory: 128 << 20}
 	appPeerLimit := rcmgr.BaseLimit{StreamsInbound: 8, StreamsOutbound: 8, Streams: 16, Memory: 16 << 20}
-	for _, proto := range []protocol.ID{transport.ProtoChunk, transport.ProtoManifest, transport.ProtoHave} {
+	for _, proto := range []protocol.ID{transport.ProtoChunk, transport.ProtoManifest, transport.ProtoHave, transport.ProtoChallenge} {
 		limits.AddProtocolLimit(proto, appLimit, rcmgr.BaseLimitIncrease{})
 		limits.AddProtocolPeerLimit(proto, appPeerLimit, rcmgr.BaseLimitIncrease{})
 	}

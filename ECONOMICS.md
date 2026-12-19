@@ -1,6 +1,10 @@
 # ModelNet Economics — The Symbiote Design
 
-**Status:** Approved by Wolf, 2026-12-10. Living design document.
+**Status:** Approved by Wolf, 2026-12-10; genesis splits amended by Wolf
+rulings 2026-12-18 (no voting at all) and 2026-12-19 (reserve share 0%,
+staking reward share 0%, depth remainder to LiquiditySeeder). Living
+design document; where older text conflicts with those rulings, the
+rulings and the deployed bytecode constants govern.
 **Companion to:** README.md (founding thesis). This document answers the
 question the thesis leaves open: who funds the epoch reward budget?
 
@@ -39,8 +43,12 @@ A competitor has to win. A symbiote only needs the host alive.
 
 A fixed supply of transferable seats. Each seat carries:
 
-- A provider reward multiplier (seats earn more for the same replication work).
-- A share of protocol fees, paid in ETH.
+- Forum gating when staked (SeatStaking records staked balances only).
+- A future host-pay multiplier on seeding work (Stage 1, audited,
+  not in genesis): hosts are paid for seeding, and a staked seat
+  multiplies that pay. Pure staking by itself earns zero: there is
+  no staking fee share, no drip, and no ETH distribution to seat
+  holders in genesis.
 - Priority in replication-job allocation.
 
 Seats are sold by **VRGDA** (variable-rate gradual Dutch auction) on a
@@ -59,9 +67,9 @@ asset, not a donation.
 
 | Destination | Share | Mechanics |
 |---|---|---|
-| Founder / development | 35% | Linear time-vesting, 24 months, no discretionary release |
-| Bounty reserve | 35% | Funds replication jobs before fee revenue exists |
-| AMM liquidity | 30% | Seeded into the ETH/seat pool, LP tokens burned |
+| Founder / development | 35% | To FounderVesting, linear time-vesting, no discretionary release |
+| LiquiditySeeder | 65% remainder | Remainder after the founder slice (absorbs rounding dust); pairs with the 222-seat carve into the ETH/seat pool, LP tokens burned; after the carve is exhausted, buyback-burns MNST |
+| Bounty reserve | 0% | Deleted from genesis (Wolf ruling 2026-12-19). No reserve contract, no endowment, nothing stranded |
 
 **Founder seat allocation:** 10% of seat supply, vested on the same
 24-month linear schedule. Skin in the game, visible on-chain, no dump.
@@ -72,7 +80,7 @@ Every artifact can have a sponsorship vault. Depositing ETH to pin a model
 is simultaneously:
 
 - A replication bounty (the money pays providers),
-- A vote (the model rises on the public *most-endangered* leaderboard),
+- A demand signal (the model rises on the public *most-endangered* leaderboard),
 - A signal (the deposit is public; communities rally around it).
 
 People pay to move their model up the board the same way they pay to move
@@ -94,9 +102,10 @@ in grey markets.
 
 ### 3.4 AMM fee flywheel — traders fund it forever
 
-Seat shares trade in an ETH/seat AMM pool. Protocol skims the swap fee.
-Fees fund bounties. Bounties replicate more models. More models, more
-attention, more volume, more fees.
+Seat shares trade in an ETH/seat AMM pool. Protocol fee flow splits
+between the decaying founder slice and LiquiditySeeder market depth;
+sponsorship escrow funds replication bounties. Bounties replicate more
+models. More models, more attention, more volume, more fees.
 
 The flywheel runs on other people's speculation, not on emissions. There
 is no proprietary token: the seat is a claim on ETH cashflow, and all
@@ -124,8 +133,9 @@ wash demand would farm scarcity rewards. So:
 premiums, paid priority retrievals, and seat-market activity attributable
 to the artifact.
 
-Faking demand now costs real ETH, and the fees on that ETH fund the
-bounty reserve. The attack funds the defense. Hypothesis H7 (Sybils cannot
+Faking demand now costs real ETH, and the fees on that ETH split
+between the founder slice and market depth (LiquiditySeeder). The
+attack funds the defense. Hypothesis H7 (Sybils cannot
 cheaply extract rewards) becomes an accounting identity instead of a hope:
 extracting X in rewards requires spending a comparable amount into the
 system first.
@@ -135,13 +145,22 @@ system first.
 Profit for the builders is a protocol constant, not a governance decision
 and not something a future committee can vote away:
 
-**All protocol fees split immutably:**
+**All protocol fees split immutably (FeeRouter, Wolf rulings
+2026-12-18/19):**
 
 | Recipient | Share of protocol fees |
 |---|---|
-| Founder fee address (hardcoded at deploy) | 40% |
-| Bounty reserve (replication) | 40% |
-| Seat holders (ETH distributions) | 20% |
+| Founder fee address (hardcoded at deploy) | X%, decaying 40 / 25 / 15 / 10 / 5 on pinned Dec-25 anniversary bounds, never raisable. 10.71% of this founder slice is diverted at source to the MDINU treasury accumulator; the founder keeps the rest |
+| LiquiditySeeder (market depth) | (100 - X)% remainder, pushed on every distribute crank; pairs into burned LP while the seat carve lasts, then buyback-burns MNST |
+| Bounty reserve | 0% — BountyReserve is deleted from genesis; there is no reserve contract and no stranded endowment |
+| Seat holders / staking | 0% — pure staking earns zero. A staked seat is forum gating plus a future multiplier on host seeding pay (Stage 1, audited, not genesis) |
+
+**No voting at all (Wolf ruling 2026-12-18).** There is no successor
+election, quorum, proposal bond, timelock, vote-lock, or treasury
+release path anywhere in genesis, because there is no treasury to
+capture: every wei of fee flow is split at source between the founder
+slice and market depth. A successor state, if ever needed, means new
+immutable contracts and voluntary citizen migration.
 
 **Fee surfaces:**
 
@@ -176,8 +195,9 @@ Every contract is deployed ownerless:
   every interface is replaceable.
 - **Automatic safety, not discretionary safety.** Because there is no
   god-mode rescue, solvency must be mathematical: per-epoch bounty caps
-  bounded by reserve balance, insurance payouts bounded by vault balance,
-  procurement clock ceiling bounded by the sponsoring deposit. The system
+  bounded by escrow balance (there is no reserve contract in genesis),
+  insurance payouts bounded by vault balance, procurement clock ceiling
+  bounded by the sponsoring deposit. The system
   cannot promise more than it holds — the same solvency-governor principle
   as the ONION design.
 
@@ -192,11 +212,14 @@ just runs.
    vaults, leaderboard. Small surface, heavily tested, caps on total
    value. Proves demand with money, not tweets.
 2. **Stage 1 — Procurement clock.** Replication jobs, provider bonds,
-   Merkle possession challenges. Bounty reserve starts paying out.
+   Merkle possession challenges. Procurement escrow pays providers; the
+   host seeding pay ships here as its own audited stage (not genesis);
+   there is no reserve to release (reserve share 0%, ruling 2026-12-19).
 3. **Stage 2 — Insurance vaults + surge retrieval.** Only once
    replication is provably real.
-4. **Stage 3 — Full fee flywheel.** AMM skim routing to reserve and seat
-   distributions at scale.
+4. **Stage 3 — Full fee flywheel.** AMM skim routing under the same
+   founder-decay / depth-remainder split; still no reserve share and
+   no staking distribution.
 
 Each stage is a separate immutable deployment. Later stages read earlier
 ones; nothing is ever upgraded in place. A bug in a later stage cannot
@@ -212,8 +235,8 @@ touch funds locked in an earlier one.
   wash-demand cost analysis, and insurance-vault solvency under correlated
   takedowns (many models delisted at once is the stress case).
 - New hypothesis **H9:** Speculative seat demand can fund development and
-  the initial bounty reserve without a proprietary token or external
-  capital.
+  initial market depth (65% remainder to LiquiditySeeder, LP burned)
+  without a proprietary token or external capital.
 - New hypothesis **H10:** Censorship-insurance premiums are a sustainable
   revenue surface — communities will pay recurring ETH to guarantee
   persistence of models they depend on.
@@ -221,8 +244,9 @@ touch funds locked in an earlier one.
 ## 9. Open parameters for Wolf
 
 1. Seat supply and emission rate (e.g. 1,071 seats at ~10/day? or larger).
-2. Founder fee share: 40% proposed — higher extracts more but starves the
-   bounty reserve that makes seats valuable.
+2. ~~Founder fee share~~ — **Decided 2026-12-19:** founder decay
+   40/25/15/10/5 with the (100 - X)% remainder to LiquiditySeeder depth;
+   reserve share 0% and staking reward share 0%.
 3. Vesting length for founder allocation/seats (24 months proposed).
 4. ~~L1 vs L2~~ — **Decided 2026-12-10: Ethereum L1 is canonical for
    everything value-bearing** (seat auction, vaults, insurance, fee

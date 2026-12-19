@@ -5,6 +5,20 @@ no external contact. Inputs in `inputs/` are authoritative data.
 
 ## Verification honesty statement (read first)
 
+**UPDATE 2026-12-19 (genesis splits ruling; supersedes the 2026-12-18
+endowment step): NO voting at all, and BountyReserve is deleted from
+genesis entirely — reserve share 0%, no reserve contract, nothing
+stranded. Staking reward share is 0%: SeatStaking is 2-arg
+`(seatToken, minStakeWad)`, plain custody stake/unstake with no
+reward accumulator, drip, claim, or ETH path; a staked seat is forum
+gating plus a future host-pay multiplier (host pay is a later audited
+stage, not genesis). SeatAuction proceeds split 35% FounderVesting /
+65% remainder LiquiditySeeder. FeeRouter splits founder decay
+40/25/15/10/5 (MDINU 10.71% of the founder slice) with the
+(100 - X)% depth remainder pushed to LiquiditySeeder. Entries below
+retain earlier history where dated; the wiring, constants, and design
+sections are updated to the Dec 19 surface.**
+
 **UPDATE 2026-12-12 (adversary executable lane): A131-A160 executable,
 59 new tests (Attacks2 47 + Attacks2Seeder 12 mock-Uniswap), full suite
 78/78 PASS. Nine reference bugs found by honest failures and fixed
@@ -21,7 +35,7 @@ bounds order. A144 first-staker backlog quantified in ADVERSARY_SUITE.**
 duplicate interface renames, mulDiv corrupted line restored to OZ form,
 FeeRouter decayBounds array-immutable -> 4 immutables. INV3/INV7 first
 failures were ghost-accounting formulation bugs, not contract bugs.
-MDINU treasury split integrated (10.71% founder slice, slot 0x03).
+MDINU treasury split integrated (10.71% of founder slice; slot 0x02 in the Dec 19 layout).
 Original statement below preserved for history: Foundry was NOT
 installed on the gshell box; nothing had been compiled then. Contract
 correctness tonight rests on: careful spec-conformant writing, cross-file
@@ -40,8 +54,8 @@ fabrication; none are made.
 | 4 | FeeRouter.sol (§6.1 decay split) | DONE | reference/FeeRouter.sol — 212 |
 | 5 | SponsorshipVault.sol (§5) | DONE | reference/SponsorshipVault.sol — 211 |
 | 6 | FounderVesting.sol (§6.2) | DONE | reference/FounderVesting.sol — 163 |
-| 7 | SeatStaking.sol (§3.6/§9.7 drip) | DONE | reference/SeatStaking.sol — 256 |
-| 8 | BountyReserve.sol (§6.3 successor, LOCKED 2026-12-12) | DONE | reference/BountyReserve.sol |
+| 7 | SeatStaking.sol (§3.6 custody-only, 0% staking share) | DONE | reference/SeatStaking.sol |
+| 8 | BountyReserve.sol | DELETED 2026-12-19 (reserve share 0%, no voting) | — |
 | 9 | LiquiditySeeder.sol (§3.8) | DONE | reference/LiquiditySeeder.sol — 400 |
 | 10 | test harness skeleton (Gate0 + Invariants) | DONE (skeleton; NOT compiled — forge absent) | test/Gate0.t.sol — 461, test/Invariants.t.sol — 401 |
 | 11 | tools/check_integral.py + run | DONE — **OVERALL: PASS**, exit 0, 268/268 checks | tools/check_integral.py — 181 |
@@ -85,9 +99,9 @@ fabrication; none are made.
   `staked` in Invariants.t.sol.
 - Known REMAINING test-harness gaps (documented in-file, owned by the
   fuzz lane): brittle nonce precomputation wiring in `deployAll()`;
-  `BountyReserve` ctor is 2-arg `(seatStaking, feeRouter)` but Gate0
-  deploys it 1-arg — trivial mismatch for the fuzz lane to fix when it
-  wires the real deployment script; LiquiditySeeder ctor is 5-arg
+  `BountyReserve` is deleted (no deploy step); `SeatStaking` is 2-arg
+  `(seatToken, minStakeWad)` with no fee/reward wiring;
+  LiquiditySeeder ctor is 5-arg
   (token, auction, factory, router, weth — extension documented in-file);
   seeder is a placeholder address in Gate0 (its tests don't touch it).
 
@@ -95,15 +109,14 @@ fabrication; none are made.
 
 ```
 SeatToken(address auction, address vesting, address seeder, uint256 seederCarveWad)
-SeatAuction(address seatToken, address vesting, address reserve, address seeder, uint64 startTime)
+SeatAuction(address seatToken, address vesting, address seeder, uint64 startTime)
 SponsorshipVault(address feeRouter, uint256 escrowCapWei)
-FeeRouter(address founder, address reserve, address staking, uint64[4] decayBounds)
+FeeRouter(address founder, address seeder, address mdinuTreasury, uint64[4] decayBounds)
 FounderVesting(address beneficiary, address seatToken, uint64 startTime, uint64 vestingDurationSeconds)
-SeatStaking(address seatToken, address feeRouter, uint256 minStakeWad)
-BountyReserve(address seatStaking, address feeRouter)
+SeatStaking(address seatToken, uint256 minStakeWad)
 LiquiditySeeder(address seatToken, address seatAuction, address uniswapFactory, address uniswapRouter, address weth)
 ```
-Circular deploy deps (token↔auction, router↔staking) must be broken with
+Circular deploy deps (token↔auction, auction↔seeder) must be broken with
 precomputed CREATE/CREATE2 addresses in the ceremony script.
 
 ## Locked constants inventory (Wolf 2026-12-12 — constructors enforce equality)
@@ -114,7 +127,7 @@ precomputed CREATE/CREATE2 addresses in the ceremony script.
 | Vesting duration | FounderVesting ctor == VESTING_DURATION | 78,883,200 s calendar-exact (fully vested 2029-06-25) |
 | Escrow cap | SponsorshipVault ctor == ESCROW_CAP | 500 ETH per vault (aggregate TVL unlimited) |
 | Min stake | SeatStaking ctor == MIN_STAKE | 0.1e18 (0.1 MNST) |
-| Successor mechanism | BountyReserve — capped staked-vote, staked-at-finalize, 90d timelock, rate cap (LOCKED shape); quorum 20%/14d+14d/2%-per-30d PROPOSED pending Wolf | test/Successor.t.sol |
+| BountyReserve | Deleted from genesis; reserve share 0%, no voting at all (Wolf rulings 2026-12-18/19) | test/Successor.t.sol (absence regressions) |
 | Registry | hash floor Stage 0 (spec §5.5), full registry post-launch | — |
 | Founder multisig address | FeeRouter/FounderVesting ctor — pinned at deploy | 0xF00D in tests |
 | Decay boundary timestamps | FeeRouter ctor `uint64[4]` — pinned at deploy | 1861315200/1955923200/2113776000/2587075200 |
@@ -128,14 +141,15 @@ precomputed CREATE/CREATE2 addresses in the ceremony script.
   5% deviation check applies on `addLiquidity` only while the auction has
   inventory (post-sellout the pool price IS the market); seed ratio free
   by construction (no pool exists yet) and set from the marginal price.
-- FeeRouter: staking share held in `stakingAccrued` ledger when
-  totalStaked == 0, retried on later cranks (DEC12 omission-4); sweep =
-  surplus joins pendingFees (it IS the router).
+- FeeRouter: founder decay slice is pull-claimable (MDINU 10.71% of
+  that slice likewise); the (100 - X)% depth remainder is pushed to
+  LiquiditySeeder on distribute; reserve and staking shares are 0%;
+  sweep = surplus joins pendingFees (it IS the router).
 - FounderVesting: pure-sink balance-derived totals per §3.5 — the one
   documented exception to the no-balance accounting rule.
-- SeatStaking: Synthetix roll-forward drip; `_settle` clamps lastUpdateTime
-  at periodFinish (drip emission stops exactly there); rewardRate unscaled
-  wei/sec, RPT uint256 own slot — all DEC12 century rules implemented.
+- SeatStaking: custody only. No reward accumulator, drip, claim, or
+  ETH path; staked/totalStaked exist for forum gating and future
+  host-pay multiplier snapshots. Host pay ships later after audit.
 - SponsorshipVault: fee rounds DOWN, net = remainder (fee+net ≡ msg.value
   exactly); whole-position re-lock on top-up (disclosed, §5.2).
 

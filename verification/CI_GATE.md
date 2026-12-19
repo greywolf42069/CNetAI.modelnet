@@ -51,7 +51,7 @@ corresponding source/bin (same enforcement, reverse direction).
 
 Warns only: hnc binary sha256 differing from the linux-x86_64 pin
 (expected on other platforms; version/rev string is the hard gate);
-pending-contract notes (SeatStaking/LiquiditySeeder until they land).
+pending-contract notes (LiquiditySeeder Solidity + BbsBoard prototype).
 
 ## Freeze / release gate (manual, Wolf-gated)
 

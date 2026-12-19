@@ -31,8 +31,8 @@ const (
 // BUSY honestly instead of queueing unbounded debt.
 const maxServeWait = 30 * time.Second
 
-// Handlers is the request/response logic for the three application
-// protocols. Each Handle* takes raw request payload bytes (already
+// Handlers is the request/response logic for the application
+// protocols (chunk, manifest, have, challenge). Each Handle* takes raw request payload bytes (already
 // de-framed by the stream adapter) and returns raw response payload
 // bytes. Malformed requests get BAD_REQUEST, missing data NOT_HAVE,
 // overload BUSY — the handler never panics on wire input and never
@@ -48,6 +48,12 @@ type Handlers struct {
 	Leaves    LeafSource
 	Manifests ManifestSource
 	Have      HaveSource
+
+	// ChallengeSigner is the holder identity for
+	// /modelnet/challenge/1.0.0 (challenge.go). Nil = possession
+	// challenges answer NOT_HAVE; the node never signs for an
+	// identity it does not hold.
+	ChallengeSigner ChallengeSigner
 
 	MaxInFlight        int64 // <=0 = DefaultMaxInFlight (mandatory shedding)
 	MaxInFlightPerPeer int64 // <=0 = DefaultMaxInFlightPerPeer
@@ -69,6 +75,11 @@ type Handlers struct {
 	inFlight int64
 	perPeer  map[string]int64
 	bucket   tokenBucket
+	// Possession-challenge replay registry (challenge.go), guarded
+	// by mu. Lazily initialized; entries expire with the challenge
+	// window (<=60s).
+	seenChallenges       map[[32]byte]seenChallenge
+	seenChallengesByPeer map[string]int
 	// Test hooks (nil = real clock/sleep).
 	nowFn   func() time.Time
 	sleepFn func(ctx context.Context, d time.Duration) error
@@ -465,6 +476,8 @@ func (h *Handlers) ServeStream(ctx context.Context, s Stream) error {
 		handle = h.handleManifest
 	case ProtoHave:
 		handle = h.handleHave
+	case ProtoChallenge:
+		handle = h.handleChallenge
 	default:
 		return ErrBadRequest
 	}

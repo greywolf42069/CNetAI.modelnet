@@ -1,4 +1,4 @@
-# ModelNet protocol v0.3
+# ModelNet protocol (v0.6)
 
 Python 3 standard library only. Zero dependencies (developed and tested on Python 3.12).
 
@@ -57,15 +57,22 @@ Version history: [`../CHANGELOG.md`](../CHANGELOG.md).
 
 ## Run
 
+All commands run from `stage1/` (the parent of this directory), not
+from `protocol/` — the test command fails with `Start directory is
+not importable` from anywhere else. Examples assume a POSIX shell
+(`head`, `/dev/urandom`, `./demo.sh`); on Windows use WSL or
+substitute any existing file for `somefile.bin`.
+
 ```bash
-cd stage1
+cd stage1   # from the repo root; skip if you are already in stage1/
 python3 demo.py            # full kill-the-origin reconstruction demo
 ./demo.sh                  # same, shell wrapper
-python3 -m unittest discover -s protocol/tests -v   # 199 tests, ~1 min
+python3 -m unittest discover -s protocol/tests -v   # 242 tests at v0.6, ~1 min
 head -c 1000000 /dev/urandom > somefile.bin         # any file works
 python3 -m protocol.manifest create out.mf somefile.bin
 python3 -m protocol.manifest verify out.mf
 python3 -m protocol.manifest info out.mf
+rm somefile.bin out.mf     # the two scratch files the lines above made
 ```
 
 ## Demo scenario
@@ -93,6 +100,9 @@ protocol/
                 socket-measured IPs, signed-statement ingestion, fresh
                 seed-bound /challenge transcripts feeding census custody
   epoch.py      epoch accounting prototype, no money live (../EPOCH.md)
+  epoch_adapter.py registry records -> epoch events + carry-forward
+                balances; recorded real Sepolia smoke fees pinned as
+                fixture (../epoch_real_fees.py runs it live/fallback)
   transport.py  Lane 3 record formats: Ed25519 identity/PeerId, signed
                 provider statements, DHT record keying/store, wire codecs
   peer.py       HTTP node + client + gossip stub (v0.1 transport)

@@ -27,8 +27,10 @@ Checks, per landed contract in verification/manifest.json:
      constructor, so `hnc -r` refuses them by design; the suffix check is
      the static proof the template is what the constructor deploys, minus
      the trailer. SeatToken has no trailer and is also checked via -r.)
-  6. No unmanifested .huff/.bin in huff/ and no manifest entry missing its
-     files — a newly landed contract cannot slip in unrecorded.
+  6. No unmanifested .huff in huff/ (pending Huff prototypes must be
+     explicitly listed in manifest.pending with kind="huff-prototype")
+     and no manifest entry missing its files — a newly landed contract
+     cannot slip in unrecorded.
 
 Exit 0 only if every check passes. All failures are collected and printed.
 Stdlib only; keccak256 is vendored in _keccak.py (hashlib.sha3_256 != keccak).
@@ -82,9 +84,11 @@ def entry_hashes(name):
 def update_manifest():
     man = json.load(open(MANIFEST))
     known = {c["name"]: c for c in man["contracts"]}
+    known_protos = {p["name"] for p in man.get("pending", [])
+                    if p.get("kind") == "huff-prototype"}
     on_disk = sorted(f[:-5] for f in os.listdir(os.path.join(ROOT, "huff"))
                      if f.endswith(".huff"))
-    new = [n for n in on_disk if n not in known]
+    new = [n for n in on_disk if n not in known and n not in known_protos]
     if new:
         print(f"REFUSING: unmanifested contract(s) {new}. Add a stub entry "
               f"(deploy_name, nonce_index, trailer_bytes, ctor_args) to "
@@ -139,8 +143,11 @@ def main():
     huff_dir = os.path.join(ROOT, "huff")
     on_disk = sorted(f[:-5] for f in os.listdir(huff_dir) if f.endswith(".huff"))
     manifested = sorted(c["name"] for c in man["contracts"])
-    if on_disk != manifested:
-        fail(f"huff/*.huff {on_disk} != manifest contracts {manifested} — "
+    pending_huff = sorted(p["name"] for p in man.get("pending", [])
+                          if p.get("kind") == "huff-prototype")
+    if on_disk != sorted(manifested + pending_huff):
+        fail(f"huff/*.huff {on_disk} != manifest contracts {manifested} "
+             f"+ pending prototypes {pending_huff} — "
              f"landed-but-unrecorded or recorded-but-missing contract")
     readme_path = os.path.join(huff_dir, "README.md")
     readme = open(readme_path).read() if os.path.exists(readme_path) else ""

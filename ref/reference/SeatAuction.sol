@@ -4,8 +4,9 @@ pragma solidity ^0.8.26;
 /// @title SeatAuction — linear-multiplier VRGDA seat sale, reference implementation.
 /// @notice Sells MNST out of its own token balance at the integral of a
 /// piecewise-linear price schedule (spec §4). Proceeds split per buy exactly
-/// 35% FounderVesting / 35% BountyReserve / 30%-remainder LiquiditySeeder
-/// (spec §4.3, A111: remainder absorbs rounding so shares sum to the wei).
+/// 35% FounderVesting / 65%-remainder LiquiditySeeder (Wolf ruling
+/// 2026-12-19: reserve share 0%; remainder absorbs rounding so shares sum
+/// to the wei, spec §4.3/A111).
 ///
 /// This is the SOLIDITY REFERENCE for differential fuzzing against the Huff
 /// build (spec §9.12). Test-only, never deployed. The integral pricing math
@@ -83,33 +84,29 @@ contract SeatAuction {
     uint64 public immutable startTime; // Huff bits 128..191; ctor-pinned
 
     // Slot 0x01: totalProceeds (low 128) + buyCount (next 64).
-    uint128 public totalProceeds; // wei pushed to the three sinks, cumulative
+    uint128 public totalProceeds; // wei pushed to the two sinks, cumulative
     uint64 public buyCount;
 
     /// @dev Sibling contracts, fixed at construction. No owner anywhere.
     address public immutable seatToken;
     address public immutable vesting; // FounderVesting — receives 35% ETH
-    address public immutable reserve; // BountyReserve — receives 35% ETH
-    address public immutable seeder; // LiquiditySeeder — receives the 30% remainder
+    address public immutable seeder; // LiquiditySeeder — receives the 65% remainder
 
     event Bought(address indexed buyer, uint256 quantity, uint256 cost);
 
     /// @param _seatToken  SeatToken address (inventory = our balance there).
     /// @param _vesting    FounderVesting sink for the 35% founder share.
-    /// @param _reserve    BountyReserve sink for the 35% reserve share.
-    /// @param _seeder     LiquiditySeeder sink for the 30% remainder share.
+    /// @param _seeder     LiquiditySeeder sink for the 65% remainder share.
     /// @param _startTime  Auction opening timestamp; default convention
     ///        1798156800 = 2026-12-25 00:00 UTC (launch, spec §11.1). Passed
     ///        as a constructor argument per the reference-lane pinned-at-
     ///        deploy convention.
-    constructor(address _seatToken, address _vesting, address _reserve, address _seeder, uint64 _startTime) {
+    constructor(address _seatToken, address _vesting, address _seeder, uint64 _startTime) {
         require(_seatToken != address(0), "token=0");
         require(_vesting != address(0), "vesting=0");
-        require(_reserve != address(0), "reserve=0");
         require(_seeder != address(0), "seeder=0");
         seatToken = _seatToken;
         vesting = _vesting;
-        reserve = _reserve;
         seeder = _seeder;
         startTime = _startTime;
     }
@@ -181,17 +178,15 @@ contract SeatAuction {
         //    hooks or callbacks (spec §1.1) — no reentrancy surface.
         _transferSeat(msg.sender, quantityWad);
 
-        // 2. Push the proceeds, split exactly per spec §4.3:
+        // 2. Push the proceeds, split exactly per spec §4.3 (ruling
+        //    2026-12-19):
         //      founderShare = cost·35/100  → FounderVesting
-        //      reserveShare = cost·35/100  → BountyReserve
-        //      seederShare  = cost − founder − reserve → LiquiditySeeder
-        //    The remainder absorbs rounding so the three shares sum to cost
+        //      seederShare  = cost − founderShare → LiquiditySeeder (65%+dust)
+        //    The remainder absorbs rounding so the two shares sum to cost
         //    to the wei — invariant §8.3, no dust ledger anywhere (A111).
         uint256 founderShare = (cost * 35) / 100;
-        uint256 reserveShare = (cost * 35) / 100;
-        uint256 seederShare = cost - founderShare - reserveShare;
+        uint256 seederShare = cost - founderShare;
         _pushEth(vesting, founderShare);
-        _pushEth(reserve, reserveShare);
         _pushEth(seeder, seederShare);
 
         emit Bought(msg.sender, quantityWad, cost);
@@ -317,7 +312,7 @@ contract SeatAuction {
     // Low-level helpers
     // -----------------------------------------------------------------------
 
-    /// @dev Plain ETH push to a sibling sink (vesting/reserve/seeder all have
+    /// @dev Plain ETH push to a sibling sink (vesting/seeder have
     /// payable receive with ledger-only accounting). Reverts propagate: a
     /// failing sibling fails the buy atomically — acceptable because sinks
     /// are immutable siblings, never user contracts.
