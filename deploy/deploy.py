@@ -540,8 +540,11 @@ def seeder_artifact(build=True):
     if build:
         if not os.path.exists(FORGE):
             die(f"forge not found at {FORGE} (needed to build seeder)")
-        r = subprocess.run([FORGE, "build"], cwd=os.path.join(ROOT, "ref"),
-                           capture_output=True, text=True)
+        # Build production sources only. A clean clone intentionally has no
+        # forge-std checkout, and deployment must not depend on test code.
+        r = subprocess.run(
+            [FORGE, "build", "--skip", "test", "--no-lint", "-q"],
+            cwd=os.path.join(ROOT, "ref"), capture_output=True, text=True)
         if r.returncode != 0:
             die(f"forge build (ref/) failed: {r.stderr.strip()[-300:]}")
     if not os.path.exists(artifact):

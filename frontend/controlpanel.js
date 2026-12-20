@@ -1053,7 +1053,7 @@
         h += '<fieldset class="cp-group"><legend>Performance status</legend>' +
           '<div class="cp-perf-row"><span>Memory:</span><div class="cp-segbar">' + segs + "</div><b>87% free</b></div>" +
           '<div class="cp-sys-lines">640K conventional, all of it enough<br>' +
-          "File system: <b>immutable</b><br>Virtual memory: replication Stage 1 v0.1 prototype shipped, not live paid mesh<br>" +
+          "File system: <b>immutable</b><br>Virtual memory: replication Stage 1 v0.6 prototype shipped, NAT unmeasured, not live paid mesh<br>" +
           "System resources: 1071 shards, none removable</div></fieldset>" +
           '<fieldset class="cp-group"><legend>Advanced settings</legend>' +
           '<div class="cp-row"><button type="button" class="win95-btn" data-act="sys-fs">File System…</button>' +
@@ -1072,7 +1072,7 @@
           "Nobody can change the rules — including us. That is the whole design.");
       } else if (a === "sys-vm") {
         API.dlg("Virtual Memory",
-          "Virtual memory will be managed by replication (Stage 1; v0.1 prototype in repo): a model hosted by many nodes " +
+          "Virtual memory will be managed by replication (Stage 1; v0.6 prototype in repo, NAT unmeasured): a model hosted by many nodes " +
           "cannot be taken down.\n\nSwap file: the swarm. Two weeks, absolutely.");
       }
     });
