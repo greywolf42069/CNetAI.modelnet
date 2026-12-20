@@ -21,7 +21,7 @@ Authored by omp (Devin SWE-2.1) on Google Cloud Shell over 4 differential
 fix rounds; lane report in REPORT.md.
 
 - Source: `SeatToken.huff`
-  sha256 `6e3609e5ec8b810f0b0211006e047549cbd01e512d9427fcc6cfa1415092d3d9`
+  sha256 `b98b3a261093db624ac33ac6b09b45fec9f827357277ac249e4c309c95482513`
 - Creation bytecode: `SeatToken.creation.bin`, 1406 bytes
   sha256 `e5cb139c9e7edfee8c476f17a241d1ce450ad375a917a5976c41defd986881f4`
   keccak256 `0xa275e0a9cc00fa7f3566b88953c063bc349efd371cb2b3421ccdba41ac6e426d`
@@ -73,7 +73,7 @@ to creation code and returns MAIN ++ args224 as deployed code; runtime
 loads them from the trailer via codecopy.
 
 - Source: `FeeRouter.huff`
-  sha256 `24d84e363e3b6d4b20f7c278416755f77895e0e244e7f01ca858239a41a671f1`
+  sha256 `4a75cfd471d05184dc7c03c731ee04ba1fc77c2238377b48b426102aca9f70cc`
 - Creation bytecode: `FeeRouter.creation.bin`, 1873 bytes
   sha256 `a4e94c4a338a5eb1b1e560a78e1c024631a906d7b5ca302c240887cac09df960`
   keccak256 `0xb5fc66988720061db4f7648db85a5616955d6aabed59ed015f57846a019e6764`
@@ -114,7 +114,7 @@ seeder/startTime) are a 128-byte bytecode trailer, FeeRouter
 convention.
 
 - Source: `SeatAuction.huff`
-  sha256 `8b64a460993bb918577bddee086b22ad995b623bc9f51ce0ed345e75d0de82f7`
+  sha256 `35bf6d6c6d3982bd5763037ee4cf335ca5ab49a0288c754f48a6f732fea4950d`
 - Creation bytecode: `SeatAuction.creation.bin`, 2979 bytes
   sha256 `d4c294805479f09abc8dde0f8dc7ebada894468737db043443cc6021ca81df20`
   keccak256 `0x3e58b69a7f2992a010c01dd9fb663e56a93725b137c9e648f54f222a47a93ebd`
@@ -157,7 +157,7 @@ smoke harness 72/72 on gshell. Lane report in REPORT.md.
 Local recompile verified byte-identical 2026-12-12.
 
 - Source: `SponsorshipEscrow.huff`
-  sha256 `9be8b3f4124f3c1822926ff3e23b27f6c168e8480a094b63e2ca1411404fedcb`
+  sha256 `136ec379f73a505776bb44056f03344f75ed18c36ef4aae4177ce31bb3a158c3`
 - Creation bytecode: `SponsorshipEscrow.creation.bin`, 1614 bytes
   sha256 `1db1a76b1ec23642aed99c1619189f6778e6a1e1098c9e3656d198141a22fc77`
   keccak256 `0x13ea55ac3f5cfdc0d3168810151c334f802faec95312234473e0a7da199b33f2`
@@ -213,7 +213,7 @@ order, pay subtraction order). Lane report in REPORT.md.
 Local recompile verified byte-identical 2026-12-13.
 
 - Source: `FounderVesting.huff`
-  sha256 `4cbde0b18e704bd70c918653aab1f8dd50b87008387ccc6052e2c2b132520c1b`
+  sha256 `d32df712203761f594ab766757be93fda5255e802837ce967e3a190f8ea7e06f`
 - Creation bytecode: `FounderVesting.creation.bin`, 2169 bytes
   sha256 `6e8b5d03f7af148eb7d7c46490dab1cf27ac26b37a28778dbdcc61bdeb0c3044`
   keccak256 `0xab12c530adf2bef952ca68313375699e3ab62267346baa69f117f3f99c817a3d`
@@ -254,7 +254,7 @@ minStakeWad == 0.1e18 exact, callvalue reverts), writes no storage,
 returns MAIN ++ args64.
 
 - Source: `SeatStaking.huff`
-  sha256 `531f19765a3d8910981cf12c0640c3ea8780b571e45e661c81910713a38b466b`
+  sha256 `abf552225771433d6335ddf0785643f22150dd17d5c846760b565d056956461a`
 - Creation bytecode: `SeatStaking.creation.bin`, 1483 bytes
   sha256 `57ed499200056c432bdf94e4355dda85cc8b6755608ae8d9c3fe202b2c276901`
   keccak256 `0xb746414c6f421011736c58ca04cca27f4f42e78682c57d8e2d579d1bc0ab633e`

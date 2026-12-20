@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNCO-1.0
 // SeatAuction — Huff implementation.
 // Matches SeatAuction.sol reference semantics exactly (linear-multiplier
 // VRGDA seat sale; spec §3.2/§4/§7).

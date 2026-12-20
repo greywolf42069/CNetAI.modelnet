@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNCO-1.0
 pragma solidity ^0.8.26;
 
 /// @title LiquiditySeeder — Uniswap V2 seeding with burned LP, reference implementation.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNCO-1.0
 pragma solidity ^0.8.26;
 
 /// @title FeeRouter — ModelNet Stage 0 reference implementation

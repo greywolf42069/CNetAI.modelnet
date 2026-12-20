@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNCO-1.0
 // BbsBoard — Huff prototype, NOT deployed (mainnet is a Wolf gate).
 // One immutable event-log board per contract. Posts = logs only, no
 // post storage. payload = abi.encode(name, subject, body), 1..2048 B.

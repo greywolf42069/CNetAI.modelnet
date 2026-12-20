@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNCO-1.0
 pragma solidity ^0.8.26;
 
 // Differential tests: Huff SponsorshipEscrow (creation bytecode read from

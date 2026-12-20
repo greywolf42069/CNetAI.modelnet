@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNCO-1.0
 // SeatStaking — Huff implementation.
 // Wolf rulings 2026-12-18 and 2026-12-19: locking MNST earns nothing.
 // No rewards, no drip, no claim, no ETH path, no voting, no BountyReserve.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNCO-1.0
 pragma solidity ^0.8.26;
 
 /// @title BbsBoard — one immutable event-log board per contract (prototype, NOT deployed)

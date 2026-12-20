@@ -691,3 +691,25 @@ can build, verify, and mirror it before then.
   shell-changing deploys. `modelnet95.html` is a standalone
   single-file bundle that also opens from disk. Contract addresses
   live only in `frontend/config.js` and stay TBD until launch.
+
+---
+
+# License
+
+Source-available, not OSI Open Source or FSF Free Software. ModelNet
+contributor work in this repository, including the protocol, code,
+documentation, research, prose, benchmarks, datasets, prompts, and
+configurations, is licensed under the **MIT + NO CLAUDE + NO OPENAI
+License**, Version 1.0 (`LicenseRef-MITNCO-1.0`); see [LICENSE](LICENSE).
+
+Anthropic and OpenAI, along with their affiliates, successors, agents,
+crawlers, models, and pipelines, are excluded from the license. No one may
+use Claude or OpenAI models or services to modify the protocol or work,
+adapt, translate, refactor, or generate derivative protocol code or
+documentation from the work, or to train on or off the work, fine-tune,
+distill, evaluate, benchmark on, crawl, ingest, or otherwise process it for
+those purposes. MIT-style use with other tools, independent human use, and
+mere public hosting are permitted. Third-party dependencies and materials
+remain under their own licenses, including third-party MIT notices.
+
+This note is not legal advice.

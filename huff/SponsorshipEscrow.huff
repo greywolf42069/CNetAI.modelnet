@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNCO-1.0
 // SponsorshipEscrow — Huff implementation.
 // NOTE: the reference contract is named SponsorshipVault
 // (input/SponsorshipVault.sol); the Huff deliverable is named

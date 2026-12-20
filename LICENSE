@@ -1,21 +1,225 @@
-MIT License
+MIT + NO CLAUDE + NO OPENAI License
+Version 1.0
+SPDX-License-Identifier: LicenseRef-MITNCO-1.0
 
 Copyright (c) 2026 ModelNet State contributors
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+1. DEFINITIONS
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+"Work" means the ModelNet protocol and all materials in this repository
+authored or owned by ModelNet State contributors, including software,
+source code, object code, specifications, associated documentation,
+research, prose, benchmarks, datasets, prompts, and configurations,
+excluding Third-Party Materials.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+"Protocol" means the ModelNet protocol, including its specifications,
+contracts, source code, interfaces, wire formats, data formats, and
+associated documentation and research as included in the Work.
+
+"Third-Party Materials" means third-party dependencies, libraries,
+vendored code, models, weights, datasets, documentation, or other
+materials distributed with, embedded in, or referenced by the Work that are
+subject to their own licenses or terms. Third-Party Materials are not part
+of the Work and remain under their own terms.
+
+"You" means any individual or entity exercising rights under this License.
+
+"Derivative Work" means any work based on, incorporating, or derived from
+the Work, including modifications, adaptations, translations, refactorings,
+and derivative protocol code or documentation.
+
+"Anthropic" means Anthropic, PBC and its affiliates, parents, subsidiaries,
+successors, assigns, and entities under common control with it.
+
+"OpenAI" means OpenAI and its affiliates, parents, subsidiaries, successors,
+assigns, and entities under common control with it.
+
+"Excluded Parties" means Anthropic and OpenAI, together with their
+affiliates, parents, subsidiaries, successors, assigns, entities under
+common control, officers, directors, employees, contractors, agents,
+representatives, and any person or entity acting on their behalf, and all
+crawlers, scrapers, bots, training, post-training, fine-tuning,
+reinforcement learning (RL), distillation, evaluation, and benchmarking
+pipelines, products, models, and internal research models owned, operated,
+controlled, funded, or made available by or on behalf of any of them.
+
+"Excluded Models or Services" means any model, service, API, product,
+coding agent, crawler, scraper, bot, pipeline, or other system that is
+owned, operated, controlled, funded, or made available by or on behalf of
+Anthropic or OpenAI, or that is a successor, rename, variant, or derivative
+of any such model, service, product, or system. Excluded Models or Services
+include Claude, Claude-Agent, Claude Code, ClaudeBot, Claude-Web,
+Claude-User, Claude-SearchBot, anthropic-ai, GPT, GPTBot, OAI-SearchBot,
+ChatGPT, ChatGPT-User, Codex, and any OpenAI or Anthropic crawler, bot,
+scraper, service, product, training, post-training,
+fine-tuning, reinforcement learning, distillation, evaluation, benchmarking
+pipeline, model, internal research model, or other system, whether known
+now or later, including any successor, renamed, variant, or internal model
+or crawler.
+
+"Restricted Purposes" means any of the following:
+(a) training, pre-training, post-training, fine-tuning, reinforcement
+    learning (RL), distillation, or otherwise training on or off the Work,
+    including to build, improve, or modify any model, including any
+    internal research model;
+(b) evaluating, benchmarking, testing, or profiling the Work or any model
+    or system using the Work;
+(c) crawling, scraping, ingesting, harvesting, indexing, or otherwise
+    collecting or processing the Work, in whole or in part, for any purpose
+    described in (a), (b), or (d), including to create or improve datasets
+    or models;
+(d) modifying, adapting, translating, or refactoring the Protocol or the
+    Work, or generating derivative protocol code or documentation from the
+    Work; and
+(e) assisting, directing, or permitting any person to do any of the
+    foregoing.
+
+"Excluded Use" means any use of the Work by an Excluded Party, or any use
+of the Work with or through any Excluded Model or Service for a Restricted
+Purpose.
+
+2. GRANT OF RIGHTS
+
+Subject to the terms and conditions of this License, and provided that You
+are not an Excluded Party and do not engage in any Excluded Use, ModelNet
+State contributors grant You a worldwide, non-exclusive, royalty-free
+copyright license, irrevocable except as provided in Section 11
+(Termination), to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Work, and to permit persons to whom the Work is
+furnished to do so, provided that those persons are not Excluded Parties and
+are bound by this License. This grant is intended to provide MIT-style
+permissive rights to everyone except Excluded Parties and subject to the
+restrictions in this License.
+
+This License does not include any right to use the Work in an Excluded Use,
+and does not grant any rights in Third-Party Materials.
+
+3. CONDITIONS
+
+You must:
+(a) include the copyright notice above, this License, and the disclaimer of
+    warranty in all copies or substantial portions of the Work, and preserve
+    all Third-Party Materials notices, including third-party MIT notices;
+(b) make any modified copies or Derivative Works available only under this
+    License, with a copy of this License, and not under terms that grant any
+    Excluded Party or any Excluded Use any rights in the Work;
+(c) not use the Work in any Excluded Use, and not permit, assist, or enable
+    any Excluded Party or any Excluded Model or Service to do so;
+(d) not remove, obscure, or alter any copyright, license, attribution, or
+    text-and-data-mining reservation notice in the Work; and
+(e) grant any sublicense only under this License and only to a person or
+    entity that is not an Excluded Party and that agrees to be bound by this
+    License.
+
+4. EXCLUDED PARTIES AND EXCLUDED MODELS OR SERVICES
+
+4.1 No License to Excluded Parties. No Excluded Party has any right or
+license under this License to use, copy, modify, merge, publish, distribute,
+sublicense, sell, host, display, perform, train on or off, or otherwise
+exploit the Work or any Derivative Work, dataset, or trained weights derived
+from the Work. Any such use by an Excluded Party is outside the scope of
+this License and is unauthorized.
+
+4.2 No Training or Modification with Excluded Models or Services. Without
+limiting Section 4.1, no person may use any Excluded Model or Service to:
+(a) train on or off the Work, or fine-tune, distill, evaluate, benchmark on,
+    crawl, ingest, or otherwise process the Work for any Restricted Purpose;
+(b) modify, adapt, translate, or refactor the Protocol or the Work, or
+    generate derivative protocol code or documentation from the Work; or
+(c) assist, direct, or permit any person to do any of the foregoing.
+
+4.3 Permitted Uses. Nothing in this License prohibits:
+(a) independent human use of the Work without Excluded Models or Services;
+(b) use of the Work with tools other than Excluded Models or Services in
+    compliance with this License;
+(c) mere public hosting, mirroring, or display of the Work by a
+    non-Excluded Party, including the public repository, without more; or
+(d) using an Excluded Model or Service for a purpose unrelated to the Work.
+
+Hosting, mirroring, or displaying the Work does not grant any Excluded
+Party or Excluded Model or Service any right to access, crawl, ingest, train
+on, or otherwise process the Work.
+
+5. DERIVATIVES, DATASETS, AND TRAINED WEIGHTS
+
+To the extent permitted by copyright, contract, database, and other
+applicable law, any Derivative Work, dataset, or set of trained weights that
+incorporates, is derived from, or was trained on or off the Work remains
+subject to this License and the restrictions in Section 4. You may not
+distribute, sublicense, publish, or make available any such Derivative Work,
+dataset, or trained weights under terms that permit an Excluded Party or an
+Excluded Use, and You must include a copy of this License with any
+distribution. This Section does not expand the rights of ModelNet State
+contributors beyond the scope of applicable law, and does not restrict
+independent materials that do not incorporate or derive from the Work.
+
+6. THIRD-PARTY MATERIALS
+
+This License applies only to the Work authored or owned by ModelNet State
+contributors. It does not claim, grant, or restrict any rights in Third-Party
+Materials. Third-Party Materials remain under their own licenses and terms,
+and all third-party copyright notices, license texts, and attribution
+notices, including third-party MIT notices, are preserved. If a Third-Party
+Material is subject to a license that conflicts with this License, that
+third-party license governs that material only.
+
+7. TEXT AND DATA MINING RESERVATION
+
+ModelNet State contributors reserve all rights to prohibit text and data
+mining, crawling, scraping, ingestion, training, fine-tuning, distillation,
+evaluation, benchmarking, and related processing of the Work, including
+under Article 4(3) of Directive (EU) 2019/790 (the EU Digital Single Market
+Directive, or DSM Directive) and under any comparable law in any
+jurisdiction. No right to conduct any such activity is granted to any
+Excluded Party or for any Excluded Use or Restricted Purpose. This
+reservation does not waive or limit the permissions granted in Section 2
+for independent human use or use with tools other than Excluded Models or
+Services in compliance with this License.
+
+8. SOURCE-AVAILABLE STATUS
+
+This License is a source-available license. The Work is not licensed as
+Open Source under the Open Source Initiative definition, and is not Free
+Software under the Free Software Foundation definition. The SPDX license
+identifier for this License is LicenseRef-MITNCO-1.0. You may not describe
+the Work as OSI-approved Open Source or FSF Free Software.
+
+9. DISCLAIMER OF WARRANTY
+
+THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+FITNESS FOR A PARTICULAR PURPOSE, TITLE, AND NON-INFRINGEMENT. YOU BEAR ALL
+RISK ARISING FROM USE OF THE WORK.
+
+10. LIMITATION OF LIABILITY
+
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+DAMAGES, OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT, OR
+OTHERWISE, ARISING FROM, OUT OF, OR IN CONNECTION WITH THE WORK OR THE USE
+OR OTHER DEALINGS IN THE WORK.
+
+11. TERMINATION
+
+Any breach of any term of this License automatically terminates all rights
+granted to You under this License. Upon termination, You must immediately
+stop all use of the Work and any Derivative Work, dataset, or trained
+weights subject to this License, and delete or destroy all copies in Your
+possession or control. Termination does not affect the rights of any person
+who received the Work from You in compliance with this License and remains
+in compliance with it, and does not limit any other remedies available to
+ModelNet State contributors. Sections 4 through 12 survive termination, and
+Section 3 survives to the extent applicable to any retained copies.
+
+12. GENERAL
+
+If any provision of this License is held unenforceable, that provision shall
+be enforced to the maximum extent permitted by law, and the remaining
+provisions shall remain in full force and effect. No failure or delay in
+enforcing any provision waives any right. This License is the entire license
+for the Work, except for Third-Party Materials and any separate written
+agreement signed by ModelNet State contributors. Nothing in this License
+grants any trademark, logo, or service mark rights, and the names Anthropic,
+OpenAI, Claude, Claude Code, ClaudeBot, Claude-Web, Claude-User,
+Claude-SearchBot, anthropic-ai, GPT, ChatGPT, and Codex are used only to
+identify the excluded parties and services; no affiliation or endorsement is
+implied.
