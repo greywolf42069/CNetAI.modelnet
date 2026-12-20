@@ -1,12 +1,14 @@
 # ModelNet Stage 1 — P2P Node, Manifest, Replication & Epoch Settlement Spec
 
-**Status:** SPEC + v0.1 PROTOTYPE (updated 2026-12-16). The design target
-below stands; `protocol/` now implements a public-safe v0.1 subset
-(manifests/CBOR, Merkle, slice store + possession challenges, HTTP peer
-exchange stub, Sepolia registry read; kill-origin demo, 22 tests).
-Not implemented: libp2p transport, census/repair, procurement, epoch
-settlement, rewards. Nothing here is deployed or audited; v0.1 is not a
-live mesh and pays no providers.
+**Status:** SPEC + v0.6 PROTOTYPE (see [GATES.md](GATES.md) for the
+release evidence and current blockers). The Python prototype implements
+manifests/CBOR, Merkle, slice storage, possession challenges, census/repair
+and epoch accounting prototypes; the Go node implements libp2p transport
+and persistent serving, verified on loopback. The HTTP exchange remains a
+stub. NAT traversal between real machines is unmeasured; discovery-driven
+multi-peer fetch and production settlement/rewards are not live. No
+provider is paid by this prototype. Do not infer a live mesh or production
+readiness from the presence of code or passing tests.
 
 **Sources of truth read for this spec:**
 - `../DECISIONS.md` (Wolf locks through 2026-12-18)
