@@ -10,6 +10,8 @@
 >
 > If is a big conditional. Don't get farmed by it.
 
+**Public code. Selective consent.** ModelNet is distributed under the MIT + NO CLAUDE + NO OPENAI License, a custom source-available license, not the standard MIT license. Anthropic and OpenAI are excluded, and their models may not train on or modify this protocol. See [LICENSE](LICENSE) for the complete terms.
+
 **Founding thesis and mission statement**  
 **December 10, 2026**  
 **Status:** Stage 0 contracts built (genesis Dec 25, 2026); Stage 1 protocol v0.6 prototype (Dec 17, 2026)
