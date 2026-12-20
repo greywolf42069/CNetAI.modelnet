@@ -519,7 +519,7 @@
       (auc.auctionInventory || 742) + " are sold through a VRGDA auction at a target pace of " +
       (auc.emissionPerDay || 5) + " seats per day around a target price of " +
       (auc.targetPriceEth || 0.222) + " ETH. Buy faster than schedule and the price rises; buy slower and it falls. Nobody can mint more.</p>" +
-      "<p>A seat is a transferable claim on a share of protocol fees and a reward multiplier for keeping models available. It is not a promise of profit. Seats can lose value. Only spend ETH you can afford to watch go to zero.</p>" +
+      "<p>A seat is transferable citizenship: forum gating now and a future host-pay multiplier when the audited Stage 1 seeding-pay stage ships. Pure staking earns zero in genesis: no fee share and no ETH distribution. It is not a promise of profit. Seats can lose value. Only spend ETH you can afford to watch go to zero.</p>" +
       "<p><b>Pre-launch, the auction window is a monitor and a mock.</b> The Buy button explains itself instead of taking money. When the auction is live, verify the contract address in Canonical Addresses before sending anything, and never grant a token approval to buy — buying takes ETH directly, no approval, ever.</p>"],
     ["Sponsoring a Model",
       "<h3>Sponsoring a model</h3>" +
@@ -550,7 +550,7 @@
       "<li><b>Run commands</b> — auction, treasury, cellar, explorer, control, display, mouse, notepad, wanted, addresses, constitution, shard, trash… and a few undocumented ones.</li></ul>"],
     ["About ModelNet95",
       "<h3>About ModelNet95</h3>" +
-      "<p>The first coordinated virtual EVM nation state. Stage 0: seat auction, sponsorship escrow, leaderboard. Peer-to-peer replication is Stage 1: v0.1 prototype shipped Dec 16 (repo demo), not a live paid mesh yet.</p>" +
+      "<p>The first coordinated virtual EVM nation state. Stage 0: seat auction, sponsorship escrow, leaderboard. Peer-to-peer replication is Stage 1: v0.6 prototype shipped Dec 17, NAT unmeasured, not a live paid mesh yet.</p>" +
       "<p>ETH-native — no proprietary gas token. Contracts are Huff-first, immutable after deployment, and published for anyone to checksum. The founder share is disclosed, vested, and decays on a hardcoded schedule; it can never be raised.</p>" +
       "<p>Two weeks.</p>"]
   ];

@@ -59,15 +59,23 @@ with sync_playwright() as p:
     pg.touchscreen.tap(350, 120); pg.wait_for_timeout(300)
     check('2b tap outside -> menu collapses', not vis(pg, '#start-menu'))
 
+
+    def show_desktop():
+        # mobile: open window is maximized; minimize it to reach icons
+        pg.evaluate("""(() => { document.querySelectorAll('.window:not([hidden]):not(.win-dialog) .tb-min')
+          .forEach(m => m.click()); })()""")
+        pg.wait_for_timeout(200)
     icons = pg.evaluate(
         "Array.from(document.querySelectorAll('.desktop-icon[data-open]'))"
         ".map(e=>e.dataset.open)")
     check('3 icons present', len(icons) >= 6, str(icons))
     for wid in icons:
+        show_desktop()
         pg.tap(f'.desktop-icon[data-open="{wid}"]'); pg.wait_for_timeout(250)
         check(f'3 tap icon -> #{wid} opens', vis(pg, f'#{wid}'))
     # win-game opens last in the icon loop and covers win-shard — re-tap the
     # shard icon to refocus/raise it before the paint check
+    show_desktop()
     pg.tap('.desktop-icon[data-open="win-shard"]'); pg.wait_for_timeout(250)
     pg.screenshot(path=os.path.join(HERE, 'shot-shard.png'))
     # paint-level: topmost element at shard window center must be inside it
@@ -93,6 +101,7 @@ with sync_playwright() as p:
         check(f'4 tap menu item -> #{wid} opens + menu collapses',
               vis(pg, f'#{wid}') and not vis(pg, '#start-menu'))
 
+    show_desktop()
     pg.tap('.desktop-icon[data-open="win-auction"]'); pg.wait_for_timeout(250)
     pg.tap('#win-auction .tb-min'); pg.wait_for_timeout(250)
     check('5a minimize hides window', not vis(pg, '#win-auction'))
@@ -109,11 +118,13 @@ with sync_playwright() as p:
     pg.tap('#win-auction .tb-close'); pg.wait_for_timeout(250)
     check('5d close hides window', not vis(pg, '#win-auction'))
 
+    show_desktop()
     pg.tap('.desktop-icon[data-open="win-auction"]'); pg.wait_for_timeout(300)
     pg.tap('#auc-buy-btn'); pg.wait_for_timeout(300)
     check('6a tap Buy -> dialog visible', vis(pg, '#win-dialog'))
     pg.evaluate("document.querySelector('#win-dialog .tb-close').click()")
     pg.wait_for_timeout(200)
+    show_desktop()
     pg.tap('.desktop-icon[data-open="win-leaderboard"]'); pg.wait_for_timeout(300)
     sponsor = pg.evaluate("""(() => {
       const els=[...document.querySelectorAll('#win-leaderboard button')];
@@ -134,6 +145,7 @@ with sync_playwright() as p:
     pg.evaluate("document.querySelector('#win-dialog .tb-close').click()")
     pg.wait_for_timeout(200)
 
+    show_desktop()
     pg.tap('.desktop-icon[data-open="win-auction"]'); pg.wait_for_timeout(300)
     before = pg.evaluate("document.querySelector('#auc-quote')?.textContent||''")
     pg.fill('#auc-qty', '7'); pg.wait_for_timeout(300)
@@ -156,6 +168,7 @@ with sync_playwright() as p:
     check('10c reload: Start collapses menu', not vis(pg, '#start-menu'))
 
     # ---- CELLAR OF THE 1071 game checks ----
+    show_desktop()
     pg.tap('.desktop-icon[data-open="win-game"]'); pg.wait_for_timeout(600)
     check('11a tap game icon -> #win-game visible', vis(pg, '#win-game'))
     nonblack = pg.evaluate("""(() => {
@@ -193,9 +206,10 @@ with sync_playwright() as p:
     pg.mouse.down(); pg.mouse.move(ib0['x'] + 160, ib0['y'] + 120, steps=12); pg.mouse.up()
     pg.wait_for_timeout(400)
     ib1 = icon.bounding_box()
-    check('12a icon drag moves icon', abs(ib1['x']-ib0['x']) > 40 and abs(ib1['y']-ib0['y']) > 40,
+    check('12a mobile icon drag disabled (grid fixed)', abs(ib1['x']-ib0['x']) <= 2 and abs(ib1['y']-ib0['y']) <= 2,
           f"{ib0['x']:.0f},{ib0['y']:.0f} -> {ib1['x']:.0f},{ib1['y']:.0f}")
     check('12b drag did not open window', not vis(pg, '#win-treasury'))
+    show_desktop()
     pg.tap('.desktop-icon[data-open="win-treasury"]'); pg.wait_for_timeout(500)
     check('12c tap after drag still opens', vis(pg, '#win-treasury'))
     wb0 = pg.query_selector('#win-treasury').bounding_box()
@@ -204,13 +218,14 @@ with sync_playwright() as p:
     pg.mouse.down(); pg.mouse.move(tb['x'] + 20, tb['y'] + 140, steps=12); pg.mouse.up()
     pg.wait_for_timeout(400)
     wb1 = pg.query_selector('#win-treasury').bounding_box()
-    check('12d window titlebar drag moves window', abs(wb1['y']-wb0['y']) > 40,
+    check('12d mobile window drag disabled (maximized)', abs(wb1['y']-wb0['y']) <= 2,
           f"y {wb0['y']:.0f} -> {wb1['y']:.0f}")
 
 
     # 13 CELLAR features: Jimmy freeze/stalk, eclipse altar, snail companion
     pg.evaluate("document.querySelector('#win-treasury .tb-close').click()")
     pg.wait_for_timeout(300)
+    show_desktop()
     pg.tap('.desktop-icon[data-open="win-game"]'); pg.wait_for_timeout(700)
     pg.evaluate("window.__cellar.debug.setPlayer(11.2,10.4,0); window.__cellar.debug.setJimmy(13.4,10.4); window.__cellar.debug.setSnail(2.6,3.6)")
     pg.wait_for_timeout(300)

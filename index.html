@@ -68,6 +68,25 @@
 }
 </script>
 <link rel="stylesheet" href="style.css">
+<style id="critical-mobile">
+/* Critical layout, inline in HTML: survives stale cached style.css/app.js
+   generation mixing (X in-app preview, 2026-12-17). */
+@media (max-width:700px),(max-height:500px) and (orientation:landscape){
+ #desktop{top:0!important;bottom:calc(48px + 30px + env(safe-area-inset-bottom,0px))!important}
+ .window,.window:not(.dragged),.window.maximized{top:0!important;left:0!important;right:0!important;width:auto!important;height:100%!important;max-height:100%!important}
+ .window.win-dialog{top:10%!important;height:auto!important;max-height:78vh!important;max-height:78dvh!important;left:8px!important;right:8px!important}
+ .window-body{overflow-y:auto!important;-webkit-overflow-scrolling:touch;padding-bottom:28px!important;max-height:none!important;min-height:0!important}
+ #wallet-note{left:0;right:0;bottom:calc(48px + env(safe-area-inset-bottom,0px));height:30px;display:flex;align-items:center;justify-content:center;position:fixed;z-index:9999;font-size:11.5px;font-weight:bold;color:#ffff00;background:#1a0533;padding:0 8px;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
+ #taskbar{height:calc(48px + env(safe-area-inset-bottom,0px))!important;padding-bottom:env(safe-area-inset-bottom,0px)!important}
+ #taskbar-right{flex:none;gap:4px}
+ #wallet-label,#taskbar-clock,#bbs-tray,.sh95-tray{display:none!important}
+ #taskbar-right:has(#wallet-label.wrong-chain){outline:2px solid #c00000}
+ #connect-btn{white-space:nowrap}
+ .task-btn{min-width:0!important;flex:1 1 0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+ #genesis-timer{flex:none;white-space:nowrap}
+}
+</style>
+
 </head>
 <body>
 <noscript>
@@ -81,7 +100,7 @@ a datacenter to take part: serve a 7GB slice of the network from
 ordinary hardware and earn for keeping models available.</p>
 <p>Genesis is December 25, 2026 at noon CST: the founding seat auction,
 sponsorship escrow, and the leaderboard of endangered models open at
-modelnet.one. Seats are citizenship — a share of the State and its fees.</p>
+modelnet.one. Seats are transferable citizenship: forum gating now and a future host-pay multiplier when that audited Stage 1 stage ships. Pure staking earns zero in genesis.</p>
 <p><strong>Anti-impersonator warning:</strong> nothing is deployed yet and
 no ModelNet token is trading. Anything claiming to trade before
 December 25, 2026 is fake. Canonical addresses will be published first
@@ -168,6 +187,12 @@ else:
 
     — "if" is a big conditional.
 
+What happens to independent access to artificial
+intelligence when the platforms distributing it become
+subject to mandatory identity-gating?
+
+ModelNet is the answer under construction.
+
 THE TWO-WEEKS DOCTRINE
 ----------------------
 In a crisis, distribution infrastructure lives or dies in
@@ -176,25 +201,19 @@ seed bandwidth decide whether a model outlives the platform
 that hosted it. ModelNet exists so those two weeks are
 funded before they are needed.
 
-What happens to independent access to artificial
-intelligence when the platforms distributing it become
-subject to mandatory identity-gating?
-
-ModelNet is the answer under construction.
-
 STAGE 0 SCOPE -- READ THIS FIRST
 --------------------------------
 Stage 0 (Dec 25) is contracts only: seat auction,
 sponsorship escrow, leaderboard. The P2P replication
 mesh is Stage 1, not live in production. Protocol
-v0.1 prototype shipped Dec 16 (manifests, Merkle
-slices, possession challenges, kill-the-origin demo
-in the repo) -- construction begun, honest limits:
-HTTP transport stub, no rewards paid, no Sybil
-hardening yet. Nothing on this page means peers are
-replicating for pay today.
+v0.6 prototype shipped Dec 17 (persistent slice
+store, Go libp2p node on loopback, Qwen first
+citizen) -- construction begun, honest limits:
+NAT traversal between real machines is unmeasured,
+no rewards paid, no live paid mesh. Nothing on this
+page means peers are replicating for pay today.
 
-SLICE SERVING (STAGE 1 -- V0.1 PROTOTYPE SHIPPED)
+SLICE SERVING (STAGE 1 -- PROTOCOL V0.6 PROTOTYPE)
 ------------------------------
 DON'T HAVE 500GB? SERVE A 7GB SLICE TO PEERS!
 
@@ -265,8 +284,8 @@ Pick your model. Hold your slice. The bytes stay up.</pre>
         <table class="win-table">
           <tr><th>Destination</th><th>Share</th><th>Mechanics</th></tr>
           <tr><td>Founder / development</td><td>35%</td><td>30-month linear vesting, no discretionary release</td></tr>
-          <tr><td>Bounty reserve</td><td>35%</td><td>Reserved to fund Stage 1 replication jobs</td></tr>
-          <tr><td>AMM liquidity</td><td>30%</td><td>Seeded into ETH/MNST pool, LP tokens burned</td></tr>
+          <tr><td>LiquiditySeeder</td><td>65%</td><td>Pairs into burned LP while the 222-seat carve lasts, then buyback-burn</td></tr>
+          <tr><td>Reserve</td><td>0%</td><td>No reserve contract; BountyReserve deleted from genesis 2026-12-19</td></tr>
         </table>
       </div>
     </div>
@@ -294,11 +313,12 @@ Pick your model. Hold your slice. The bytes stay up.</pre>
           <button class="win95-btn" id="sp-withdraw-btn">Withdraw</button>
         </div>
         <div class="row">
-          <input class="win-input" id="sp-uri" placeholder="manifest URI (optional, https:// or ipfs://, max 256 chars)" size="34">
+          <input class="win-input" id="sp-uri" placeholder="manifest URI or magnet:?xt=urn:btih:… (optional)" size="34">
         </div>
-        <div class="hint">Sponsorship terms (immutable): <b>111-day lock</b>, <b>3% fee</b> at deposit,
+        <div class="hint" id="sp-magnet-note" style="word-break:break-all"></div>
+        <div class="hint">Paste a <b>magnet link</b> and the artifact id is derived from its infohash (v2 = SHA-256 infohash itself; v1 = keccak256 of domain + SHA-1 infohash). Sponsorship terms (immutable): <b>111-day lock</b>, <b>3% fee</b> at deposit,
           <b>0.005 ETH minimum</b>.
-          The deposit escrows a future replication bounty and is a vote — the deposit is the marketing. Stage 0 pays no providers yet; the mesh is Stage 1.
+          The deposit escrows a future replication bounty and is a demand signal: the deposit is the marketing. Stage 0 pays no providers yet; the mesh is Stage 1. There is no reserve contract (reserve share 0%, deleted 2026-12-19) and Stage 0 has no on-chain voting.
           Sponsoring never requests a token approval, message signature, or permit. Topping up re-locks the whole position for 111 days.</div>
       </div>
     </div>
@@ -315,9 +335,10 @@ Pick your model. Hold your slice. The bytes stay up.</pre>
         <div class="panel-title">PROTOCOL FEE SPLIT (immutable, capped forever)</div>
         <table class="win-table">
           <tr><th>Destination</th><th>Share</th><th>Notes</th></tr>
-          <tr><td>Founder</td><td>40%</td><td><b>Disclosed founder tax.</b> Capped forever at 40%, vested, no discretion</td></tr>
-          <tr><td>Bounty reserve</td><td>40%</td><td>Stage 1 replication bounties (reserved)</td></tr>
-          <tr><td>Seat holders</td><td>20%</td><td>ETH distributions to MNST seat holders</td></tr>
+          <tr><td>Founder</td><td>40%</td><td><b>Disclosed founder tax.</b> Never above 40%; starts at 40% and decays on the schedule below. No discretion</td></tr>
+          <tr><td>Market depth</td><td>60%</td><td>Remainder (100 - founder)% to LiquiditySeeder; absorbs rounding dust; buyback-burn after the 222-seat carve</td></tr>
+          <tr><td>Reserve</td><td>0%</td><td>BountyReserve deleted from genesis 2026-12-19</td></tr>
+          <tr><td>Seat holders</td><td>0%</td><td>Staking fee share removed 2026-12-19; pure staking earns zero</td></tr>
         </table>
         <div class="hint">The founder tax is disclosed here, on-chain, and in the constitution.
           It cannot be raised. No admin key exists to raise it.
@@ -327,16 +348,18 @@ Pick your model. Hold your slice. The bytes stay up.</pre>
         <table class="win-table">
           <tr><th>Epoch</th><th>1</th><th>2</th><th>3</th><th>4</th><th>5</th></tr>
           <tr><td><b>Founder fee</b></td><td>40%</td><td>25%</td><td>15%</td><td>10%</td><td>5%</td></tr>
+          <tr><td><b>Depth share</b></td><td>60%</td><td>75%</td><td>85%</td><td>90%</td><td>95%</td></tr>
         </table>
-        <div class="hint">Decays on launch anniversaries: 40% until Dec 25 2028, 25% to 2031,
-          15% to 2036, 10% to 2051, 5% after — fixed in the immutable contract at genesis.</div>
+        <div class="hint">Founder decays on launch anniversaries: 40% until Dec 25 2028, 25% to 2031,
+          15% to 2036, 10% to 2051, 5% after. Depth takes the remainder and absorbs rounding dust.
+          Fixed in the immutable contract at genesis.</div>
       </div>
       <div class="panel">
         <div class="panel-title">SEAT-SALE PROCEEDS SPLIT</div>
         <table class="win-table">
           <tr><td>Founder / development vesting</td><td>35%</td></tr>
-          <tr><td>Bounty reserve</td><td>35%</td></tr>
-          <tr><td>AMM liquidity — LP tokens burned</td><td>30%</td></tr>
+          <tr><td>LiquiditySeeder: burned LP while the 222-seat carve lasts, then buyback-burn</td><td>65%</td></tr>
+          <tr><td>Reserve (deleted from genesis 2026-12-19)</td><td>0%</td></tr>
         </table>
       </div>
       <div class="panel">
@@ -344,24 +367,19 @@ Pick your model. Hold your slice. The bytes stay up.</pre>
         <div class="prelaunch-note" id="treasury-live">PRE-LAUNCH — treasury contracts not deployed. No balances exist.</div>
       </div>
       <div class="panel">
-        <div class="panel-title">STAKE SEATS — EARN ETH (20% of protocol fees)</div>
+        <div class="panel-title">STAKE SEATS: FORUM GATING (ZERO YIELD)</div>
         <div class="row"><span>Your MNST balance:</span><span id="stk-balance">—</span></div>
         <div class="row"><span>Your staked MNST:</span><span id="stk-staked">—</span></div>
-        <div class="row"><span>Claimable ETH:</span><span class="big-num" id="stk-earned">—</span></div>
         <div class="row">
           <label for="stk-amt">MNST amount:</label>
           <input class="win-input" id="stk-amt" type="number" min="0" step="any" placeholder="0.1 min" size="8">
           <button class="win95-btn" id="stk-stake-btn">Stake</button>
           <button class="win95-btn" id="stk-unstake-btn">Unstake</button>
-          <button class="win95-btn win95-btn-primary" id="stk-claim-btn">Claim ETH</button>
         </div>
-        <div class="hint">No lockup — unstake anytime. Rewards drip over 30 days.
-          Staking is the ONE action that needs a token approval: this page asks for
-          exactly the amount you stake, to the staking contract in config.js — never unlimited.
-          Buy and sponsor never request approvals.</div>
+        <div class="hint">No lockup. Unstake anytime. Staking records forum gating now and a future host-pay multiplier when the audited Stage 1 seeding-pay stage ships; pure staking earns zero in genesis. Staking is the ONE action that needs a token approval: this page asks for exactly the amount you stake, to the staking contract in config.js, never unlimited. Buy and sponsor never request approvals.</div>
       </div>
     </div>
-    <div class="statusbar"><span>Treasury transparency</span><span class="status-right">40 / 40 / 20</span></div>
+    <div class="statusbar"><span>Treasury transparency</span><span class="status-right">40 / 0 / 60</span></div>
   </div>
 
   <!-- ============ WINDOW: CANONICAL ADDRESSES ============ -->
@@ -419,9 +437,14 @@ NATION-STATE MAPPING
   Territory     — the replicated artifacts themselves,
                   wherever independent operators host them
   Citizens      — MNST seat holders and replication providers
-  Treasury      — the fee splitter and bounty reserve,
-                  immutably allocated 40/40/20
-  Constitution  — the deployed bytecode; it cannot be amended
+  Treasury      - the fee splitter and liquidity seeder, allocated
+                  founder 40% (decays 40/25/15/10/5) and market
+                  depth 60% (rises to 95%); reserve and staking 0%
+  Constitution  - the deployed bytecode; it cannot be amended
+  Governance    - Stage 0 has no on-chain voting. /gov/ is
+                  seat-gated discussion only; no successor election,
+                  quorum, bond, or timelock exists. A successor state
+                  means new contracts and voluntary citizen migration.
   Defense       — funded replication redundancy (Stage 1
                   design, not live at Stage 0 founding)
   Militia       — slice servers (Stage 1 design): DON'T HAVE
@@ -442,8 +465,10 @@ HONEST LIMITS
     The freeze on Dec 23 2026 is the last line of defense.
   - The protocol cannot judge legality, licensing, or safety
     of artifacts. It coordinates availability, nothing more.
-  - Seats are a claim on future ETH cashflow, not a promise
-    of profit. The market paces itself; nobody is owed demand.
+  - Seats are transferable citizenship: forum gating now and a
+    future host-pay multiplier when that audited stage ships.
+    Pure staking earns zero in genesis. Not a promise of profit.
+    The market paces itself; nobody is owed demand.
   - "if" is a big conditional.</pre>
     </div>
     <div class="statusbar"><span>Constitution v0 — frozen Dec 23 2026</span><span class="status-right">IMMUTABLE</span></div>
@@ -584,6 +609,7 @@ $MDINU. Purple is their light — we follow it.</pre>
             <span id="dex-quote-price" class="dex-num dex-quote-price">Quote USD: —</span>
             <span id="dex-quote-change" class="dex-num dex-quote-change"></span>
             <span id="dex-market-pill" class="dex-pill dex-pill-pre">PRE-GENESIS</span>
+            <button type="button" class="win95-btn dex-portfolio-jump" id="dex-portfolio-jump">Portfolio ↓</button>
           </div>
           <div id="dex-anti-header" class="dex-anti">Anything trading before Dec 25 2026 is fake. Canonical addresses live only in the repo's CANONICAL.md — verify before you trust.</div>
         </div>
@@ -643,12 +669,36 @@ $MDINU. Purple is their light — we follow it.</pre>
       <button id="connect-btn" class="win95-btn">Connect</button>
       <span id="wallet-label">no wallet</span>
     </span>
+    <span id="genesis-timer" title="Genesis — Dec 25 2026 12:00 CST">⏳ --d --:--:--</span>
     <span id="taskbar-clock" title="Click for the founding document">--:--</span>
   </div>
 </div>
 
 <div id="wallet-note">Pre-launch: everything is mock. Buy/sponsor: no approval, ever. Staking: exactly one approval, exact amount, to the staking contract. DEX: exact-amount approval to the canonical Uniswap V2 router only, and only when allowance is short (ETH-in needs no approval). Never a message signature, permit, or unlimited approval.</div>
 
+<script>
+/* Genesis timer + short mobile titles: inline, zero dependencies.
+   Single writer: yields permanently once app.js ticks (it owns config
+   errors / LIVE state); until then reads config if present. */
+(function(){var T=1798221600000,dead=false;
+ function tick(){if(dead||window.__MODELNET_TIMER_OWNER){dead=true;return}
+  var el=document.getElementById("genesis-timer");if(!el)return;
+  var t=T,c=window.MODELNET_CONFIG;
+  if(c&&c.launchTimestampUtc){t=Date.parse(c.launchTimestampUtc);
+   if(!isFinite(t)){dead=true;return}}
+  var d=t-Date.now();if(d<=0){el.textContent="\u23f3 GENESIS";return}
+  var s=Math.floor(d/1000),p=function(n){return String(n).padStart(2,"0")};
+  el.textContent="\u23f3 "+Math.floor(s/86400)+"d "+p(Math.floor(s%86400/3600))+":"+p(Math.floor(s%3600/60))+":"+p(s%60)}
+ tick();setInterval(tick,1000);
+ function shorten(){if(!(window.matchMedia&&matchMedia("(max-width:700px)").matches))return;
+  document.querySelectorAll(".tb-title").forEach(function(t){
+   var n=t.textContent.replace(/^C:\\MODELNET\\/,"");
+   if(n!==t.textContent)t.textContent=n})}
+ shorten();
+ if(window.MutationObserver)new MutationObserver(shorten)
+   .observe(document.body,{childList:true,subtree:true,characterData:true});
+})();
+</script>
 <script src="config.js"></script>
 <script src="fs1071.js"></script>
 <script src="app.js"></script>

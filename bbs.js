@@ -99,7 +99,12 @@
   var css = document.createElement("style");
   css.textContent = [
     "#win-bbs{width:640px;max-width:96vw}",
-    "#win-bbs .window-body{padding:0;background:#e8e0f4}",
+    "#win-bbs .window-body{padding:0!important;background:#e8e0f4;display:flex;flex-direction:column;overflow:hidden!important;min-height:0}",
+    ".bbs-head,.bbs-boards,.bbs-bar,.bbs-stage,.bbs-postbar{flex:none}",
+    ".bbs-postbar{display:flex;gap:6px;align-items:center;padding:6px 8px;background:#efe8fb;border-top:2px groove #b39ddb}",
+    ".bbs-postbar .win95-btn-primary{flex:1;min-height:42px;font-size:14px;font-weight:bold}",
+    ".bbs-form-actions{position:sticky;bottom:0;background:#efe8fb;padding:6px 0;border-top:1px solid #b39ddb}",
+    ".bbs-form-actions .win95-btn-primary{min-height:42px;min-width:110px;font-weight:bold}",
     ".bbs-head{background:linear-gradient(180deg,#3b1470,#2a0850);color:#e9d5ff;padding:8px 10px;text-align:center;border-bottom:2px groove #b388ff}",
     ".bbs-head h2{margin:0;font-size:20px;letter-spacing:2px;color:#fff;text-shadow:2px 2px #7b1fa2}",
     ".bbs-head .bbs-sub{font-size:11px;opacity:.9}",
@@ -110,7 +115,7 @@
     ".bbs-bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:5px 8px;font-size:12px;background:#efe8fb;border-bottom:1px solid #b39ddb}",
     ".bbs-bar .sp{flex:1}",
     ".bbs-stage{background:#fff3cd;border:1px solid #b8860b;color:#5c4300;padding:4px 8px;margin:6px 8px 0;font-size:11px}",
-    ".bbs-main{padding:8px;max-height:52vh;overflow:auto}",
+    ".bbs-main{padding:8px;flex:1;min-height:0;overflow:auto;-webkit-overflow-scrolling:touch}",
     ".bbs-thread{background:#f3eafd;border:1px solid #c5a8ec;border-left:4px solid #7b1fa2;margin:0 0 10px;padding:6px 8px}",
     ".bbs-post{font-size:13px;line-height:1.45;word-wrap:break-word}",
     ".bbs-meta{font-size:11px;color:#5e35b1;margin-bottom:3px}",
@@ -166,7 +171,7 @@
     "#win-bbs.ansi .bbs-head{background:#160033}#win-bbs.ansi .bbs-boards{background:#160033}",
     "#win-bbs.ansi .bbs-boards button{color:#e9d5ff}#win-bbs.ansi .bbs-boards button.on{background:#7b1fa2}",
     "@media(max-width:700px){.bbs-head h2{font-size:16px}.bbs-bar{gap:4px}.bbs-bar .win95-btn{padding:4px 6px;font-size:11px}.bbs-form .row{flex-direction:column}.bbs-bar>b{display:none}.bbs-bar .sp{display:none}}",
-    "@media(max-width:700px){.bbs-main{max-height:58vh}.bbs-img{max-width:120px;max-height:120px}.bbs-reply{margin-left:8px}}"
+    "@media(max-width:700px){.bbs-img{max-width:120px;max-height:120px}.bbs-reply{margin-left:8px}.bbs-bar button{min-height:38px}.bbs-head{padding:4px 6px}.bbs-head .bbs-sub{display:none}.bbs-head .bbs-boardname{font-size:12px;margin:0}.bbs-boards{padding:2px}.bbs-stage{margin:4px 6px 0;font-size:10px}.bbs-form textarea{height:64px}.bbs-bar{padding:3px 6px}}"
   ].join("\n");
   document.head.appendChild(css);
 
@@ -192,22 +197,25 @@
       P(1060, "Dinu", "HOW TO READ THIS BOARD", "Stage 0: boards are seeded and read-only; your posts save locally on your device and are labeled LOCAL. Stage 1: signed posts relayed over Gossipsub — design is public in the repo lanes.\n\nAnonymous by default. Seat holders may show a badge. Report button on every post; moderation is board-level, never protocol-level.", null, [], "SYSOP")
     ],
     gov: [
-      P(2048, "Anonymous", "SUCCESSOR ELECTIONS — HOW THEY WORK", "The BountyReserve can migrate to a successor contract only by staked-seat election:\n\n• Quorum floor: 53.55 MNST (5% of supply) minimum, or 20% of snapshot if higher\n• Vote-lock: voting locks your stake until finalize (28 days) — flash-borrowed weight cannot exit\n• Proposal bond: 0.222 ETH, doubling per junk election, slashed to the reserve\n• 90-day timelock, then max 2%/30d release\n\nCapture always costs real seats. Migration never becomes impossible. Discuss proposals here; the vote itself is onchain.", null, [
-        R(2049, "Anonymous", "quorum floor is the whole game. quiet period capture was the attack, now it needs 5% of all seats staked and locked."),
-        R(2050, "Anonymous", "bond doubling means griefing the replacement slot costs 3.5 ETH by the fifth junk proposal. good.")
+      P(2048, "Anonymous", "NO VOTING IN STAGE 0: WHAT /gov/ IS FOR", "Stage 0 has no on-chain voting. There is no successor election, quorum, proposal bond, or timelock. BountyReserve was deleted from genesis (2026-12-19): reserve share is 0%, there is no reserve contract, and no reserve or staking fee share exists.\n\nThis board stays seat-gated discussion only. A successor state means new contracts and voluntary citizen migration, not a vote inside this one.", null, [
+        R(2049, "Anonymous", "so proposals here are persuasion, not protocol. a successor state means new contracts and voluntary migration."),
+        R(2050, "Anonymous", "no reserve contract at all now. fees go founder plus market depth; staking is gating only.")
       ]),
-      P(2031, "Anonymous", "PROPOSAL TEMPLATE", "Title / motivation / exact successor address or parameter / risks / what happens if we do nothing.\n\nProposals without a do-nothing section get ignored. The treasury cannot be stranded — that is a DAO event — but it also cannot be rushed.", null, [])
+      P(2031, "Anonymous", "DISCUSSION TEMPLATE", "Title / motivation / what you want changed / risks / what happens if we do nothing.\n\nStage 0 has no on-chain voting and no successor election; /gov/ is seat-gated discussion only. There is no reserve contract (deleted 2026-12-19). Posts without a do-nothing section get ignored.", null, [])
     ],
     cit: [
       P(3001, "Anonymous", "citizen check-in", "No seats exist yet and I'm already posting like I live here. Dec 25 can't come fast enough.", null, [
         R(3002, "Anonymous", "territory is a registry and i am simply early to my own country")
       ]),
-      P(2990, "Anonymous", "what does a seat actually do", "Fee share when staked (20% of protocol fees), reward multiplier, job priority, succession vote. Posting and sponsoring stay permissionless — citizenship is a stake, not a gate.", null, [])
+      P(2990, "Anonymous", "what does a seat actually do", "Forum gating now and a future host-pay multiplier when the audited Stage 1 seeding-pay stage ships. Pure staking earns zero in genesis: no fee share. Posting and sponsoring stay permissionless. Stage 0 has no on-chain governance vote.", null, [])
     ],
     wanted: [
       P(4001, "Dinu", "SIGHTINGS THREAD — RULES", "Report mirrors/replicas of MOST WANTED models here: artifact hash, where seen, replica count. IN CUSTODY (OF THE PUBLIC) stamp at 7 replicas.\n\nNo direct download links in-thread. Hashes and evidence only.", null, [
         R(4002, "Anonymous", "Ergo abliterated GGUF: withdrawn by its own router ~2h after release, file still hosted live. Recalled by its own paperwork. Replica count rising.")
       ], "SYSOP")
+    ],
+    random: [
+      P(6001, "Anonymous", "random thread", "Open board. Gas is the rate limit when the on-chain board ships; until then posts are local. Say something worth immortalizing.", null, [])
     ],
     cellar: [
       P(5001, "Anonymous", "jimmy containment thread", "He freezes when watched. He moves when not. The chapel doors say two weeks, absolutely. Post your cellar findings.", null, [
@@ -219,8 +227,27 @@
   var BOARDS = [
     ["ann", "/ann/", "Announcements"], ["gov", "/gov/", "Governance"],
     ["cit", "/cit/", "Citizens"], ["wanted", "/wanted/", "MOST WANTED Sightings"],
-    ["cellar", "/cellar/", "The Cellar (off-topic)"]
+    ["cellar", "/cellar/", "Citizens' Cellar (seat-gated)"], ["random", "/random/", "Random (open)"]
   ];
+  var BOARD_GATES = { ann: "sysop only (founder/multisig)", gov: "seat-gated (MNST balance)", cit: "citizens", wanted: "open — hashes/evidence only", cellar: "seat-gated (MNST balance)", random: "open" };
+  /* /ann/ is sysop-only (Wolf order). Sysop = signed-in session address
+     matching CFG.bbs.sysopAddress (founder/multisig, set in config.js at
+     board deploy; zero/unset pre-deploy means NOBODY is sysop here, so
+     compose stays locked for everyone). The board contract enforces the
+     same gate on-chain when deployed; this UI lock mirrors it today. */
+  function sysopAddress() {
+    var a = CFG.bbs && CFG.bbs.sysopAddress;
+    return (typeof a === "string" && /^0x[0-9a-fA-F]{40}$/.test(a) && !/^0x0+$/.test(a))
+      ? a.toLowerCase() : null;
+  }
+  function isSysop() {
+    var a = sysopAddress();
+    return !!(a && state.session && state.session.address === a);
+  }
+  function canPost(board) { return board !== "ann" || isSysop(); }
+  var ANN_LOCKED = "🔒 /ann/ is SYSOP-ONLY — only the founder/multisig can post here. " +
+    "Compose is disabled for everyone else, and the gate is enforced on-chain " +
+    "when the board contracts deploy.";
 
   /* ---------- local posts ---------- */
   var LS = "modelnet-bbs-local-v1";
@@ -277,7 +304,8 @@
   local._nextNo = local._nextNo || 900000;
 
   function threads(board) {
-    var all = (SEED[board] || []).concat(local[board] || []);
+    var mine = (board === "ann" && !canPost(board)) ? [] : (local[board] || []);
+    var all = (SEED[board] || []).concat(mine);
     // bump order: most recent activity first
     return all.slice().sort(function (a, b) {
       var ba = Math.max(a.ts, a.replies.length ? a.replies[a.replies.length - 1].ts : 0);
@@ -416,7 +444,8 @@
         exp: r.exp, chainId: CFG.chainId || 1 });
       state.signPost = true;
       checkSeat(true);
-      render();
+      if (canPost(state.board)) openCompose(null, ""); // signed in = ready to post
+      else render(); // /ann/ non-sysop: stay locked, no compose
     }).catch(function (err) {
       API.dlg("Sign in", err && err.message === "wrong-chain"
         ? "Wrong network — sign-in needs " + (CFG.chainName || "Ethereum Mainnet") +
@@ -475,6 +504,10 @@
       '<div class="bbs-post">' + txt + '</div><div class="bbs-clear"></div>';
   }
   function actionsHtml(p, isOp) {
+    if (!canPost(state.board)) // /ann/ non-sysop: read-only, no reply/quote
+      return '<div class="bbs-actions">' +
+        (isOp ? '<button data-bbs-act="view" data-no="' + p.no + '">[View]</button>' : "") +
+        '<button data-bbs-act="report" data-no="' + p.no + '">[Report]</button></div>';
     return '<div class="bbs-actions">' +
       (isOp ? '<button data-bbs-act="open" data-no="' + p.no + '">[Reply]</button>' : "") +
       '<button data-bbs-act="quote" data-no="' + p.no + '">[Quote]</button>' +
@@ -482,14 +515,17 @@
   }
   function govBox() {
     if (state.board !== "gov") return "";
-    return '<div class="bbs-gov"><b>Governance, plainly:</b> successor elections need ' +
-      "<b>53.55 MNST quorum floor</b> (5% of supply) or 20% of snapshot, voting <b>locks stake 28d</b> " +
-      "through finalize, proposals post a <b>0.222 ETH bond</b> (doubles on junk, slashed to reserve), " +
-      "90-day timelock, 2%/30d max release. Discussion here; votes onchain. " +
+    return '<div class="bbs-gov"><b>Governance, plainly:</b> Stage 0 has <b>no on-chain voting</b>. ' +
+      "/gov/ is seat-gated discussion only: no successor election, quorum, proposal bond, " +
+      "or timelock exists. BountyReserve was deleted from genesis (2026-12-19): reserve share 0%, " +
+      "no reserve contract, and no staking fee share. A successor state " +
+      "means new contracts and voluntary citizen migration. " +
       (state.seat ? "Your seat: <b>" + esc(state.seat.bal) + " MNST</b>."
         : "Connect a wallet to show your seat badge.") + "</div>";
   }
   function composeHtml() {
+    if (!canPost(state.board))
+      return '<div class="bbs-gov"><b>' + ANN_LOCKED + "</b></div>";
     if (!state.compose) return "";
     var isReply = state.replyTo != null;
     return '<div class="bbs-form"><b>' + (isReply ? "Reply to No." + state.replyTo : "New thread on " + boardName(state.board)[1]) + "</b>" +
@@ -500,7 +536,7 @@
       '<label>Image (optional, stays on your device in Stage 0)</label><input type="file" id="bbs-f-img" accept="image/*">' +
       '<label style="font-weight:normal"><input type="checkbox" id="bbs-f-sign"' + (state.signPost ? " checked" : "") +
       "> Sign this post" + (state.session ? " as " + esc(shortAddr(state.session.address)) : " with wallet") + " (signature travels with the post envelope; Stage 1 relay verifies it)</label>" +
-      '<div style="margin-top:6px"><button class="win95-btn win95-btn-primary" data-bbs-act="submit">Post</button> ' +
+      '<div class="bbs-form-actions"><button class="win95-btn win95-btn-primary" data-bbs-act="submit">Post</button> ' +
       '<button class="win95-btn" data-bbs-act="cancel-compose">Cancel</button> ' +
       '<span class="hint">Saved to this device only, labeled LOCAL. Nothing is transmitted.</span></div></div>';
   }
@@ -513,7 +549,9 @@
       return '<button data-bbs-board="' + x[0] + '"' + (x[0] === state.board ? ' class="on"' : "") + ">" + x[1] + "</button>";
     }).join("") + "</div>";
     h += '<div class="bbs-bar"><b>' + b[1] + " — " + esc(b[2]) + "</b><span class=\"sp\"></span>" +
-      '<button class="win95-btn" data-bbs-act="new">New Thread</button>' +
+      (canPost(state.board)
+        ? '<button class="win95-btn win95-btn-primary" data-bbs-act="new">✎ Post</button>'
+        : '<span class="bbs-session" title="' + ANN_LOCKED + '">🔒 SYSOP ONLY</span>') +
       '<button class="win95-btn" data-bbs-act="catalog">' + (state.view === "catalog" ? "Index" : "Catalog") + "</button>" +
       '<button class="win95-btn" data-bbs-act="ansi">ANSI</button>' +
       '<button class="win95-btn" data-bbs-act="seat">' + (state.seat ? "Seat ✓" : "Seat Badge") + "</button>" +
@@ -522,8 +560,10 @@
           '<button class="win95-btn" data-bbs-act="signout">Sign Out</button>'
         : '<button class="win95-btn win95-btn-primary" data-bbs-act="signin">Sign in with wallet</button>') +
       "</div>";
-    h += '<div class="bbs-stage">STAGE 0 — seeded boards + local compose. No live relay yet; ' +
-      "signed Gossipsub posting is Stage 1 (design public). Your posts never leave this device.</div>";
+    h += '<div class="bbs-stage">STAGE 0 — seeded boards + local compose. Gate for ' + b[1] + ": " +
+      esc(BOARD_GATES[state.board] || "open") + " (enforced on-chain when board contracts deploy). " +
+      (canPost(state.board) ? "Your posts never leave this device yet."
+        : "<b>" + ANN_LOCKED + "</b> Posts on other boards never leave this device yet.") + "</div>";
     h += '<div class="bbs-main">' + govBox() + composeHtml();
     var list = threads(state.board);
     if (state.view === "catalog") {
@@ -551,9 +591,15 @@
             return '<div class="bbs-reply">' + postHtml(r, false) + actionsHtml(r, false) + "</div>";
           }).join("") + "</div>";
       }).join("");
-      if (!list.length) h += '<div class="bbs-empty"><span class="big">🟣</span>No threads on ' + b[1] + ' yet.<br>Found one, citizen.</div>';
+      if (!list.length) h += '<div class="bbs-empty"><span class="big">🟣</span>No threads on ' + b[1] + " yet." +
+        (canPost(state.board) ? "<br>Found one, citizen." : "<br>Sysop announcements will appear here.") + "</div>";
     }
     h += "</div>";
+    h += '<div class="bbs-postbar">' + (canPost(state.board)
+      ? '<button class="win95-btn win95-btn-primary" data-bbs-act="new">✎ Post to ' + b[1] + '</button>'
+      : '<span class="win95-btn win95-btn-primary" aria-disabled="true" style="opacity:.65;text-align:center">🔒 /ann/ SYSOP-ONLY — read only</span>') +
+      (state.session ? '<span class="bbs-session">🟣 ' + esc(shortAddr(state.session.address)) + "</span>"
+        : '<button class="win95-btn" data-bbs-act="signin">Sign in</button>') + "</div>";
     body.innerHTML = h;
     var st = $("bbs-status");
     if (st) st.textContent = "CONNECTED 2400 · " + b[1] + " · " + list.length + " thread(s) · Stage 0 local";
@@ -601,10 +647,15 @@
     var cat = e.target.closest ? e.target.closest("[data-bbs-open]") : null;
     if (cat) { state.threadNo = +cat.getAttribute("data-bbs-open"); state.view = "thread"; render(); return; }
     var q = e.target.closest ? e.target.closest("[data-bbs-quote]") : null;
-    if (q) { e.preventDefault(); openCompose(state.threadNo, ">>" + q.getAttribute("data-bbs-quote") + "\n"); return; }
+    if (q) { e.preventDefault();
+      if (canPost(state.board)) openCompose(state.threadNo, ">>" + q.getAttribute("data-bbs-quote") + "\n");
+      return; }
     var noEl = e.target.closest ? e.target.closest("[data-bbs-no]") : null;
-    if (noEl) { openCompose(state.view === "thread" ? state.threadNo : +noEl.getAttribute("data-bbs-no"),
-      ">>" + noEl.getAttribute("data-bbs-no") + "\n"); return; }
+    if (noEl) {
+      if (!canPost(state.board)) { state.threadNo = +noEl.getAttribute("data-bbs-no");
+        state.view = "thread"; state.compose = false; render(); return; }
+      openCompose(state.view === "thread" ? state.threadNo : +noEl.getAttribute("data-bbs-no"),
+        ">>" + noEl.getAttribute("data-bbs-no") + "\n"); return; }
     var btn = e.target.closest ? e.target.closest("[data-bbs-act]") : null;
     if (!btn) return;
     var act = btn.getAttribute("data-bbs-act"), no = +(btn.getAttribute("data-no") || 0);
@@ -614,6 +665,7 @@
     else if (act === "seat") checkSeat();
     else if (act === "signin") signIn();
     else if (act === "signout") signOut();
+    else if (act === "view") { state.threadNo = no; state.view = "thread"; state.compose = false; render(); }
     else if (act === "open") { state.threadNo = no; state.view = "thread"; openCompose(no, ""); }
     else if (act === "quote") openCompose(state.view === "thread" ? state.threadNo : no, ">>" + no + "\n");
     else if (act === "back") { state.view = "index"; state.compose = false; render(); }
@@ -629,14 +681,18 @@
   });
 
   function openCompose(replyTo, prefill) {
+    if (!canPost(state.board)) { state.compose = false; state.replyTo = null; render(); return; }
     state.compose = true; state.replyTo = replyTo;
     if (replyTo != null) { state.threadNo = replyTo; state.view = "thread"; }
     render();
     var ta = $("bbs-f-body");
-    if (ta) { ta.value = prefill || ""; ta.focus(); }
+    var form = body.querySelector(".bbs-form");
+    if (form && form.scrollIntoView) form.scrollIntoView({ block: "start" });
+    if (ta) { ta.value = prefill || ""; try { ta.focus({ preventScroll: true }); } catch (e) { ta.focus(); } }
   }
 
   function submit() {
+    if (!canPost(state.board)) { state.compose = false; render(); return; }
     var name = ($("bbs-f-name").value || "").trim() || "Anonymous";
     var text = ($("bbs-f-body").value || "").trim();
     var subjEl = $("bbs-f-subj");

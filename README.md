@@ -72,7 +72,9 @@ To confirm the head rotation works:
 - **Buy/sponsor never request token approvals** (plain ETH payments).
   Staking is the one exception: `stake()` pulls MNST via `transferFrom`, so
   the page requests an approval for exactly the staked amount to the
-  `SEAT_STAKING` address in config.js — never unlimited.
+  `SEAT_STAKING` address in config.js, never unlimited. Staking tracks forum
+  gating and a future host-pay multiplier only; pure staking earns zero in
+  genesis, so there is no claim or reward display.
 - Every send: preflight (launched, wallet, account, chain) -> `eth_call`
   simulation (revert reason shown before the wallet opens) -> Win95 confirm
   -> wallet prompt -> pending -> receipt -> success/reverted/rejected dialog.

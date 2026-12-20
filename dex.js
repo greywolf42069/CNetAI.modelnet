@@ -36,6 +36,7 @@
   var CHART_FORCE_MIN_MS = 15000;
   var CHART_TTL_MS = { "1H": 60000, "1D": 300000, "1W": 900000 };
   var CANDLE_LS_KEY = "modelnet.dex.candles.v1";
+  var PRICE_LS_KEY = "modelnet.dex.prices.v1";
   var CANDLE_MAX_ENTRIES = 24;
   var CANDLE_MAX_ROWS = 120;
   var CANDLE_MAX_CHARS = 180000;
@@ -593,10 +594,8 @@
             '<div class="dex-panel-head"><span class="panel-title">Swap · MNST one side only</span>' +
               '<span class="dex-allow-note">6 quotes</span></div>' +
             '<div id="dex-pairs" class="dex-pairs">' + pairButtonsHtml() + '</div>' +
-            '<div class="dex-swap-row">' +
-              '<label class="dex-field-label" for="dex-amount-in">You pay <span id="dex-in-label">USDC</span></label>' +
-              '<button type="button" class="win95-btn dex-flip" id="dex-flip-btn" title="Flip direction">⇅</button>' +
-            '</div>' +
+            '<div class="dex-io"><div class="dex-io-col">' +
+            '<label class="dex-field-label" for="dex-amount-in">You pay <span id="dex-in-label">USDC</span></label>' +
             '<input id="dex-amount-in" class="win-input dex-amount-input dex-num" inputmode="decimal" autocomplete="off" spellcheck="false" placeholder="0.0">' +
             '<div class="dex-balance-line"><span id="dex-balance-in" class="dex-num">Balance: —</span></div>' +
             '<div class="dex-pct-row">' +
@@ -604,10 +603,13 @@
               '<button type="button" class="win95-btn dex-pct-btn" data-pct="50">50%</button>' +
               '<button type="button" class="win95-btn dex-pct-btn" data-pct="75">75%</button>' +
               '<button type="button" class="win95-btn dex-pct-btn" data-pct="100">MAX</button>' +
-            '</div>' +
+            '</div></div>' +
+            '<button type="button" class="win95-btn dex-flip" id="dex-flip-btn" title="Flip direction">⇅</button>' +
+            '<div class="dex-io-col">' +
             '<label class="dex-field-label" for="dex-amount-out">You receive <span id="dex-out-label">MNST</span></label>' +
             '<input id="dex-amount-out" class="win-input dex-amount-input dex-num" readonly placeholder="—">' +
             '<div class="dex-quote-note" id="dex-quote-note">Trading opens after genesis + AMM seed.</div>' +
+            '</div></div>' +
             '<div class="dex-slip-row">' +
               '<span class="dex-field-label">Slippage</span>' +
               '<button type="button" class="win95-btn dex-slip-btn" data-slip="0.5">0.5%</button>' +
@@ -852,6 +854,28 @@
     });
     return Promise.all(jobs).then(function () { return out; });
   }
+  function hydratePriceCache() {
+    try {
+      var raw = window.localStorage && window.localStorage.getItem(PRICE_LS_KEY);
+      if (!raw) return;
+      var j = JSON.parse(raw);
+      if (!j || typeof j.ts !== "number" || nowMs() - j.ts > 86400000) return;
+      var map = {}, any = false;
+      Object.keys(j.map || {}).forEach(function (addr) {
+        var scaled = saneScaledPrice(addr, j.map[addr]);
+        if (scaled != null) { map[addr] = { raw: String(j.map[addr]), scaled: scaled }; any = true; }
+      });
+      if (any) state.prices = { ts: j.ts, map: map, includesMnst: false, source: (j.source || "cached") + " (cached)" };
+    } catch (e) { /* cache optional */ }
+  }
+  function persistPriceCache() {
+    try {
+      if (!state.prices || !window.localStorage) return;
+      var map = {};
+      Object.keys(state.prices.map).forEach(function (a) { map[a] = state.prices.map[a].raw; });
+      window.localStorage.setItem(PRICE_LS_KEY, JSON.stringify({ ts: state.prices.ts, source: state.prices.source, map: map }));
+    } catch (e) { /* cache optional */ }
+  }
   function fetchPrices(force) {
     var needMnst = state.market.state === "LIVE";
     var now = nowMs();
@@ -932,7 +956,18 @@
       });
     });
 
-    var finalP = gtP.then(function (res) {
+    var hedgeTimer = null;
+    var hedgedP = Promise.race([gtP, new Promise(function (resolve) {
+      hedgeTimer = setTimeout(function () {
+        fetchDexScreenerPrices(addrs).then(function (fb) {
+          var merged = {}, any = false;
+          addrs.forEach(function (ad) { if (fb[ad]) { merged[ad] = fb[ad]; any = true; } });
+          if (any) resolve({ map: merged, source: "DexScreener (fallback)" });
+        }).catch(function () {});
+      }, 15000); // hedge only a truly wedged feed, after first retry window
+    })]);
+    gtP.then(function () { if (hedgeTimer) clearTimeout(hedgeTimer); }, function () { if (hedgeTimer) clearTimeout(hedgeTimer); });
+    var finalP = hedgedP.then(function (res) {
       state.pricesInflight = null;
       state.priceRetrying = false;
       var any = false;
@@ -956,6 +991,7 @@
       }
       state.pricesFailedTs = 0;
       state.prices = { ts: nowMs(), map: res.map, includesMnst: needMnst, source: res.source };
+      persistPriceCache();
       renderHeader();
       renderPortfolio();
       return res.map;
@@ -2729,6 +2765,11 @@
     });
     var rf = $("dex-refresh-btn");
     if (rf) rf.addEventListener("click", manualRefresh);
+    var pj = $("dex-portfolio-jump");
+    if (pj) pj.addEventListener("click", function () {
+      var pp = $("dex-portfolio-panel");
+      if (pp && pp.scrollIntoView) pp.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
     wireChartEvents();
     var win = $("win-dex");
     if (typeof window.addEventListener === "function") {
@@ -2744,7 +2785,9 @@
     if (win && !win.hidden) onDexOpen();
   }
 
+  hydratePriceCache();
   readWalletFromAPI();
   wireUI();
+  setTimeout(function () { fetchPrices(false).catch(function () {}); }, 2500); // idle prefetch: DEX opens warm
   renderAll();
 })();

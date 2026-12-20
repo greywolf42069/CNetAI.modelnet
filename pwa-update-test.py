@@ -24,7 +24,7 @@ def check(name, cond, detail=''):
 ROOT = tempfile.mkdtemp(prefix='modelnet-pwa-')
 for f in ['index.html','style.css','app.js','config.js','fs1071.js','pwa.js',
           'ctxmenu.js','controlpanel.js','shell95.js','files-content.js',
-          'files.js','bbs.js','sw.js','offline.html','manifest.webmanifest']:
+          'files.js','bbs.js','dex.js','sw.js','offline.html','manifest.webmanifest']:
     shutil.copy(os.path.join(HERE, f), os.path.join(ROOT, f))
 shutil.copytree(os.path.join(HERE, 'pwa'), os.path.join(ROOT, 'pwa'))
 shutil.copytree(os.path.join(HERE, 'logo'), os.path.join(ROOT, 'logo'))

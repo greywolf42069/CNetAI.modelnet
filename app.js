@@ -21,8 +21,8 @@
   var ZERO = "0x0000000000000000000000000000000000000000";
   // Terminal shell version. config.js minAppVersion is the handshake:
   // shell < minAppVersion browses but refuses to send (F6). Keep in
-  // step with sw.js VERSION (modelnet-v5) on shell-changing deploys.
-  var APP_VERSION = 5;
+  // step with sw.js VERSION (modelnet-v28) on shell-changing deploys.
+  var APP_VERSION = 6;
   var CANONICAL_REPO = "https://github.com/greywolf42069/CNetAI.modelnet";
   var CANONICAL_X = "https://x.com/modelnetstate";
   var DOCTRINE = CFG.approvalDoctrine ||
@@ -56,7 +56,7 @@
    * A half-filled / substituted config refuses txs — browsing stays up
    * so the inconsistency is visible instead of silently trusted. */
   var REQUIRED_CONTRACTS = ["MNST", "VRGDA_AUCTION", "SPONSOR_VAULT",
-    "FEE_SPLITTER", "BOUNTY_RESERVE", "SEAT_STAKING", "FOUNDER_VESTING",
+    "FEE_SPLITTER", "SEAT_STAKING", "FOUNDER_VESTING",
     "LIQUIDITY_SEEDER"]; // AMM intentionally optional (post-seed pair)
   function isAddr(a) { return typeof a === "string" && /^0x[0-9a-fA-F]{40}$/.test(a); }
   function checksumOk(a) {
@@ -293,6 +293,7 @@
 
       // drag
       tb.addEventListener("mousedown", function (e) {
+        if ((window.matchMedia && window.matchMedia("(max-width: 700px)").matches)) return; // mobile: maximized, no drag trap
         if (e.target && e.target.closest && e.target.closest(".tb-btn")) return;
         if (win.classList.contains("maximized")) return;
         e.preventDefault();
@@ -313,6 +314,7 @@
       });
       // touch drag
       tb.addEventListener("touchstart", function (e) {
+        if ((window.matchMedia && window.matchMedia("(max-width: 700px)").matches)) return;
         if ((e.target && e.target.closest && e.target.closest(".tb-btn")) || win.classList.contains("maximized")) return;
         var t = e.touches[0];
         var rect = win.getBoundingClientRect();
@@ -339,6 +341,7 @@
       if (el.classList.contains("desktop-icon")) {
         var suppressClickUntil = 0;
         el.addEventListener("pointerdown", function (e) {
+          if ((window.matchMedia && window.matchMedia("(max-width: 700px)").matches)) return; // mobile icon grid is fixed
           var sx = e.clientX, sy = e.clientY, dragging = false;
           var rect = el.getBoundingClientRect();
           var dx = sx - rect.left, dy = sy - rect.top;
@@ -453,8 +456,22 @@
       ? "LIVE — balances are read from the contracts in config.js. Verify addresses in Canonical Addresses."
       : "PRE-LAUNCH — treasury contracts not deployed. No balances exist.";
     var wn = $("wallet-note");
-    if (wn) wn.textContent = (live ? "LIVE. " : "Pre-launch: everything is mock. ") +
-      DOCTRINE + " Terminal v" + APP_VERSION + " · config v" + (CFG.configVersion || "?") + ".";
+    if (wn) {
+      var fullNote = (live ? "LIVE. " : "Pre-launch: everything is mock. ") +
+        DOCTRINE + " Terminal v" + APP_VERSION + " · config v" + (CFG.configVersion || "?") + ".";
+      wn.dataset.fullNote = fullNote;
+      // mobile: reserved one-line strip, tap opens the full doctrine verbatim
+      wn.textContent = (window.matchMedia && window.matchMedia("(max-width: 700px), (max-height: 500px) and (orientation: landscape)").matches)
+        ? (live ? "⚠ LIVE — NO UNLIMITED APPROVALS. Tap: doctrine"
+                : "⚠ PRE-LAUNCH MOCK — NO APPROVALS. Tap: doctrine")
+        : fullNote;
+      if (!wn.dataset.wired) {
+        wn.dataset.wired = "1";
+        wn.addEventListener("click", function () {
+          dlg("Approval doctrine", wn.dataset.fullNote || fullNote);
+        });
+      }
+    }
     var cl = $("countdown-label");
     if (cl) cl.textContent = live ? "GENESIS — MODELNET STATE IS LIVE"
       : "T-MINUS TO GENESIS — DEC 25 2026 12:00 CST (18:00 UTC)";
@@ -467,14 +484,20 @@
     if (live) { pollChain(); refreshStake(); fetchLeaderboard(); }
   }
 
+  if ((window.matchMedia && window.matchMedia("(max-width: 700px)").matches)) {
+    document.querySelectorAll(".tb-title").forEach(function (t) {
+      t.textContent = t.textContent.replace(/^C:\\MODELNET\\/, "");
+    });
+  }
   step("countdown", function () {
     function tickCountdown() {
-      applyLaunchState(); // flips banners/status the second genesis passes, no reload
+      window.__MODELNET_TIMER_OWNER = true;
+      try { applyLaunchState(); } catch (e) { /* timer must tick regardless */ }
       var launch = Date.parse(CFG.launchTimestampUtc);
       var freeze = Date.parse(CFG.freezeTimestampUtc);
       var now = Date.now();
       var diff = launch - now;
-      var cd = $("countdown"), fc = $("freeze-countdown");
+      var cd = $("countdown"), fc = $("freeze-countdown"), gt = $("genesis-timer");
       if (cd) {
         if (!isFinite(launch)) {
           cd.textContent = "CONFIG ERROR — INVALID GENESIS TIMESTAMP";
@@ -487,6 +510,17 @@
           var m = String(Math.floor((s % 3600) / 60)).padStart(2, "0");
           var sec = String(s % 60).padStart(2, "0");
           cd.textContent = days + "d " + h + ":" + m + ":" + sec;
+        }
+      }
+      if (gt) {
+        if (!isFinite(launch)) gt.textContent = "⏳ CONFIG ERROR";
+        else if (diff <= 0) gt.textContent = launched() ? "🟢 LIVE" : "⏳ GENESIS";
+        else {
+          var gs = Math.floor(diff / 1000);
+          gt.textContent = "⏳ " + Math.floor(gs / 86400) + "d " +
+            String(Math.floor((gs % 86400) / 3600)).padStart(2, "0") + ":" +
+            String(Math.floor((gs % 3600) / 60)).padStart(2, "0") + ":" +
+            String(gs % 60).padStart(2, "0");
         }
       }
       if (fc) {
@@ -1022,8 +1056,6 @@
     withdraw: "0x8e19899e",   // withdraw(bytes32)
     stake: "0xa694fc3a",      // stake(uint256)
     unstake: "0x2e17de78",    // unstake(uint256)
-    claim: "0x4e71d92d",      // claim()
-    earned: "0x008cc262",     // earned(address)
     staked: "0x98807d84",     // staked(address)
     balanceOf: "0x70a08231",  // balanceOf(address)
     allowance: "0xdd62ed3e",  // allowance(address,address)
@@ -1096,7 +1128,57 @@
         out += Number((s[lane2] >> BigInt(b2 * 8)) & 255n).toString(16).padStart(2, "0");
     return out;
   }
+
+  /* Magnet sponsor derivation (canonical, stage1/MAGNET.md):
+     btih v2 (SHA-256 infohash, 64 hex) -> artifactId = infohash itself.
+     btih v1 (SHA-1 infohash, 40 hex or 32 base32) ->
+       artifactId = keccak256("modelnet:btih:v1:" || raw 20 infohash bytes).
+     Hybrid magnets prefer v2. Stored manifestURI is the canonical magnet
+     (xt + dn only; trackers/peers stripped for length + privacy). */
+  function base32ToHex(s) {
+    var alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", bits = 0, val = 0, out = "";
+    s = String(s).toUpperCase();
+    for (var i = 0; i < s.length; i++) {
+      var idx = alpha.indexOf(s[i]); if (idx < 0) return null;
+      val = (val << 5) | idx; bits += 5;
+      if (bits >= 8) { bits -= 8; out += ((val >> bits) & 255).toString(16).padStart(2, "0"); }
+    }
+    return out;
+  }
+  function parseMagnet(uri) {
+    var t = String(uri || "").trim();
+    if (!/^magnet:\?/i.test(t)) return null;
+    var params = {};
+    t.slice(8).split("&").forEach(function (kv) {
+      var eq = kv.indexOf("="); if (eq < 0) return;
+      var k = kv.slice(0, eq).toLowerCase(), v = kv.slice(eq + 1);
+      try { v = decodeURIComponent(v.replace(/\+/g, " ")); } catch (e) {}
+      (params[k] = params[k] || []).push(v);
+    });
+    var v1 = null, v2 = null;
+    (params.xt || []).forEach(function (xt) {
+      var m;
+      if ((m = /^urn:btih:([0-9a-fA-F]{40})$/.exec(xt))) v1 = m[1].toLowerCase();
+      else if ((m = /^urn:btih:([A-Za-z2-7]{32})$/.exec(xt))) v1 = base32ToHex(m[1]);
+      else if ((m = /^urn:btih:([0-9a-fA-F]{64})$/.exec(xt))) v2 = m[1].toLowerCase();
+    });
+    if (!v1 && !v2) return { error: "Magnet has no valid btih v1/v2 infohash (xt=urn:btih:...)." };
+    var artifactId, version;
+    if (v2) { artifactId = "0x" + v2; version = 2; }
+    else {
+      var raw = Array.from(new TextEncoder().encode("modelnet:btih:v1:"));
+      for (var i = 0; i < 40; i += 2) raw.push(parseInt(v1.slice(i, i + 2), 16));
+      artifactId = "0x" + keccak256Hex(raw); version = 1;
+    }
+    var dn = (params.dn || [])[0] || "";
+    var canonical = "magnet:?xt=urn:btih:" + (v2 || v1) +
+      (v2 && v1 ? "&xt=urn:btih:" + v1 : "") +
+      (dn ? "&dn=" + encodeURIComponent(dn) : "");
+    return { artifactId: artifactId, version: version, v1: v1, v2: v2, dn: dn, canonical: canonical };
+  }
   function artifactIdBytes32(input) {
+    var mg = parseMagnet(input);
+    if (mg && mg.artifactId) return mg.artifactId;
     var t = String(input || "").trim();
     if (/^0x[0-9a-fA-F]{64}$/.test(t)) return t.toLowerCase();
     if (!t) return null;
@@ -1564,13 +1646,16 @@
         return;
       }
       var uri = (($("sp-uri") || {}).value || "").trim();
+      var magnet = parseMagnet(uri) || parseMagnet(idRaw);
+      if (magnet && magnet.error) { dlg("Magnet refused", magnet.error); return; }
+      if (magnet) { uri = magnet.canonical; id = magnet.artifactId; }
       // F11: URI is stored on-chain and rendered by indexers/frontends
       // later — cap it and allowlist schemes here so a javascript:/data:
       // payload can never ride the canonical UI into someone else's href.
       if (uri && (uri.length > 256 || /[\s\u0000-\u001f\u007f]/.test(uri) ||
           !/^(https:\/\/|ipfs:\/\/)/.test(uri))) {
         dlg("Manifest URI refused",
-          "Manifest URI must be empty, or an https:// or ipfs:// URI of at most " +
+          "Manifest URI must be empty, or an https://, ipfs://, or magnet:?xt=urn:btih: URI of at most " +
           "256 characters with no spaces. Other schemes (javascript:, data:, …) " +
           "are refused because this string is stored on-chain.");
         return;
@@ -1585,12 +1670,25 @@
         confirmMsg: "Sponsor " + fmtEth(ethWei) + "\n" +
           "Artifact id: " + id + (idRaw.trim().toLowerCase() === id ? "" : " (hashed from \"" + idRaw.trim() + "\")") + "\n" +
           (uri ? "Manifest URI: " + uri + "\n" : "") +
+          (magnet ? "Magnet: btih v" + magnet.version + (magnet.dn ? " \"" + magnet.dn + "\"" : "") + " — artifact id derived per stage1/MAGNET.md\n" : "") +
           "Fee (3%, non-refundable): " + fmtEth(fee) + "\n" +
           "Escrowed: " + fmtEth(net) + ", locked " + lockDays + " days\n" +
           "Contract: " + CFG.contracts.SPONSOR_VAULT + "\n\n" +
           "Warning: topping up later re-locks your WHOLE position for another " + lockDays + " days. " +
           DOCTRINE,
         successMsg: "Sponsorship escrowed: " + fmtEth(net) + " locked for " + lockDays + " days."
+      });
+    });
+    ["sp-uri", "sp-id"].forEach(function (fid) {
+      var el = $(fid); if (!el) return;
+      el.addEventListener("input", function () {
+        var out = $("sp-magnet-note"); if (!out) return;
+        var mg = parseMagnet(($("sp-uri") || {}).value) || parseMagnet(($("sp-id") || {}).value);
+        if (!mg) { out.textContent = ""; return; }
+        if (mg.error) { out.textContent = "⚠ " + mg.error; return; }
+        out.textContent = "🧲 Magnet btih v" + mg.version + (mg.dn ? " \"" + mg.dn + "\"" : "") +
+          " → artifactId " + mg.artifactId + " · stored as " + mg.canonical;
+        var idEl = $("sp-id"); if (idEl && parseMagnet(idEl.value)) idEl.value = mg.artifactId;
       });
     });
     on("sp-withdraw-btn", "click", function () {
@@ -1614,20 +1712,19 @@
     });
   });
 
-  /* ================= STAKE / UNSTAKE / CLAIM ================= */
+  /* ================= STAKE / UNSTAKE (gating balance) ================= */
   function refreshStake() {
     if (!launched() || !account || isZero(CFG.contracts.SEAT_STAKING) || isZero(CFG.contracts.MNST)) return;
     var stk = CFG.contracts.SEAT_STAKING;
     Promise.all([
       ethCall(CFG.contracts.MNST, SEL.balanceOf + addrWord(account)),
-      ethCall(stk, SEL.staked + addrWord(account)),
-      ethCall(stk, SEL.earned + addrWord(account))
+      ethCall(stk, SEL.staked + addrWord(account))
     ]).then(function (r) {
       set("stk-balance", fmtUnits(BigInt(r[0]), 18, 6) + " MNST");
       set("stk-staked", fmtUnits(BigInt(r[1]), 18, 6) + " MNST");
-      set("stk-earned", fmtEth(BigInt(r[2])));
     }).catch(function () {
-      set("stk-earned", "RPC down — unknown");
+      set("stk-balance", "RPC down: unknown");
+      set("stk-staked", "RPC down: unknown");
     });
   }
   step("stake", function () {
@@ -1669,8 +1766,8 @@
               title: "Stake seats?",
               confirmMsg: "Stake " + fmtUnits(amt, 18, 6) + " MNST\nContract: " + stk +
                 "\nToken: " + CFG.contracts.MNST +
-                "\n\nNo lockup — unstake anytime. Rewards drip over 30 days. " + DOCTRINE,
-              successMsg: "Staked " + fmtUnits(amt, 18, 6) + " MNST. You are earning ETH fees."
+                "\n\nNo lockup. Unstake anytime. Staking records forum gating and a future host-pay multiplier; pure staking earns zero in genesis. " + DOCTRINE,
+              successMsg: "Staked " + fmtUnits(amt, 18, 6) + " MNST. Gated balance recorded."
             });
           };
           var doApproveExact = function () {
@@ -1721,18 +1818,8 @@
         title: "Unstake seats?",
         confirmMsg: "Unstake " + fmtUnits(amt, 18, 6) + " MNST back to your wallet.\n" +
           "Contract: " + CFG.contracts.SEAT_STAKING + "\nToken: " + CFG.contracts.MNST +
-          "\n\nAccrued ETH rewards stay claimable. " + DOCTRINE,
+          "\n\nNo lockup. Unstaked MNST returns to your wallet. " + DOCTRINE,
         successMsg: "Unstaked " + fmtUnits(amt, 18, 6) + " MNST."
-      });
-    });
-    on("stk-claim-btn", "click", function () {
-      if (!preflight("SEAT_STAKING")) return;
-      sendTx({
-        to: CFG.contracts.SEAT_STAKING, data: SEL.claim, valueWei: 0n,
-        title: "Claim ETH?",
-        confirmMsg: "Claim your accrued ETH staking rewards to your wallet.\nContract: " +
-          CFG.contracts.SEAT_STAKING,
-        successMsg: "ETH rewards claimed to your wallet."
       });
     });
   });
