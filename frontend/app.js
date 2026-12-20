@@ -21,7 +21,7 @@
   var ZERO = "0x0000000000000000000000000000000000000000";
   // Terminal shell version. config.js minAppVersion is the handshake:
   // shell < minAppVersion browses but refuses to send (F6). Keep in
-  // step with sw.js VERSION (modelnet-v28) on shell-changing deploys.
+  // step with sw.js VERSION (modelnet-v29) on shell-changing deploys.
   var APP_VERSION = 6;
   var CANONICAL_REPO = "https://github.com/greywolf42069/CNetAI.modelnet";
   var CANONICAL_X = "https://x.com/modelnetstate";

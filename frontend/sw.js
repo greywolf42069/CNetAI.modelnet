@@ -11,7 +11,7 @@
  * That unregisters itself, wipes caches, and reloads clients clean.
  */
 "use strict";
-var VERSION = "modelnet-v28"; // 2026-12-20 launch audit: v0.6 honest label, NAT unmeasured, genesis splits unchanged
+var VERSION = "modelnet-v29"; // 2026-12-20 site sync: no freeze claim, v0.6 honest label, NAT unmeasured
 var SHELL_CACHE = VERSION + "-shell";
 var STATIC_CACHE = VERSION + "-static";
 /* Config/board cache deliberately survives shell version bumps: the
